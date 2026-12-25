@@ -7,6 +7,7 @@ import argparse
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -613,6 +614,216 @@ class DependencyDagTests(unittest.TestCase):
         self.assertIn("graph TD", rendered)
         self.assertIn("i100 --> i98", rendered)
         self.assertIn("classDef blocked", rendered)
+
+
+class _StateDirTestCase(unittest.TestCase):
+    """Base class isolating every test in its own factory STATE_DIR so the
+    per-stage / per-item locks (deploy.lock, issue-<N>.lock, pr-<N>.lock)
+    never touch the real /tmp state directory."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="p4hub-factory-test-")
+        self.addCleanup(tmp.cleanup)
+        self.state_dir = Path(tmp.name)
+        patcher = mock.patch.object(factory, "STATE_DIR", self.state_dir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class StageLockTests(_StateDirTestCase):
+    def test_stage_lock_is_nonblocking_and_mutually_exclusive(self) -> None:
+        # A second acquirer never waits: it gets False immediately while the
+        # first holder is active, then succeeds once the lock is released.
+        with factory.stage_lock("pr-7.lock") as first:
+            self.assertTrue(first)
+            with factory.stage_lock("pr-7.lock") as second:
+                self.assertFalse(second)
+        with factory.stage_lock("pr-7.lock") as third:
+            self.assertTrue(third)
+
+    def test_lock_metadata_is_recorded_while_held(self) -> None:
+        with factory.stage_lock("issue-42.lock", metadata="burst"):
+            contents = (self.state_dir / "issue-42.lock").read_text()
+        self.assertEqual(contents, "burst")
+
+    def test_kernel_releases_lock_when_process_exits(self) -> None:
+        # Simulates a crashed worker: closing the fd drops the flock without
+        # any explicit cleanup, so the next tick can immediately re-lock.
+        fh = factory.try_acquire_stage_lock("deploy.lock")
+        self.assertIsNotNone(fh)
+        fh.close()
+        with factory.stage_lock("deploy.lock") as acquired:
+            self.assertTrue(acquired)
+
+    def test_live_issue_lock_counts_tiers_and_cleans_stale_files(self) -> None:
+        with (
+            factory.stage_lock("issue-100.lock", metadata="basalt"),
+            factory.stage_lock("issue-101.lock", metadata="burst"),
+        ):
+            # Stale lock file left behind by a crashed process (no flock).
+            (self.state_dir / "issue-102.lock").write_text("basalt")
+            self.assertEqual(
+                factory.live_issue_locks(), {100: "basalt", 101: "burst"}
+            )
+            self.assertEqual(
+                factory.count_active_issue_locks(), {"basalt": 1, "burst": 1}
+            )
+        # Probing while unheld removes the stale metadata file safely.
+        factory.live_issue_locks()
+        self.assertFalse((self.state_dir / "issue-102.lock").exists())
+
+
+class PerPrReviewLockTests(_StateDirTestCase):
+    def test_review_skipped_cleanly_while_another_tick_holds_pr_lock(self) -> None:
+        pr = {"number": 55, "headRefOid": "abc123", "url": "u"}
+        with (
+            factory.stage_lock("pr-55.lock"),
+            mock.patch.object(factory, "fetch_linked_issue") as mock_issue,
+            mock.patch.object(factory, "run_cloud_pr_review") as mock_review,
+            mock.patch.object(factory, "log") as mock_log,
+        ):
+            ok = factory.review_single_pr(pr, {}, "gemini-4-neon-medium")
+        # A locked PR is a clean skip (True), never a failure and never a
+        # duplicate review of the same PR.
+        self.assertTrue(ok)
+        mock_issue.assert_not_called()
+        mock_review.assert_not_called()
+        logged = [c.args[0] for c in mock_log.call_args_list]
+        self.assertTrue(any("PR lock held" in m for m in logged))
+
+    def test_distinct_prs_are_not_blocked_by_each_other(self) -> None:
+        pr55 = {"number": 55, "headRefOid": "abc", "url": "u"}
+        pr56 = {"number": 56, "headRefOid": "def", "url": "u"}
+        with (
+            factory.stage_lock("pr-55.lock"),
+            mock.patch.object(factory, "fetch_linked_issue", return_value=None),
+            mock.patch.object(factory, "log"),
+        ):
+            ok55 = factory.review_single_pr(pr55, {}, "gemini-4-neon-medium")
+            ok56 = factory.review_single_pr(pr56, {}, "gemini-4-neon-medium")
+        self.assertTrue(ok55)
+        self.assertTrue(ok56)
+
+    def test_deferred_fix_retry_respects_pr_lock(self) -> None:
+        pr = {"number": 60, "headRefOid": "abc", "url": "u"}
+        with (
+            factory.stage_lock("pr-60.lock"),
+            mock.patch.object(factory, "apply_review_fixes") as mock_fix,
+            mock.patch.object(factory, "log"),
+        ):
+            ok = factory.retry_deferred_review_fix(pr, {})
+        self.assertTrue(ok)
+        mock_fix.assert_not_called()
+
+
+class OverlappingTickDispatchTests(_StateDirTestCase):
+    def test_process_issue_skips_when_issue_lock_held_elsewhere(self) -> None:
+        with (
+            factory.stage_lock("issue-42.lock", metadata="basalt"),
+            mock.patch.object(factory, "set_labels") as mock_labels,
+            mock.patch.object(factory, "log"),
+        ):
+            ok = factory.process_issue(_ready_issue(42))
+        # Clean skip: never double-dispatch, never mutate labels.
+        self.assertTrue(ok)
+        mock_labels.assert_not_called()
+
+    def test_tick_dispatches_around_a_live_slow_worker(self) -> None:
+        # Issue #100 already has a live Basalt worker in another tick:
+        # this tick must skip it and still use the remaining Basalt slot.
+        issues = [_ready_issue(100), _ready_issue(101)]
+        args = argparse.Namespace(issue=None, dry_run=False, dag=False)
+        with (
+            factory.stage_lock("issue-100.lock", metadata="basalt"),
+            mock.patch.object(factory, "fetch_ready_issues", return_value=issues),
+            mock.patch.object(factory, "DAG_ENABLED", False),
+            mock.patch.object(factory, "MAX_CONCURRENCY", 2),
+            mock.patch.object(
+                factory, "check_basalt_available", return_value=(True, "ok")
+            ),
+            mock.patch.object(factory, "process_issue") as mock_process,
+            mock.patch.object(factory, "log"),
+        ):
+            ok = factory.dispatch_ready_issues(args)
+        self.assertTrue(ok)
+        dispatched = [call.args[0]["number"] for call in mock_process.call_args_list]
+        self.assertEqual(dispatched, [101])
+        self.assertEqual(mock_process.call_args_list[0].args[0]["worker_mode"], "basalt")
+
+    def test_live_burst_locks_shrink_cloud_burst_capacity(self) -> None:
+        # Both Basalt slots busy in other ticks + one of two burst slots in
+        # use: only one overflow issue may burst this tick.
+        issues = [_ready_issue(100), _ready_issue(101), _ready_issue(102)]
+        args = argparse.Namespace(issue=None, dry_run=False, dag=False)
+        with (
+            factory.stage_lock("issue-900.lock", metadata="basalt"),
+            factory.stage_lock("issue-901.lock", metadata="basalt"),
+            factory.stage_lock("issue-902.lock", metadata="burst"),
+            mock.patch.object(factory, "fetch_ready_issues", return_value=issues),
+            mock.patch.object(factory, "DAG_ENABLED", False),
+            mock.patch.object(factory, "MAX_CONCURRENCY", 2),
+            mock.patch.object(factory, "BURST_CONCURRENCY", 2),
+            mock.patch.object(factory, "BURST_ENABLED", True),
+            mock.patch.object(
+                factory, "check_basalt_available", return_value=(True, "ok")
+            ),
+            mock.patch.object(
+                factory,
+                "select_cloud_model",
+                return_value=("gemini-helium-medium", "quota ok"),
+            ),
+            mock.patch.object(factory, "process_issue") as mock_process,
+            mock.patch.object(factory, "log"),
+        ):
+            ok = factory.dispatch_ready_issues(args)
+        self.assertTrue(ok)
+        dispatched = [call.args[0]["number"] for call in mock_process.call_args_list]
+        self.assertEqual(dispatched, [100])
+        self.assertEqual(
+            mock_process.call_args_list[0].args[0]["worker_mode"], "gemini_burst"
+        )
+
+    def test_freed_slot_is_refillable_on_the_next_tick(self) -> None:
+        # After the live worker's lock is released (kernel drops flock), the
+        # next tick sees the freed slot and dispatches into it immediately.
+        issues = [_ready_issue(100), _ready_issue(101)]
+        args = argparse.Namespace(issue=None, dry_run=False, dag=False)
+        with (
+            factory.stage_lock("issue-100.lock", metadata="basalt"),
+        ):
+            with (
+                mock.patch.object(factory, "fetch_ready_issues", return_value=issues),
+                mock.patch.object(factory, "DAG_ENABLED", False),
+                mock.patch.object(factory, "MAX_CONCURRENCY", 2),
+                mock.patch.object(
+                    factory, "check_basalt_available", return_value=(True, "ok")
+                ),
+                mock.patch.object(factory, "process_issue"),
+                mock.patch.object(factory, "log"),
+            ):
+                factory.dispatch_ready_issues(args)
+            self.assertEqual(
+                factory.count_active_issue_locks(), {"basalt": 1, "burst": 0}
+            )
+        # Lock released: slot counting drops back to zero for the next tick.
+        self.assertEqual(
+            factory.count_active_issue_locks(), {"basalt": 0, "burst": 0}
+        )
+
+
+class DeployLockTests(_StateDirTestCase):
+    def test_auto_deploy_never_waits_on_deploy_lock(self) -> None:
+        with (
+            factory.stage_lock("deploy.lock"),
+            mock.patch.object(factory, "AUTO_DEPLOY", "true"),
+            mock.patch.object(factory, "run") as mock_run,
+            mock.patch.object(factory, "log") as mock_log,
+        ):
+            factory.sync_and_deploy_if_needed()
+        # Skips immediately (non-blocking) instead of waiting on workers/reviews.
+        mock_run.assert_not_called()
+        logged = [c.args[0] for c in mock_log.call_args_list]
+        self.assertTrue(any("deploy.lock held" in m for m in logged))
 
 
 if __name__ == "__main__":

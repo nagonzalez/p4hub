@@ -93,7 +93,7 @@ Zero inbound internet ports are required because `<orchestrator-host>` polls Git
 
 - **Inference server (`<llm-host>:8080`):** Always on, serving `qwen4` (2 concurrent slots). `.env.schema` defaults to `http://localhost:8080/v1`; override `BASALT_OPENAI_BASE_URL` / `BASALT_ANTHROPIC_BASE_URL` in `.env.local` for your own host.
 - **OrbStack / Docker (`<orchestrator-host>`):** Running to execute sandboxed `p4hub-worker` containers.
-- **Poller (`launchd` / `cron` on `<orchestrator-host>`):** Runs `varlock run -- python3 scripts/factory.py` on a 60s interval with a lockfile to prevent overlapping runs.
+- **Poller (`launchd` / `cron` on `<orchestrator-host>`):** Runs `varlock run -- python3 scripts/factory.py` on a 60s interval. There is no global tick lock: overlapping ticks are safe because every stage/item takes its own non-blocking lock (see [Independent Per-Stage Locks](#independent-per-stage-locks-no-batch-barriers)).
 - **Unattended secrets:** Stored in a prompt-free backend (`chmod 600` local file outside git or Google Cloud Secret Manager) so background runs never stall on interactive Keychain prompts.
 - **Power settings:** `<orchestrator-host>` configured not to sleep when the display is off.
 
@@ -139,11 +139,35 @@ Zero inbound internet ports are required because `<orchestrator-host>` polls Git
 
 The factory is built around a **Parallelize-First** principle: every stage of the pipeline is designed to run as much safe work in parallel as possible, within strict capacity and isolation limits:
 
-- **Reviews run concurrently with dispatch.** `review_open_prs()` executes on every factory tick independently of new-issue dispatch — open PR reviews and fresh issue workers make progress in the same cycle, never serialized behind each other.
+- **No batch barriers.** The orchestrator has no global tick lock: a slow 10–15 minute worker never stalls the next 60s tick's auto-deploy, Neon PR reviews, or dispatch into freed Basalt/burst slots. Each stage/item takes its own independent non-blocking lock (see [Independent Per-Stage Locks](#independent-per-stage-locks-no-batch-barriers)).
+- **Reviews run concurrently with dispatch.** `review_open_prs()` executes on every factory tick independently of new-issue dispatch — open PR reviews and fresh issue workers make progress in the same cycle, never serialized behind each other. Multiple open PRs are reviewed **concurrently** (bounded by `FACTORY_REVIEW_CONCURRENCY`, default **3**), and a newly opened, CI-green PR is picked up by the very next tick even while sibling workers are still running.
 - **Multi-server `p4` queries fan out.** Any code path that queries several commit servers (health probes, topology data, `CliP4Client` record fetches) issues the per-server queries concurrently, respecting the repo's Multi-Commit-Server-First convention.
 - **Independent verification steps run in parallel.** The verification gate's hygiene, backend, and frontend checks are independent and can be executed concurrently; only their aggregate result gates the PR.
 - **Issues are sliced for concurrency.** Epics are decomposed into small, non-overlapping slices (disjoint files/areas) so multiple `pi` workers can run simultaneously without worktree or file conflicts.
-- **Throughput is capped, correctness is not.** Concurrency always stays within `BASALT_MAX_CONCURRENCY` (local `qwen4` slots) and `FACTORY_BURST_CONCURRENCY` (cloud overflow, default **4** — backed by both the Gemini and Claude quota pools), and every worker keeps an isolated `git worktree` branch. Parallelism never means shared branches, racing commits, or exceeding hardware/quota limits — when capacity is exhausted, issues simply stay `ready` until a slot frees up.
+- **Throughput is capped, correctness is not.** Concurrency always stays within `BASALT_MAX_CONCURRENCY` (local `qwen4` slots) and `FACTORY_BURST_CONCURRENCY` (cloud overflow, default **4** — backed by both the Gemini and Claude quota pools), and every worker keeps an isolated `git worktree` branch. Parallelism never means shared branches, racing commits, or exceeding hardware/quota limits — when capacity is exhausted, issues simply stay `ready` until a slot frees up. Live per-tier lock counting (below) keeps these caps respected **across overlapping ticks**, not just within one.
+
+---
+
+## Independent Per-Stage Locks (No Batch Barriers)
+
+The orchestrator deliberately has **no global tick lock**. Instead, every stage and item takes its own independent, **non-blocking** `fcntl.flock` under the factory state directory (`FACTORY_STATE_DIR`, default `/tmp/p4hub-factory/`). A contended lock is never waited on: the losing tick skips that stage cleanly and re-evaluates it on the next 60s tick.
+
+| Lock | Scope | Guarantees |
+| :--- | :--- | :--- |
+| `deploy.lock` | Auto-deploy (`sync_and_deploy_if_needed()`) | Fast-forwards local `main` and rebuilds the container without ever waiting on workers or reviews; an overlapping tick skips the deploy cleanly. |
+| `pr-<num>.lock` | One pull request — shared by CI auto-recovery (`recover_failed_prs()`) and the Neon review/fix loop (`review_single_pr()`, `retry_deferred_review_fix()`) | The same PR is never recovered, reviewed, or fix-looped concurrently by two ticks, while **distinct PRs run fully concurrently** (reviews bounded by `FACTORY_REVIEW_CONCURRENCY`, default **3**). A newly opened, CI-green PR is picked up immediately even while other workers are still running. |
+| `issue-<num>.lock` | One issue dispatch (`process_issue()`) | Never double-dispatches the same issue. While held, the lock file records the worker tier (`basalt` or `burst`), enabling **live slot counting**: each tick counts the `issue-*.lock` flocks currently held per tier, subtracts them from `BASALT_MAX_CONCURRENCY` (2) / `FACTORY_BURST_CONCURRENCY` (4), and skips issues whose lock is already live. A slot freed mid-flight is therefore refillable on the very next tick without waiting for sibling workers to finish. |
+
+Safety properties:
+
+- **No double-dispatch / no double-review:** both guards are non-blocking `fcntl.flock` acquisitions — a tick that cannot take `issue-<N>.lock` or `pr-<N>.lock` skips the item this tick (a clean skip, never a failure).
+- **Caps hold across overlapping ticks:** live tier counting keeps total Basalt and cloud-burst usage within `BASALT_MAX_CONCURRENCY` / `FACTORY_BURST_CONCURRENCY` even when several ticks run at once; the in-process `BASALT_WORKER_SEMAPHORE` additionally caps Basalt within a single tick.
+- **Crash-safe cleanup:** `flock` lives on the open file descriptor and is released by the kernel automatically on process exit or crash — no PID files, no stale-lock surgery. Stale `issue-*.lock` metadata files (detected as unheld while probing) are removed safely.
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `FACTORY_STATE_DIR` | `"/tmp/p4hub-factory"` | Directory holding the independent `deploy.lock`, `issue-<N>.lock`, and `pr-<N>.lock` flocks. |
+| `FACTORY_REVIEW_CONCURRENCY` | `"3"` | Max open PRs reviewed concurrently per tick (reviews also run in parallel with Basalt issue dispatch). |
 
 ---
 
@@ -263,6 +287,7 @@ Because the review gates auto-merge, when `FACTORY_REVIEW_ENABLED` is true the o
 | `FACTORY_REVIEW_MODEL` | `"gemini-4-neon-medium"` | Antigravity model used for the isolated reviewer (Gemini pool preferred). |
 | `FACTORY_CLAUDE_REVIEW_MODEL` | `"claude-opus-5-5-medium"` | Claude fallback reviewer used when the Gemini quota pool is exhausted or in cooldown. |
 | `FACTORY_MAX_REVIEW_ROUNDS` | `"2"` | Max REQUEST_CHANGES fix rounds before escalating to `needs-human`. |
+| `FACTORY_REVIEW_CONCURRENCY` | `"3"` | Max open PRs reviewed concurrently (each guarded by its own `pr-<N>.lock`). |
 | `FACTORY_REVIEW_STATE_FILE` | `"/tmp/p4hub-pr-reviews.json"` | Per-PR round counters and approved/reviewed head SHAs. |
 
 Related settings reused by the loop: `FACTORY_AGY_BIN`, `FACTORY_GEMINI_MIN_QUOTA_PCT`, `FACTORY_CLAUDE_MIN_QUOTA_PCT`, `FACTORY_GEMINI_COOLDOWN_SECONDS`, `FACTORY_GEMINI_COOLDOWN_FILE`, `FACTORY_CLAUDE_COOLDOWN_FILE`, `FACTORY_REVIEW_ESCALATE_MODEL`, `FACTORY_CLAUDE_ESCALATE_MODEL`, `FACTORY_AUTO_MERGE`, `BASALT_MODEL`.
