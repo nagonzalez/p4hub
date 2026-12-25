@@ -720,39 +720,33 @@ pub fn changelist_from_record(record: &HashMap<String, String>) -> Option<Change
 
 /// Maps one `p4 -ztag monitor show -a -l` record onto a typed
 /// [`MonitorProcess`], preserving every field reported by real
-/// `p4 -ztag monitor show` output.
+/// `p4 -ztag monitor show` output: `id` (PID), `status`, `user`, `time`
+/// (elapsed `HH:MM:SS` duration), `prog`, and `args` (reported by `-a`).
+/// Fields such as `client`/`host` require `-e`, which this endpoint never
+/// passes.
 ///
-/// Records without a numeric `num` are skipped. The optional fields
-/// (`since`, `lastCmd`, and `progress` — not every command reports progress)
-/// stay optional, and `desc` is multiline-safe via [`parse_ztag`].
-/// [`MonitorProcess::commit_server`] is stamped by the multi-commit fan-out
-/// in [`P4Client::list_monitor`](super::P4Client::list_monitor).
+/// Records without a numeric `id` are skipped. `time` (not every record
+/// reports an elapsed duration) and `args` (empty when the process has no
+/// arguments) stay optional. [`MonitorProcess::commit_server`] is stamped by
+/// the multi-commit fan-out in [`P4Client::list_monitor`](super::P4Client::list_monitor).
 pub fn monitor_from_record(record: &HashMap<String, String>) -> Option<MonitorProcess> {
-    let num = ztag_field(record, &["num", "Num"])?.parse::<u64>().ok()?;
+    let id = ztag_field(record, &["id", "Id"])?.parse::<u64>().ok()?;
     Some(MonitorProcess {
         commit_server: String::new(),
         commit_group: String::new(),
         server_id: String::new(),
-        num,
+        id,
+        status: ztag_field(record, &["status", "Status"])
+            .unwrap_or_default()
+            .to_string(),
         user: ztag_field(record, &["user", "User"])
             .unwrap_or_default()
             .to_string(),
-        description: ztag_field(record, &["desc", "Description"])
+        time: ztag_field(record, &["time", "Time"]).map(str::to_string),
+        prog: ztag_field(record, &["prog", "Prog"])
             .unwrap_or_default()
             .to_string(),
-        since: ztag_field(record, &["since", "Since"]).and_then(|since| since.parse::<i64>().ok()),
-        client: ztag_field(record, &["client", "Client"])
-            .unwrap_or_default()
-            .to_string(),
-        cmd: ztag_field(record, &["cmd", "Cmd"])
-            .unwrap_or_default()
-            .to_string(),
-        last_cmd: ztag_field(record, &["lastCmd", "LastCmd"]).map(str::to_string),
-        progress: ztag_field(record, &["progress", "Progress"])
-            .and_then(|progress| progress.parse::<u32>().ok()),
-        state: ztag_field(record, &["state", "State"])
-            .unwrap_or_default()
-            .to_string(),
+        args: ztag_field(record, &["args", "Args"]).map(str::to_string),
     })
 }
 
@@ -990,13 +984,16 @@ impl P4Client for CliP4Client {
         // `p4 monitor show` may be restricted on some servers (e.g. missing
         // `super`/`admin` rights): a refused or failed commit server is logged
         // and skipped so it never breaks the other servers' results. Only when
-        // no server could be queried at all does the first failure propagate.
+        // every commit server failed does the first failure propagate — a
+        // healthy server reporting zero processes is a valid `200 []`.
         let mut monitors = Vec::new();
         let mut first_error: Option<P4Error> = None;
+        let mut succeeded = 0;
         let mut failed = 0;
         for (_, id, commit_group, result) in ordered {
             match result {
                 Ok(records) => {
+                    succeeded += 1;
                     for record in &records {
                         let Some(mut process) = monitor_from_record(record) else {
                             continue;
@@ -1018,14 +1015,14 @@ impl P4Client for CliP4Client {
                 }
             }
         }
-        if failed > 0 && monitors.is_empty() {
+        if succeeded == 0 && failed > 0 {
             if let Some(err) = first_error {
                 return Err(err);
             }
         }
 
-        // Monitor numbers are independent per commit server, so the merged
-        // list is re-sorted newest-first across servers.
+        // PIDs are independent per commit server, so the merged list is
+        // re-sorted newest-first across servers.
         sort_monitors_newest_first(&mut monitors);
         Ok(monitors)
     }
@@ -1416,40 +1413,30 @@ Reviewed-by: QA. Fixes #4812.
         assert!(changelist_from_record(&record).is_none());
     }
 
-    /// Realistic `p4 -ztag monitor show -a -l` reference output: one fully
-    /// populated active `submit`, one completed `reconcile` whose multiline
-    /// `desc` contains an embedded blank line, and one active `sync` that
-    /// omits the optional `lastCmd` and `progress` fields.
+    /// Realistic `p4 -ztag monitor show -a -l` reference output shaped like
+    /// verbatim server output: one fully populated running `submit`, one idle
+    /// `verify`, and one `sync` that omits the optional `args` field (a
+    /// process started without arguments).
     const MONITOR_FIXTURE: &str = "\
-... num 4821
+... id 22652
+... status R
 ... user alice
-... desc //game/main/... - submitting changelist 48233
-... since 1740086500
-... client alice_game_ws
-... cmd submit
-... lastCmd submit
-... progress 62
-... state active
+... time 0:02:41
+... prog p4
+... args submit -c 48233
 
-... num 4820
+... id 22410
+... status I
 ... user bob
-... desc //engine/... - reconciling files
+... time 1:15:03
+... prog p4
+... args verify -p //engine/... //engine/depot/...
 
-Verified against the release manifest.
-... since 1740086000
-... client bob_engine_ws
-... cmd reconcile
-... lastCmd reconcile
-... progress 100
-... state done
-
-... num 4819
+... id 22107
+... status R
 ... user erin
-... desc //game/dev/... - syncing files
-... since 1740085000
-... client erin_game_ws
-... cmd sync
-... state active
+... time 0:00:07
+... prog p4
 ";
 
     #[test]
@@ -1458,66 +1445,55 @@ Verified against the release manifest.
         assert_eq!(
             records.len(),
             3,
-            "blank lines inside and after desc must not split monitor records"
+            "blank lines must not split monitor records"
         );
 
-        let submit = monitor_from_record(&records[0]).expect("active submit");
-        assert_eq!(submit.num, 4821);
+        let submit = monitor_from_record(&records[0]).expect("running submit");
+        assert_eq!(submit.id, 22652);
+        assert_eq!(submit.status, "R");
         assert_eq!(submit.user, "alice");
-        assert_eq!(
-            submit.description,
-            "//game/main/... - submitting changelist 48233"
-        );
-        assert_eq!(submit.since, Some(1_740_086_500));
-        assert_eq!(submit.client, "alice_game_ws");
-        assert_eq!(submit.cmd, "submit");
-        assert_eq!(submit.last_cmd.as_deref(), Some("submit"));
-        assert_eq!(submit.progress, Some(62));
-        assert_eq!(submit.state, "active");
+        assert_eq!(submit.time.as_deref(), Some("0:02:41"));
+        assert_eq!(submit.prog, "p4");
+        assert_eq!(submit.args.as_deref(), Some("submit -c 48233"));
 
-        let reconcile = monitor_from_record(&records[1]).expect("completed reconcile");
-        assert_eq!(reconcile.num, 4820);
+        let verify = monitor_from_record(&records[1]).expect("idle verify");
+        assert_eq!(verify.id, 22410);
+        assert_eq!(verify.status, "I");
+        assert_eq!(verify.time.as_deref(), Some("1:15:03"));
         assert_eq!(
-            reconcile.description,
-            "//engine/... - reconciling files\n\nVerified against the release manifest."
+            verify.args.as_deref(),
+            Some("verify -p //engine/... //engine/depot/...")
         );
-        assert_eq!(reconcile.progress, Some(100));
-        assert_eq!(reconcile.state, "done");
 
         // Optional fields stay optional when the server omits them.
-        let sync = monitor_from_record(&records[2]).expect("active sync");
-        assert_eq!(sync.num, 4819);
-        assert_eq!(sync.cmd, "sync");
-        assert_eq!(sync.last_cmd, None);
-        assert_eq!(sync.progress, None);
-        assert_eq!(sync.state, "active");
+        let sync = monitor_from_record(&records[2]).expect("running sync");
+        assert_eq!(sync.id, 22107);
+        assert_eq!(sync.prog, "p4");
+        assert_eq!(sync.args, None);
     }
 
     #[test]
-    fn monitor_from_record_maps_missing_optional_fields_and_skips_records_without_num() {
-        // A minimal record keeps `since`, `lastCmd`, and `progress` optional.
+    fn monitor_from_record_maps_missing_optional_fields_and_skips_records_without_id() {
+        // A minimal record keeps `time` and `args` optional.
         let record = HashMap::from([
-            ("num".to_string(), "4818".to_string()),
-            ("state".to_string(), "active".to_string()),
+            ("id".to_string(), "22651".to_string()),
+            ("status".to_string(), "R".to_string()),
         ]);
         let process = monitor_from_record(&record).expect("minimal monitor");
-        assert_eq!(process.num, 4818);
-        assert_eq!(process.since, None);
-        assert_eq!(process.last_cmd, None);
-        assert_eq!(process.progress, None);
+        assert_eq!(process.id, 22651);
+        assert_eq!(process.status, "R");
+        assert_eq!(process.time, None);
+        assert_eq!(process.args, None);
         assert_eq!(process.user, "");
-        assert_eq!(process.client, "");
-        assert_eq!(process.cmd, "");
-        assert_eq!(process.description, "");
-        assert_eq!(process.state, "active");
+        assert_eq!(process.prog, "");
 
-        // Records without a numeric `num` are skipped.
+        // Records without a numeric `id` are skipped.
         let orphanless = HashMap::from([("user".to_string(), "alice".to_string())]);
         assert!(monitor_from_record(&orphanless).is_none());
 
-        let mut bad_num = HashMap::from([("num".to_string(), "not-a-number".to_string())]);
-        bad_num.insert("state".to_string(), "active".to_string());
-        assert!(monitor_from_record(&bad_num).is_none());
+        let mut bad_id = HashMap::from([("id".to_string(), "not-a-number".to_string())]);
+        bad_id.insert("status".to_string(), "R".to_string());
+        assert!(monitor_from_record(&bad_id).is_none());
     }
 
     /// Realistic `p4 -ztag servers` fixture: one commit server, one edge, one
@@ -3028,9 +3004,8 @@ esac"#,
         /// `list_monitor` shells out to the strictly read-only
         /// `p4 -ztag monitor show -a -l` on every configured commit server,
         /// fans the queries out concurrently, attributes each process to its
-        /// commit server, and merges the merged list newest-first. Monitor
-        /// numbers are independent per server, so overlapping numbers survive
-        /// the merge.
+        /// commit server, and merges the merged list newest-first. PIDs are
+        /// independent per server, so overlapping PIDs survive the merge.
         #[tokio::test]
         async fn list_monitor_fans_out_read_only_and_merges_newest_first() {
             let _guard = fake_p4_script_lock().lock().await;
@@ -3051,31 +3026,26 @@ case "$*" in
 *monitor*)
   case "$*" in
   *p4a*) printf '%s\n' \
-    '... num 4821' \
+    '... id 22652' \
+    '... status R' \
     '... user alice' \
-    '... desc //game/main/... - submitting' \
-    '... since 1740086500' \
-    '... client alice_game_ws' \
-    '... cmd submit' \
-    '... lastCmd submit' \
-    '... progress 62' \
-    '... state active' \
+    '... time 0:02:41' \
+    '... prog p4' \
+    '... args submit -c 48233' \
     '' \
-    '... num 100' \
+    '... id 240' \
+    '... status R' \
     '... user bob' \
-    '... desc //engine/... - syncing' \
-    '... since 1739000000' \
-    '... client bob_engine_ws' \
-    '... cmd sync' \
-    '... state done' ;;
+    '... time 0:00:12' \
+    '... prog p4' \
+    '... args sync //engine/...' ;;
   *) printf '%s\n' \
-    '... num 100' \
+    '... id 1100' \
+    '... status I' \
     '... user franz' \
-    '... desc //tools/... - verifying' \
-    '... since 1740000000' \
-    '... client franz_tools_ws' \
-    '... cmd verify' \
-    '... state active' ;;
+    '... time 0:15:30' \
+    '... prog p4' \
+    '... args verify -p //tools/...' ;;
   esac ;;
 esac"#
                 ),
@@ -3085,22 +3055,22 @@ esac"#
             let monitors = client.list_monitor(None).await.expect("monitors");
             let attributed: Vec<(u64, &str)> = monitors
                 .iter()
-                .map(|monitor| (monitor.num, monitor.commit_server.as_str()))
+                .map(|monitor| (monitor.id, monitor.commit_server.as_str()))
                 .collect();
-            // Merged newest-first: 1740086500 (commit-a) > 1740000000
-            // (commit-b) > 1739000000. Both servers legitimately report
-            // request number 100; both entries survive.
+            // Merged newest-first: 22652 (commit-a) > 1100 (commit-b) >
+            // 240 (commit-a). PIDs are independent per server, so every
+            // entry survives the merge.
             assert_eq!(
                 attributed,
-                vec![(4821, "commit-a"), (100, "commit-b"), (100, "commit-a")]
+                vec![(22652, "commit-a"), (1100, "commit-b"), (240, "commit-a")]
             );
             for monitor in &monitors {
                 assert_eq!(monitor.commit_group, monitor.commit_server);
                 assert_eq!(monitor.server_id, monitor.commit_server);
             }
             assert_eq!(monitors[0].user, "alice");
-            assert_eq!(monitors[0].last_cmd.as_deref(), Some("submit"));
-            assert_eq!(monitors[0].progress, Some(62));
+            assert_eq!(monitors[0].status, "R");
+            assert_eq!(monitors[0].args.as_deref(), Some("submit -c 48233"));
 
             // The query is strictly read-only and identical on every server.
             let args = std::fs::read_to_string(&args_file).expect("read captured args");
@@ -3145,13 +3115,12 @@ esac"#
 *monitor*)
   case "$*" in
   *p4a*) printf '%s\n' \
-    '... num 4821' \
+    '... id 22652' \
+    '... status R' \
     '... user alice' \
-    '... desc //game/main/... - submitting' \
-    '... since 1740086500' \
-    '... client alice_game_ws' \
-    '... cmd submit' \
-    '... state active' ;;
+    '... time 0:02:41' \
+    '... prog p4' \
+    '... args submit -c 48233' ;;
   *)
     echo 'User not authorized to run "p4 monitor".' >&2
     exit 1 ;;
@@ -3165,7 +3134,7 @@ esac"#,
             let monitors = client.list_monitor(None).await.expect("monitors");
             assert_eq!(monitors.len(), 1);
             assert_eq!(monitors[0].commit_server, "commit-a");
-            assert_eq!(monitors[0].num, 4821);
+            assert_eq!(monitors[0].id, 22652);
 
             // A filter selecting only the refusing server has nothing to
             // return: the single failure propagates instead of an empty 200.
@@ -3173,6 +3142,31 @@ esac"#,
                 client.list_monitor(Some(&filters("commit-b"))).await,
                 Err(P4Error::CommandFailed(_))
             ));
+
+            // A healthy commit server that legitimately reports zero
+            // processes must return `Ok([])`, never the other server's
+            // permission error (regression: `monitors.is_empty()` used to
+            // propagate the failure of a healthy-but-empty result).
+            let empty_ok = write_fake_p4(
+                "monitor-empty-ok",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*monitor*)
+  case "$*" in
+  *p4a*) : ;;
+  *)
+    echo 'User not authorized to run "p4 monitor".' >&2
+    exit 1 ;;
+  esac ;;
+esac"#,
+            );
+            let client = multi_commit_client(empty_ok);
+            let monitors = client.list_monitor(None).await.expect("healthy empty");
+            assert!(monitors.is_empty());
 
             // When every commit server refuses, the first failure propagates.
             let binary = write_fake_p4(

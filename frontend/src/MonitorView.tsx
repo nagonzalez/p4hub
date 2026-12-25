@@ -4,37 +4,58 @@ import CommitServerFilter, { CommitServerBadge } from './CommitServerFilter';
 import type { MonitorProcess, TopologySnapshot } from './types';
 import {
   commitServerMatches,
-  formatTimestamp,
   monitorMatchesQuery,
   primaryCommitServerId,
   uniqueCommitServers,
 } from './utils';
+import type { CommitServerIdentity } from './utils';
 
-/** Badge tone for a monitor process state (`active`, `done`, ...). */
-const STATE_BADGE: Record<string, string> = {
-  active: 'bg-emerald-500/10 text-emerald-700 ring-1 ring-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300',
-  queued: 'bg-sky-500/10 text-sky-700 ring-1 ring-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300',
-  suspended:
-    'bg-amber-500/10 text-amber-700 ring-1 ring-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300',
-  done: 'bg-slate-500/10 text-slate-600 ring-1 ring-slate-500/30 dark:bg-slate-500/15 dark:text-slate-300',
-  aborted:
-    'bg-rose-500/10 text-rose-700 ring-1 ring-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300',
+/**
+ * Commit-server identity projection of a monitor process. `MonitorProcess.id`
+ * is the process PID (a number), so filter helpers never receive it directly
+ * — they only ever see the `(commitGroup, serverId, commitServer)` identity.
+ */
+function monitorIdentity(process: MonitorProcess): CommitServerIdentity {
+  return {
+    commitServer: process.commitServer,
+    commitGroup: process.commitGroup,
+    serverId: process.serverId,
+  };
+}
+
+/** Human-readable label for a `p4 monitor show` status character (`R`, `I`, ...). */
+const STATUS_LABELS: Record<string, string> = {
+  R: 'Running',
+  I: 'Idle',
+  B: 'Blocked',
+  T: 'Waiting',
+  P: 'Pending',
 };
 
-const STATE_BADGE_FALLBACK =
+/** Badge tone for a `p4 monitor show` status character. */
+const STATUS_BADGE: Record<string, string> = {
+  R: 'bg-emerald-500/10 text-emerald-700 ring-1 ring-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300',
+  I: 'bg-slate-500/10 text-slate-600 ring-1 ring-slate-500/30 dark:bg-slate-500/15 dark:text-slate-300',
+  B: 'bg-amber-500/10 text-amber-700 ring-1 ring-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300',
+  T: 'bg-sky-500/10 text-sky-700 ring-1 ring-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300',
+  P: 'bg-violet-500/10 text-violet-700 ring-1 ring-violet-500/30 dark:bg-violet-500/15 dark:text-violet-300',
+};
+
+const STATUS_BADGE_FALLBACK =
   'bg-slate-500/10 text-slate-600 ring-1 ring-slate-500/30 dark:bg-slate-500/15 dark:text-slate-300';
 
-function stateBadge(state: string): string {
-  return STATE_BADGE[state.trim().toLowerCase()] ?? STATE_BADGE_FALLBACK;
+function statusBadge(status: string): string {
+  return STATUS_BADGE[status.trim().toUpperCase()] ?? STATUS_BADGE_FALLBACK;
 }
 
 function MonitorRow({ process }: { process: MonitorProcess }) {
+  const status = process.status.trim().toUpperCase();
   return (
     <tr className="border-b border-slate-200 last:border-b-0 dark:border-slate-800/80">
       <td className="whitespace-nowrap px-4 py-3">
         <span className="inline-flex items-center gap-1.5 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
           <Activity className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
-          {process.num}
+          {process.id}
         </span>
       </td>
       <td className="whitespace-nowrap px-4 py-3">
@@ -42,57 +63,32 @@ function MonitorRow({ process }: { process: MonitorProcess }) {
       </td>
       <td className="whitespace-nowrap px-4 py-3">
         <span
-          className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-medium capitalize ${stateBadge(process.state)}`}
+          className={`inline-flex rounded-full px-2.5 py-0.5 font-mono text-xs font-medium ${statusBadge(process.status)}`}
+          title={STATUS_LABELS[status] ?? undefined}
         >
-          {process.state || 'unknown'}
+          {status || '—'}
         </span>
       </td>
       <td className="whitespace-nowrap px-4 py-3 text-sm text-slate-700 dark:text-slate-300">
         {process.user || <span className="text-slate-400 dark:text-slate-500">—</span>}
       </td>
       <td className="whitespace-nowrap px-4 py-3">
-        <span
-          className="inline-block max-w-32 truncate rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300"
-          title={
-            process.lastCmd && process.lastCmd !== process.cmd
-              ? `Last command: ${process.lastCmd}`
-              : process.cmd
-          }
-        >
-          {process.cmd || '—'}
+        <span className="inline-block max-w-24 truncate rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+          {process.prog || '—'}
         </span>
-      </td>
-      <td className="whitespace-nowrap px-4 py-3">
-        <span
-          className="inline-block max-w-40 truncate rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300"
-          title={process.client}
-        >
-          {process.client || '—'}
-        </span>
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 text-xs text-slate-500 dark:text-slate-400">
-        {process.since !== null ? (
-          formatTimestamp(process.since)
-        ) : (
-          <span className="text-slate-400 dark:text-slate-500">—</span>
-        )}
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-slate-500 dark:text-slate-400">
-        {process.progress !== null ? (
-          `${process.progress}%`
-        ) : (
-          <span className="text-slate-400 dark:text-slate-500">—</span>
-        )}
       </td>
       <td className="w-full max-w-0 px-4 py-3">
         <p
-          className="truncate text-sm text-slate-700 dark:text-slate-300"
-          title={process.description}
+          className="truncate font-mono text-sm text-slate-700 dark:text-slate-300"
+          title={process.args ?? undefined}
         >
-          {process.description || (
-            <span className="text-slate-400 dark:text-slate-500">No description</span>
+          {process.args || (
+            <span className="font-sans text-slate-400 dark:text-slate-500">No arguments</span>
           )}
         </p>
+      </td>
+      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-slate-500 dark:text-slate-400">
+        {process.time || <span className="text-slate-400 dark:text-slate-500">—</span>}
       </td>
     </tr>
   );
@@ -144,7 +140,7 @@ export default function MonitorView() {
       if (requestId !== requestIdRef.current) return;
       setProcesses(data);
       if (!isFiltered) {
-        setKnownMonitorServers(uniqueCommitServers(data));
+        setKnownMonitorServers(uniqueCommitServers(data.map(monitorIdentity)));
       }
     } catch (err) {
       if (requestId !== requestIdRef.current) return;
@@ -161,7 +157,7 @@ export default function MonitorView() {
   const loadTopology = useCallback(async () => {
     topologyControllerRef.current?.abort();
     const controller = new AbortController();
-    controllerRef.current = controller;
+    topologyControllerRef.current = controller;
     const requestId = ++topologyRequestIdRef.current;
     try {
       const res = await fetch('/api/v1/topology', { signal: controller.signal });
@@ -208,7 +204,7 @@ export default function MonitorView() {
   const commitServerOptions = useMemo(
     () =>
       uniqueCommitServers([
-        ...processes,
+        ...processes.map(monitorIdentity),
         ...knownMonitorServers.map((commitServer) => ({ commitServer })),
         ...topologyServers.map((commitServer) => ({ commitServer })),
       ]),
@@ -228,7 +224,7 @@ export default function MonitorView() {
     () =>
       processes.filter(
         (process) =>
-          commitServerMatches(process, selectedServers) &&
+          commitServerMatches(monitorIdentity(process), selectedServers) &&
           monitorMatchesQuery(process, query),
       ),
     [processes, selectedServers, query],
@@ -243,7 +239,7 @@ export default function MonitorView() {
             type="search"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search request, user, command, client…"
+            placeholder="Search PID, user, program, args…"
             aria-label="Search monitored processes"
             className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500/50 focus:outline-none focus:ring-1 focus:ring-indigo-500/30 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-100 dark:placeholder:text-slate-500"
           />
@@ -302,21 +298,19 @@ export default function MonitorView() {
               <table className="w-full min-w-[60rem] border-collapse text-left">
                 <thead>
                   <tr className="border-b border-slate-200 text-xs uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                    <th scope="col" className="px-4 py-3 font-medium">Request</th>
+                    <th scope="col" className="px-4 py-3 font-medium">PID</th>
                     <th scope="col" className="px-4 py-3 font-medium">Commit Server</th>
-                    <th scope="col" className="px-4 py-3 font-medium">State</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Status</th>
                     <th scope="col" className="px-4 py-3 font-medium">User</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Command</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Client</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Started</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Progress</th>
-                    <th scope="col" className="w-full px-4 py-3 font-medium">Description</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Program</th>
+                    <th scope="col" className="w-full px-4 py-3 font-medium">Arguments</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Elapsed</th>
                   </tr>
                 </thead>
                 <tbody>
                   {filtered.map((process) => (
                     <MonitorRow
-                      key={`${process.commitServer}:${process.num}`}
+                      key={`${process.commitServer}:${process.id}`}
                       process={process}
                     />
                   ))}

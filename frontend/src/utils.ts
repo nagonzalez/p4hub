@@ -50,19 +50,18 @@ export function changeMatchesQuery(change: Changelist, query: string): boolean {
   );
 }
 
-/** Case-insensitive monitor search across request number, user, client, command, state, and description. */
+/** Case-insensitive monitor search across PID, status, user, elapsed time, program, and args. */
 export function monitorMatchesQuery(monitor: MonitorProcess, query: string): boolean {
   if (!query) return true;
   const needle = query.trim().toLowerCase();
   if (!needle) return true;
   return (
-    String(monitor.num).includes(needle) ||
+    String(monitor.id).includes(needle) ||
+    monitor.status.toLowerCase().includes(needle) ||
     monitor.user.toLowerCase().includes(needle) ||
-    monitor.client.toLowerCase().includes(needle) ||
-    monitor.cmd.toLowerCase().includes(needle) ||
-    (monitor.lastCmd?.toLowerCase().includes(needle) ?? false) ||
-    monitor.state.toLowerCase().includes(needle) ||
-    monitor.description.toLowerCase().includes(needle)
+    (monitor.time?.toLowerCase().includes(needle) ?? false) ||
+    monitor.prog.toLowerCase().includes(needle) ||
+    (monitor.args?.toLowerCase().includes(needle) ?? false)
   );
 }
 

@@ -127,21 +127,24 @@ number) across commit servers before `limit` is applied.
 
 ### `p4_list_monitor`
 
-List monitored Perforce server processes (strictly read-only `p4 monitor show`)
-across every configured commit server with commit server attribution, request
-number, user, client, command, state, progress, and description. Processes are
-merged newest-first (by start time, then request number) across commit
-servers. Commit servers that refuse `p4 monitor show` (e.g. without `super` or
-`admin` privileges) are skipped individually so the other servers' results
-survive; the tool only fails when no commit server could be queried.
+List monitored Perforce server processes (strictly read-only
+`p4 -ztag monitor show -a -l`) across every configured commit server with
+commit server attribution, process id (PID), status, user, elapsed time,
+program, and command arguments. Processes are merged newest-first (by PID,
+with a deterministic commit-server tie-break) across commit servers. Commit
+servers that refuse `p4 monitor show` (e.g. without `super` or `admin`
+privileges) are skipped individually so the other servers' results survive;
+the tool only fails when every configured commit server failed (a healthy
+server reporting zero processes returns an empty list).
 
 - **Input schema:**
 
   | Argument | Type | Required | Description |
   | --- | --- | --- | --- |
   | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit processes to those commit servers. |
+  | `commitGroup` | string | no | Optional commit group identifier(s) (comma-separated for several) matching an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
 
-- **Output:** JSON array of monitor processes, each with `commitServer`, `num`, `user`, `description` (multiline-safe), `since` (unix epoch seconds; `null` when not reported), `client`, `cmd`, `lastCmd` (`null` when not reported), `progress` (0-100; `null` when not reported), and `state` (`active`, `done`, `suspended`, `aborted`, ...).
+- **Output:** JSON array of monitor processes, each with `commitServer`, `commitGroup` (commit root `ServerID`), `serverId` (the reporting commit server's `ServerID`), `id` (process identifier / PID reported by `p4 monitor show`), `status` (raw status character: `R`, `I`, `B`, `T`, `P`, ...), `user`, `time` (elapsed `HH:MM:SS` duration; `null` when not reported), `prog` (program, e.g. `p4`), and `args` (command arguments reported by `-a`; `null` when the process has no arguments). Fields like `client`/`host` require `p4 monitor show -e`, which this endpoint never passes.
 
 Non-string `depot` or `commitServer` arguments are rejected with JSON-RPC error
 `-32602` (invalid params).

@@ -227,7 +227,10 @@ pub struct Changelist {
 }
 
 /// One monitored Perforce server process, as reported by the read-only
-/// `p4 -ztag monitor show -a -l` command.
+/// `p4 -ztag monitor show -a -l` command. The fields mirror the real Helix
+/// Core `p4 monitor show` ztag schema: `id` (PID), `status`, `user`, `time`
+/// (elapsed `HH:MM:SS` duration), `prog`, and `args` (reported by `-a`).
+/// Fields like `client`/`host` require `-e` and are therefore not reported.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MonitorProcess {
@@ -241,30 +244,21 @@ pub struct MonitorProcess {
     pub commit_group: String,
     /// `ServerID` of the commit server reporting this process.
     pub server_id: String,
-    /// Monitor request number reported by `p4 monitor show` (`num`).
-    pub num: u64,
-    /// User who started the monitored command (`user`).
+    /// Process identifier reported by `p4 monitor show` (`id`, the PID).
+    pub id: u64,
+    /// Raw status character as reported by p4 (`status`): `R`, `I`, `B`,
+    /// `T`, `P`, ... Keep the raw value; UI layers map known codes to labels.
+    pub status: String,
+    /// User who started the monitored process (`user`).
     pub user: String,
-    /// Monitored command description, mapped from the multiline `desc`
-    /// field and made multiline-safe by
-    /// [`parse_ztag`](crate::p4::cli::parse_ztag).
-    pub description: String,
-    /// Start time reported by `p4 monitor show` (`since`, unix epoch seconds);
-    /// optional when the server omits it.
-    pub since: Option<i64>,
-    /// Client workspace the monitored command runs under (`client`).
-    pub client: String,
-    /// Command being monitored (`cmd`, e.g. `submit`, `reconcile`, `sync`).
-    pub cmd: String,
-    /// Last command executed by a multi-command process (`lastCmd`);
-    /// optional when the server omits it.
-    pub last_cmd: Option<String>,
-    /// Reported progress percentage (0-100, `progress`); optional when the
-    /// command does not report progress.
-    pub progress: Option<u32>,
-    /// Raw process state as reported by p4 (`active`, `done`, `suspended`,
-    /// `aborted`, ...).
-    pub state: String,
+    /// Elapsed run time reported by `p4 monitor show` (`time`), formatted as
+    /// `HH:MM:SS`; optional when the server omits it.
+    pub time: Option<String>,
+    /// Program of the monitored process (`prog`, e.g. `p4`).
+    pub prog: String,
+    /// Command arguments reported by `-a` (`args`, e.g. `submit -c 48233`);
+    /// optional when the process has no arguments or the server omits them.
+    pub args: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -615,19 +609,18 @@ pub fn sort_changelists_newest_first(changes: &mut [Changelist]) {
     });
 }
 
-/// Sorts merged monitor processes newest-first by start time, breaking ties
-/// by monitor request number.
+/// Sorts merged monitor processes newest-first by process identifier, with a
+/// deterministic commit-server tie-break.
 ///
-/// Monitor numbers are independent per commit server, so the merged
-/// cross-server list is re-sorted here: newest start first (larger request
-/// numbers are newer on tie), and processes without a reported `since` last.
+/// PIDs are independent per commit server, so the merged cross-server list
+/// is re-sorted here: larger PIDs (newer processes) first, ties broken by
+/// commit server identifier so the merged order stays deterministic.
 pub fn sort_monitors_newest_first(monitors: &mut [MonitorProcess]) {
     monitors.sort_by(|left, right| {
         right
-            .since
-            .unwrap_or(i64::MIN)
-            .cmp(&left.since.unwrap_or(i64::MIN))
-            .then_with(|| right.num.cmp(&left.num))
+            .id
+            .cmp(&left.id)
+            .then_with(|| left.commit_server.cmp(&right.commit_server))
     });
 }
 
@@ -1230,46 +1223,42 @@ mod tests {
 
     #[test]
     fn sorts_merged_monitors_newest_first_with_stable_ties() {
-        let process = |server: &str, num: u64, since: Option<i64>| MonitorProcess {
+        let process = |server: &str, id: u64| MonitorProcess {
             commit_server: server.to_string(),
             commit_group: server.to_string(),
             server_id: server.to_string(),
-            num,
+            id,
+            status: "R".into(),
             user: "alice".into(),
-            description: String::new(),
-            since,
-            client: "alice_ws".into(),
-            cmd: "submit".into(),
-            last_cmd: None,
-            progress: None,
-            state: "active".into(),
+            time: Some("0:00:05".into()),
+            prog: "p4".into(),
+            args: Some("submit".into()),
         };
 
-        // Two servers report overlapping request numbers; merge order is
-        // arbitrary.
+        // Two servers report overlapping PIDs; merge order is arbitrary.
         let mut monitors = vec![
-            process("commit-b", 100, Some(1_740_000_000)),
-            process("commit-a", 200, Some(1_740_086_400)),
-            process("commit-b", 300, None),
-            process("commit-a", 150, Some(1_739_000_000)),
-            process("commit-b", 150, Some(1_740_086_400)),
+            process("commit-b", 100),
+            process("commit-a", 200),
+            process("commit-b", 300),
+            process("commit-a", 150),
+            process("commit-b", 150),
         ];
         sort_monitors_newest_first(&mut monitors);
 
         let order: Vec<(u64, &str)> = monitors
             .iter()
-            .map(|monitor| (monitor.num, monitor.commit_server.as_str()))
+            .map(|monitor| (monitor.id, monitor.commit_server.as_str()))
             .collect();
         assert_eq!(
             order,
             vec![
-                // Same start time: the higher monitor number wins.
+                // Largest PID (newest process) first.
+                (300, "commit-b"),
                 (200, "commit-a"),
+                // Same PID on different servers: commit server breaks the tie.
+                (150, "commit-a"),
                 (150, "commit-b"),
                 (100, "commit-b"),
-                (150, "commit-a"),
-                // Processes without a reported start time sort last.
-                (300, "commit-b"),
             ]
         );
     }

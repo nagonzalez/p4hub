@@ -1075,28 +1075,26 @@ mod tests {
         let monitors = json.as_array().unwrap();
         assert_eq!(monitors.len(), 6);
 
-        // Merged newest start time first across commit servers.
+        // Merged newest first across commit servers.
         let top = &monitors[0];
-        assert_eq!(top["num"], 4821);
+        assert_eq!(top["id"], 22652);
+        assert_eq!(top["status"], "R");
         assert_eq!(top["user"], "alice");
-        assert_eq!(top["client"], "alice_game_ws");
-        assert_eq!(top["cmd"], "submit");
-        assert_eq!(top["lastCmd"], "submit");
-        assert_eq!(top["progress"], 62);
-        assert_eq!(top["state"], "active");
-        assert_eq!(top["since"], 1_740_086_500);
+        assert_eq!(top["time"], "0:02:41");
+        assert_eq!(top["prog"], "p4");
+        assert_eq!(top["args"], "submit -c 48233 //game/main/...");
         // Multi-commit-server first: full attribution on every entity.
         for process in monitors {
             assert_eq!(process["commitGroup"], process["commitServer"]);
             assert_eq!(process["serverId"], process["commitServer"]);
         }
         // Optional fields serialize as null when the server omits them.
-        let sync = monitors
+        let bare = monitors
             .iter()
-            .find(|process| process["cmd"] == "sync")
-            .expect("sync process");
-        assert!(sync["lastCmd"].is_null());
-        assert!(sync["progress"].is_null());
+            .find(|process| process["user"] == "erin")
+            .expect("bare process");
+        assert!(bare["time"].is_null());
+        assert!(bare["args"].is_null());
     }
 
     #[tokio::test]
@@ -1180,14 +1178,14 @@ mod tests {
         let body_json: Value = serde_json::from_slice(&body).unwrap();
         let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
         let monitors: Value = serde_json::from_str(text).unwrap();
-        let nums: Vec<u64> = monitors
+        let ids: Vec<u64> = monitors
             .as_array()
             .unwrap()
             .iter()
-            .map(|process| process["num"].as_u64().unwrap())
+            .map(|process| process["id"].as_u64().unwrap())
             .collect();
-        // EU monitor requests, merged newest-first.
-        assert_eq!(nums, vec![1_177, 1_176, 1_175]);
+        // EU monitor processes, merged newest-first.
+        assert_eq!(ids, vec![8_831, 8_802, 8_755]);
         assert!(text.contains("franz"));
         assert!(text.contains("commit-eu-central"));
     }

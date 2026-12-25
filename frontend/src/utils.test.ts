@@ -140,15 +140,12 @@ describe('monitorMatchesQuery', () => {
     commitServer: 'commit-us-west',
     commitGroup: 'commit-us-west',
     serverId: 'commit-us-west',
-    num: 4821,
+    id: 22652,
+    status: 'R',
     user: 'alice',
-    description: '//game/main/... - submitting changelist 48233',
-    since: 1_740_086_500,
-    client: 'alice_game_ws',
-    cmd: 'submit',
-    lastCmd: 'submit',
-    progress: 62,
-    state: 'active',
+    time: '0:02:41',
+    prog: 'p4',
+    args: 'submit -c 48233 //game/main/...',
     ...overrides,
   });
 
@@ -157,13 +154,14 @@ describe('monitorMatchesQuery', () => {
     expect(monitorMatchesQuery(monitor(), '   ')).toBe(true);
   });
 
-  it('matches request number, user, client, command, state, and description case-insensitively', () => {
-    expect(monitorMatchesQuery(monitor(), '4821')).toBe(true);
+  it('matches PID, status, user, elapsed time, program, and args case-insensitively', () => {
+    expect(monitorMatchesQuery(monitor(), '22652')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'r')).toBe(true);
     expect(monitorMatchesQuery(monitor(), 'ALICE')).toBe(true);
-    expect(monitorMatchesQuery(monitor(), 'game_ws')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), '0:02:41')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'P4')).toBe(true);
     expect(monitorMatchesQuery(monitor(), 'SUBMIT')).toBe(true);
-    expect(monitorMatchesQuery(monitor(), 'active')).toBe(true);
-    expect(monitorMatchesQuery(monitor(), 'changelist 48233')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'changelist')).toBe(false);
   });
 
   it('returns false for non-matching queries', () => {
@@ -171,9 +169,9 @@ describe('monitorMatchesQuery', () => {
   });
 
   it('tolerates monitor processes with missing optional fields', () => {
-    const sparse = monitor({ lastCmd: null, progress: null, since: null });
-    expect(monitorMatchesQuery(sparse, '4821')).toBe(true);
-    expect(monitorMatchesQuery(sparse, 'reconcile')).toBe(false);
+    const sparse = monitor({ time: null, args: null });
+    expect(monitorMatchesQuery(sparse, '22652')).toBe(true);
+    expect(monitorMatchesQuery(sparse, 'submit')).toBe(false);
   });
 });
 

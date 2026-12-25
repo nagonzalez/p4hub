@@ -256,99 +256,81 @@ fn mock_streams() -> Vec<Stream> {
     ]
 }
 
-/// Realistic `p4 -ztag monitor show -a -l` fixtures mirroring `CliP4Client`'s
-/// mapping of monitor show field shapes. Every process attributes to a commit
-/// server; `-a` also reports recently completed processes, and the optional
-/// fields (`lastCmd`, `progress`) are exercised. The fixture list is kept
-/// sorted newest start time first across both commit servers.
+/// Realistic `p4 -ztag monitor show -a -l` fixtures mirroring the real Helix
+/// Core monitor field set (`id`, `status`, `user`, `time`, `prog`, `args`).
+/// Every process attributes to a commit server; `-a` reports command
+/// arguments in `args`, and the optional fields (`time`, `args`) are
+/// exercised. The fixture list is kept sorted newest first across both commit
+/// servers.
 fn mock_monitor_processes() -> Vec<MonitorProcess> {
     let mut processes = vec![
         MonitorProcess {
             commit_server: COMMIT_US_WEST.into(),
             commit_group: COMMIT_US_WEST.into(),
             server_id: COMMIT_US_WEST.into(),
-            num: 4821,
+            id: 22652,
+            status: "R".into(),
             user: "alice".into(),
-            description: "//game/main/... - submitting changelist 48233".into(),
-            since: Some(1_740_086_500),
-            client: "alice_game_ws".into(),
-            cmd: "submit".into(),
-            last_cmd: Some("submit".into()),
-            progress: Some(62),
-            state: "active".into(),
+            time: Some("0:02:41".into()),
+            prog: "p4".into(),
+            args: Some("submit -c 48233 //game/main/...".into()),
         },
         MonitorProcess {
             commit_server: COMMIT_EU_CENTRAL.into(),
             commit_group: COMMIT_EU_CENTRAL.into(),
             server_id: COMMIT_EU_CENTRAL.into(),
-            num: 1177,
+            id: 8831,
+            status: "I".into(),
             user: "franz".into(),
-            description: "//tools/... - verifying depot metadata".into(),
-            since: Some(1_740_086_200),
-            client: "franz_tools_ws".into(),
-            cmd: "verify".into(),
-            last_cmd: Some("verify".into()),
-            progress: Some(15),
-            state: "active".into(),
+            time: Some("0:15:30".into()),
+            prog: "p4".into(),
+            args: Some("verify -p //tools/... //tools/depot/...".into()),
         },
         MonitorProcess {
             commit_server: COMMIT_US_WEST.into(),
             commit_group: COMMIT_US_WEST.into(),
             server_id: COMMIT_US_WEST.into(),
-            num: 4820,
+            id: 22410,
+            status: "R".into(),
             user: "bob".into(),
-            description:
-                "//engine/... - reconciling files\n\nVerified against the release manifest.".into(),
-            since: Some(1_740_086_000),
-            client: "bob_engine_ws".into(),
-            cmd: "reconcile".into(),
-            last_cmd: Some("reconcile".into()),
-            progress: Some(100),
-            state: "done".into(),
+            time: Some("1:15:03".into()),
+            prog: "p4".into(),
+            args: Some("reconcile -a //engine/...".into()),
         },
-        // Optional fields stay optional: a long-running `sync` that does not
-        // report progress and has no multi-command history.
+        // Optional fields stay optional: a process started without arguments
+        // (`args` omitted) that has not reported an elapsed time yet.
         MonitorProcess {
             commit_server: COMMIT_US_WEST.into(),
             commit_group: COMMIT_US_WEST.into(),
             server_id: COMMIT_US_WEST.into(),
-            num: 4819,
+            id: 22107,
+            status: "R".into(),
             user: "erin".into(),
-            description: "//game/dev/... - syncing files".into(),
-            since: Some(1_740_085_000),
-            client: "erin_game_ws".into(),
-            cmd: "sync".into(),
-            last_cmd: None,
-            progress: None,
-            state: "active".into(),
+            time: None,
+            prog: "p4".into(),
+            args: None,
         },
         MonitorProcess {
             commit_server: COMMIT_EU_CENTRAL.into(),
             commit_group: COMMIT_EU_CENTRAL.into(),
             server_id: COMMIT_EU_CENTRAL.into(),
-            num: 1176,
+            id: 8802,
+            status: "B".into(),
             user: "carol".into(),
-            description: "//spec/... - populating from //spec/src/...".into(),
-            since: Some(1_740_084_000),
-            client: "carol_spec_ws".into(),
-            cmd: "populate".into(),
-            last_cmd: Some("copy".into()),
-            progress: Some(100),
-            state: "done".into(),
+            time: Some("0:00:48".into()),
+            prog: "p4".into(),
+            args: Some("populate -p //spec/...".into()),
         },
         MonitorProcess {
             commit_server: COMMIT_EU_CENTRAL.into(),
             commit_group: COMMIT_EU_CENTRAL.into(),
             server_id: COMMIT_EU_CENTRAL.into(),
-            num: 1175,
+            id: 8755,
+            status: "P".into(),
             user: "lena".into(),
-            description: "//tools/... - copying legacy tools".into(),
-            since: Some(1_740_083_000),
-            client: "lena_tools_ws".into(),
-            cmd: "copy".into(),
-            last_cmd: Some("copy".into()),
-            progress: None,
-            state: "aborted".into(),
+            time: Some("0:00:00".into()),
+            prog: "p4".into(),
+            args: Some("copy //tools/legacy/... //tools/...".into()),
         },
     ];
     sort_monitors_newest_first(&mut processes);
@@ -956,16 +938,14 @@ mod tests {
         let client = MockP4Client;
         let monitors = client.list_monitor(None).await.expect("monitors");
         assert_eq!(monitors.len(), 6);
-        assert!(monitors.windows(2).all(|pair| {
-            pair[0].since.unwrap_or(i64::MIN) >= pair[1].since.unwrap_or(i64::MIN)
-        }));
+        assert!(monitors.windows(2).all(|pair| pair[0].id >= pair[1].id));
         for process in &monitors {
             assert!(
                 MOCK_COMMIT_SERVERS
                     .iter()
                     .any(|(id, _)| *id == process.commit_server),
                 "unattributed monitor {}: {}",
-                process.num,
+                process.id,
                 process.commit_server
             );
             assert_eq!(process.commit_group, process.commit_server);
@@ -973,13 +953,20 @@ mod tests {
         }
 
         let top = &monitors[0];
-        assert_eq!(top.num, 4821);
+        assert_eq!(top.id, 22652);
+        assert_eq!(top.status, "R");
         assert_eq!(top.user, "alice");
-        assert_eq!(top.client, "alice_game_ws");
-        assert_eq!(top.cmd, "submit");
-        assert_eq!(top.last_cmd.as_deref(), Some("submit"));
-        assert_eq!(top.progress, Some(62));
-        assert_eq!(top.state, "active");
+        assert_eq!(top.time.as_deref(), Some("0:02:41"));
+        assert_eq!(top.prog, "p4");
+        assert_eq!(top.args.as_deref(), Some("submit -c 48233 //game/main/..."));
+
+        // Optional fields stay optional when the server omits them.
+        let bare = monitors
+            .iter()
+            .find(|process| process.user == "erin")
+            .expect("bare process");
+        assert!(bare.time.is_none());
+        assert!(bare.args.is_none());
     }
 
     /// `commitServer` filters accept either the ServerID or the `p4` server

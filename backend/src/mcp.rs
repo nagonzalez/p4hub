@@ -173,7 +173,7 @@ pub async fn handle_mcp(
                     },
                     {
                         "name": "p4_list_monitor",
-                        "description": "List currently monitored Perforce server processes (read-only p4 monitor show) across every configured commit server, merged newest-first, with commit server attribution, request number, user, client, command, state, progress, and description. May require super or admin privileges on the commit servers.",
+                        "description": "List currently monitored Perforce server processes (read-only p4 monitor show) across every configured commit server, merged newest-first, with commit server attribution, process id (PID), status, user, elapsed time, program, and command arguments. May require super or admin privileges on the commit servers.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {

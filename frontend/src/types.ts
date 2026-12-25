@@ -152,20 +152,15 @@ export interface MonitorProcess {
   commitGroup: string;
   /** `ServerID` of the commit server reporting this process. */
   serverId: string;
-  /** Monitor request number reported by `p4 monitor show`. */
-  num: number;
+  /** Process identifier reported by `p4 monitor show` (the PID). */
+  id: number;
+  /** Raw status character as reported by p4 (`R`, `I`, `B`, `T`, `P`, ...). */
+  status: string;
   user: string;
-  /** Multiline-safe monitored command description. */
-  description: string;
-  /** Start time (unix epoch seconds); `null` when `p4` omits `since`. */
-  since: number | null;
-  client: string;
-  /** Command being monitored (`submit`, `reconcile`, `sync`, ...). */
-  cmd: string;
-  /** Last command of a multi-command process; `null` when not reported. */
-  lastCmd: string | null;
-  /** Reported progress percentage (0-100); `null` when not reported. */
-  progress: number | null;
-  /** Raw process state as reported by p4 (`active`, `done`, `suspended`, `aborted`, ...). */
-  state: string;
+  /** Elapsed run time as `HH:MM:SS`; `null` when `p4` omits `time`. */
+  time: string | null;
+  /** Program of the monitored process (`prog`, e.g. `p4`). */
+  prog: string;
+  /** Command arguments reported by `-a` (e.g. `submit -c 48233`); `null` when not reported. */
+  args: string | null;
 }

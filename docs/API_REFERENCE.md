@@ -423,15 +423,16 @@ curl "http://localhost:8080/api/v1/changes?commitServer=commit-eu-central"
 ## `GET /api/v1/monitor`
 
 Lists monitored Perforce server processes (backed by the strictly read-only
-`p4 -ztag monitor show -a -l`) across every configured commit server.
-Monitor request numbers are independent per commit server, so the merged
-result is always sorted newest-first (by start time, then by request number).
+`p4 -ztag monitor show -a -l`) across every configured commit server. Process
+identifiers (PIDs) are independent per commit server, so the merged result is
+always sorted newest-first (by PID, with a deterministic commit-server
+tie-break).
 
 Commit servers that refuse `p4 monitor show` (for example because the
 configured `p4` user lacks `super` or `admin` privileges) are logged and
 skipped individually, so one restricted server never hides the results of the
-others. The endpoint only fails with `502` when **no** configured commit
-server could be queried at all.
+others. The endpoint only fails with `502` when **every** configured commit
+server failed — a healthy server reporting zero processes returns `200 []`.
 
 **Query parameters**
 
@@ -455,35 +456,30 @@ curl "http://localhost:8080/api/v1/monitor?commitServer=commit-eu-central"
     "commitServer": "commit-us-west",
     "commitGroup": "commit-us-west",
     "serverId": "commit-us-west",
-    "num": 4821,
+    "id": 22652,
+    "status": "R",
     "user": "alice",
-    "description": "//game/main/... - submitting changelist 48233",
-    "since": 1740086500,
-    "client": "alice_game_ws",
-    "cmd": "submit",
-    "lastCmd": "submit",
-    "progress": 62,
-    "state": "active"
+    "time": "0:02:41",
+    "prog": "p4",
+    "args": "submit -c 48233 //game/main/..."
   }
 ]
 ```
 
-`MonitorProcess` fields:
+`MonitorProcess` fields (mirroring the real `p4 -ztag monitor show -a -l`
+field set; `client`/`host` require `-e`, which this endpoint never passes):
 
 | Field         | Type            | Description                                                        |
 |---------------|-----------------|--------------------------------------------------------------------|
 | `commitServer`| string          | Identifier of the commit server reporting the process.              |
 | `commitGroup` | string          | Commit group (commit root `ServerID`) the commit server belongs to. |
 | `serverId`    | string          | `ServerID` of the reporting commit server.                          |
-| `num`         | integer         | Monitor request number (`p4 monitor show`).                         |
-| `user`        | string          | User who started the monitored command.                             |
-| `description` | string          | Monitored command description; multiline-safe.                      |
-| `since`       | integer \| null | Start time (unix epoch seconds); `null` only when `p4` omits it.    |
-| `client`      | string          | Client workspace the command runs under.                            |
-| `cmd`         | string          | Command being monitored (`submit`, `reconcile`, `sync`, ...).       |
-| `lastCmd`     | string \| null  | Last command of a multi-command process; `null` when not reported.  |
-| `progress`    | integer \| null | Reported progress percentage (0-100); `null` when not reported.     |
-| `state`       | string          | Raw process state (`active`, `done`, `suspended`, `aborted`, ...).  |
+| `id`          | integer         | Process identifier (PID) reported by `p4 monitor show`.              |
+| `status`      | string          | Raw status character as reported by p4 (`R`, `I`, `B`, `T`, `P`, ...). |
+| `user`        | string          | User who started the monitored process.                             |
+| `time`        | string \| null  | Elapsed run time (`HH:MM:SS`); `null` only when `p4` omits it.      |
+| `prog`        | string          | Program of the monitored process (`prog`, e.g. `p4`).                |
+| `args`        | string \| null  | Command arguments reported by `-a`; `null` when the process has no arguments. |
 
 ---
 
