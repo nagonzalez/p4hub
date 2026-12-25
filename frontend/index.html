@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -7,8 +7,26 @@
     <link rel="icon" type="image/x-icon" href="/favicon.ico" />
     <link rel="apple-touch-icon" href="/logo.svg" />
     <title>p4hub — Perforce Topology & Health</title>
+    <script>
+      // Apply the theme before first paint to avoid a flash of the wrong
+      // theme. Mirrors the resolution logic in src/theme.ts (default: system).
+      (function () {
+        try {
+          var mode = localStorage.getItem('p4hub-theme');
+          if (mode !== 'system' && mode !== 'light' && mode !== 'dark') mode = 'system';
+          var dark =
+            mode === 'dark' ||
+            (mode === 'system' &&
+              typeof window.matchMedia === 'function' &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          if (dark) document.documentElement.classList.add('dark');
+        } catch (e) {
+          /* storage/matchMedia unavailable — fall back to light */
+        }
+      })();
+    </script>
   </head>
-  <body class="bg-slate-950 text-slate-100 antialiased">
+  <body class="bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

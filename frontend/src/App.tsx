@@ -5,14 +5,18 @@ import {
   Database,
   Hammer,
   MapPin,
+  Monitor,
+  Moon,
   RefreshCw,
   Server,
+  Sun,
   Terminal,
   Users,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import DepotsStreamsView from './DepotsStreamsView';
+import { useTheme, type ThemeMode } from './theme';
 import type { HealthStatus, ServerNode, ServerRole, TopologySnapshot } from './types';
 import { formatLag, formatRole, formatUptime } from './utils';
 import {
@@ -24,9 +28,12 @@ import {
 } from './topologyTree';
 
 const STATUS_BADGE: Record<HealthStatus, string> = {
-  healthy: 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30',
-  degraded: 'bg-amber-500/15 text-amber-300 ring-1 ring-amber-500/30',
-  offline: 'bg-rose-500/15 text-rose-300 ring-1 ring-rose-500/30',
+  healthy:
+    'bg-emerald-500/10 text-emerald-700 ring-1 ring-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300',
+  degraded:
+    'bg-amber-500/10 text-amber-700 ring-1 ring-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300',
+  offline:
+    'bg-rose-500/10 text-rose-700 ring-1 ring-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300',
 };
 
 type Tab = 'topology' | 'depots';
@@ -51,21 +58,65 @@ const ROLE_ICON: Record<ServerRole, typeof Server> = {
 };
 
 const ROLE_TONE: Record<ServerRole, string> = {
-  'commit-server': 'text-violet-400',
-  'edge-server': 'text-indigo-400',
-  'forwarding-replica': 'text-sky-400',
-  'build-replica': 'text-amber-400',
+  'commit-server': 'text-violet-600 dark:text-violet-400',
+  'edge-server': 'text-indigo-600 dark:text-indigo-400',
+  'forwarding-replica': 'text-sky-600 dark:text-sky-400',
+  'build-replica': 'text-amber-600 dark:text-amber-400',
 };
 
 const STATUS_DOT: Record<HealthStatus, string> = {
-  healthy: 'bg-emerald-400',
-  degraded: 'bg-amber-400',
-  offline: 'bg-rose-400',
+  healthy: 'bg-emerald-500 dark:bg-emerald-400',
+  degraded: 'bg-amber-500 dark:bg-amber-400',
+  offline: 'bg-rose-500 dark:bg-rose-400',
 };
+
+const THEME_OPTIONS: { mode: ThemeMode; label: string; Icon: typeof Monitor }[] = [
+  { mode: 'system', label: 'System', Icon: Monitor },
+  { mode: 'light', label: 'Light', Icon: Sun },
+  { mode: 'dark', label: 'Dark', Icon: Moon },
+];
+
+function ThemeToggle({
+  mode,
+  onChange,
+}: {
+  mode: ThemeMode;
+  onChange: (mode: ThemeMode) => void;
+}) {
+  return (
+    <div
+      role="group"
+      aria-label="Color theme"
+      className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-700/60 dark:bg-slate-800/60"
+    >
+      {THEME_OPTIONS.map(({ mode: option, label, Icon }) => {
+        const selected = option === mode;
+        return (
+          <button
+            key={option}
+            type="button"
+            onClick={() => onChange(option)}
+            aria-pressed={selected}
+            aria-label={`${label} theme`}
+            title={`${label} theme`}
+            className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition ${
+              selected
+                ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200 dark:bg-slate-950/70 dark:text-slate-100 dark:ring-slate-700'
+                : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+            }`}
+          >
+            <Icon className="h-3.5 w-3.5" />
+            <span className="hidden lg:inline">{label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 function TreeConnector({ children }: { children: React.ReactNode }) {
   return (
-    <li className="relative before:pointer-events-none before:absolute before:-left-5 before:top-[1.1rem] before:w-5 before:bg-slate-700/60 before:h-px">
+    <li className="relative before:pointer-events-none before:absolute before:-left-5 before:top-[1.1rem] before:w-5 before:bg-slate-300 before:h-px dark:before:bg-slate-700/60">
       {children}
     </li>
   );
@@ -95,20 +146,24 @@ function TreeNodeView({
       className={`group flex w-full items-center gap-3 rounded-lg border px-3.5 py-2.5 text-left transition ${
         isSelected
           ? 'border-indigo-500/50 bg-indigo-500/10 ring-1 ring-indigo-500/30'
-          : 'border-slate-800 bg-slate-900/70 hover:border-slate-600'
+          : 'border-slate-200 bg-white hover:border-slate-300 dark:border-slate-800 dark:bg-slate-900/70 dark:hover:border-slate-600'
       }`}
     >
       <Icon className={`h-4 w-4 shrink-0 ${ROLE_TONE[node.role]}`} />
       <span className="min-w-0 flex-1">
         <span className="flex items-center gap-2">
-          <span className="truncate font-mono text-sm font-semibold text-slate-100">{node.name}</span>
+          <span className="truncate font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
+            {node.name}
+          </span>
           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${STATUS_DOT[node.status]}`} />
         </span>
-        <span className="mt-0.5 block truncate text-xs text-slate-400">
+        <span className="mt-0.5 block truncate text-xs text-slate-500 dark:text-slate-400">
           {formatRole(node.role)} · <span className="font-mono">{node.region}</span>
         </span>
       </span>
-      <span className="shrink-0 font-mono text-[11px] text-slate-500">{formatLag(node.replicationLagMs)}</span>
+      <span className="shrink-0 font-mono text-[11px] text-slate-500">
+        {formatLag(node.replicationLagMs)}
+      </span>
     </button>
   );
 
@@ -118,7 +173,7 @@ function TreeNodeView({
     <TreeConnector>
       {button}
       {children.length > 0 && (
-        <ul className="ml-4 space-y-2 border-l border-slate-700/60 pl-5">
+        <ul className="ml-4 space-y-2 border-l border-slate-200 pl-5 dark:border-slate-700/60">
           {children.map((child) => (
             <TreeNodeView
               key={child.node.id}
@@ -145,12 +200,12 @@ function CommitGroupTree({
 }) {
   const descendantCount = countDescendants(root);
   return (
-    <section className="rounded-xl border border-slate-800 bg-slate-900/40 p-5">
+    <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900/40 dark:shadow-none">
       <div className="mb-4 flex flex-wrap items-center gap-3">
-        <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-400">
+        <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
           Commit Group · {root.node.name}
         </h2>
-        <span className="rounded-full bg-slate-800 px-2.5 py-0.5 text-xs text-slate-400">
+        <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-400">
           {descendantCount} downstream {descendantCount === 1 ? 'server' : 'servers'}
         </span>
       </div>
@@ -180,8 +235,8 @@ function FilterPills({
       aria-pressed={selected}
       className={`rounded-full px-3 py-1 text-xs font-medium transition ${
         selected
-          ? 'bg-indigo-500/20 text-indigo-300 ring-1 ring-indigo-500/40'
-          : 'bg-slate-800/80 text-slate-400 hover:text-slate-200'
+          ? 'bg-indigo-500/15 text-indigo-700 ring-1 ring-indigo-500/30 dark:bg-indigo-500/20 dark:text-indigo-300 dark:ring-indigo-500/40'
+          : 'bg-slate-100 text-slate-500 hover:text-slate-900 dark:bg-slate-800/80 dark:text-slate-400 dark:hover:text-slate-200'
       }`}
     >
       {option === 'all' ? `All ${label}` : formatRole(option as ServerRole)}
@@ -190,7 +245,9 @@ function FilterPills({
 
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      <span className="mr-1 text-xs font-medium uppercase tracking-wider text-slate-500">{label}</span>
+      <span className="mr-1 text-xs font-medium uppercase tracking-wider text-slate-500">
+        {label}
+      </span>
       {pill('all', value === 'all')}
       {options.map((option) => pill(option, value === option))}
     </div>
@@ -199,9 +256,11 @@ function FilterPills({
 
 function DetailRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="flex items-start justify-between gap-4 border-b border-slate-800/80 py-2.5 last:border-b-0">
-      <dt className="shrink-0 text-xs font-medium uppercase tracking-wider text-slate-500">{label}</dt>
-      <dd className="min-w-0 text-right text-sm text-slate-200">{children}</dd>
+    <div className="flex items-start justify-between gap-4 border-b border-slate-200 py-2.5 last:border-b-0 dark:border-slate-800/80">
+      <dt className="shrink-0 text-xs font-medium uppercase tracking-wider text-slate-500">
+        {label}
+      </dt>
+      <dd className="min-w-0 text-right text-sm text-slate-800 dark:text-slate-200">{children}</dd>
     </div>
   );
 }
@@ -222,23 +281,31 @@ function NodeDetailDrawer({
 
   return (
     <div className="fixed inset-0 z-50" role="dialog" aria-modal="true" aria-label={`${node.name} details`}>
-      <div className="absolute inset-0 bg-slate-950/60 backdrop-blur-sm" onClick={onClose} aria-hidden="true" />
-      <aside className="absolute right-0 top-0 flex h-full w-full max-w-md flex-col overflow-y-auto border-l border-slate-800 bg-slate-900 shadow-2xl">
-        <div className="flex items-start justify-between gap-3 border-b border-slate-800 p-5">
+      <div
+        className="absolute inset-0 bg-slate-950/60 backdrop-blur-sm"
+        onClick={onClose}
+        aria-hidden="true"
+      />
+      <aside className="absolute right-0 top-0 flex h-full w-full max-w-md flex-col overflow-y-auto border-l border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex items-start justify-between gap-3 border-b border-slate-200 p-5 dark:border-slate-800">
           <div className="flex items-center gap-3">
-            <div className={`flex h-10 w-10 items-center justify-center rounded-lg bg-slate-800 ring-1 ring-slate-700 ${ROLE_TONE[node.role]}`}>
+            <div
+              className={`flex h-10 w-10 items-center justify-center rounded-lg bg-slate-100 ring-1 ring-slate-200 dark:bg-slate-800 dark:ring-slate-700 ${ROLE_TONE[node.role]}`}
+            >
               <Icon className="h-5 w-5" />
             </div>
             <div>
-              <h2 className="font-mono text-base font-bold text-slate-100">{node.name}</h2>
-              <p className="text-xs text-slate-400">{formatRole(node.role)}</p>
+              <h2 className="font-mono text-base font-bold text-slate-900 dark:text-slate-100">
+                {node.name}
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">{formatRole(node.role)}</p>
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close details"
-            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+            className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
           >
             <X className="h-4 w-4" />
           </button>
@@ -246,7 +313,9 @@ function NodeDetailDrawer({
 
         <dl className="flex-1 px-5 py-2">
           <DetailRow label="Status">
-            <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium capitalize ${STATUS_BADGE[node.status]}`}>
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium capitalize ${STATUS_BADGE[node.status]}`}
+            >
               <span className={`h-1.5 w-1.5 rounded-full ${STATUS_DOT[node.status]}`} />
               {node.status}
             </span>
@@ -270,11 +339,11 @@ function NodeDetailDrawer({
               <span className="flex flex-wrap justify-end gap-1">
                 {chain.map((parent, index) => (
                   <span key={parent.id} className="inline-flex items-center gap-1">
-                    {index > 0 && <span className="text-slate-600">→</span>}
+                    {index > 0 && <span className="text-slate-400 dark:text-slate-600">→</span>}
                     <button
                       type="button"
                       onClick={() => onSelect(parent)}
-                      className="rounded-md bg-slate-800 px-2 py-0.5 font-mono text-xs text-slate-300 transition hover:bg-slate-700 hover:text-slate-100"
+                      className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-600 transition hover:bg-slate-200 hover:text-slate-900 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700 dark:hover:text-slate-100"
                     >
                       {parent.name}
                     </button>
@@ -294,6 +363,31 @@ function NodeDetailDrawer({
           </DetailRow>
         </dl>
       </aside>
+    </div>
+  );
+}
+
+function KpiCard({
+  label,
+  value,
+  detail,
+  icon: Icon,
+  iconTone,
+}: {
+  label: string;
+  value: string;
+  detail: string;
+  icon: typeof Activity;
+  iconTone: string;
+}) {
+  return (
+    <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900/60 dark:shadow-none">
+      <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+        <span>{label}</span>
+        <Icon className={`h-4 w-4 ${iconTone}`} />
+      </div>
+      <div className="mt-2 text-2xl font-bold">{value}</div>
+      <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{detail}</p>
     </div>
   );
 }
@@ -341,7 +435,7 @@ function TopologyView() {
     <div className="space-y-8">
       <div className="flex items-center justify-between gap-3">
         {snapshot ? (
-          <span className="rounded-md bg-slate-800 px-2.5 py-1 font-mono text-xs text-slate-300">
+          <span className="rounded-md bg-slate-100 px-2.5 py-1 font-mono text-xs text-slate-600 ring-1 ring-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:ring-slate-700/60">
             provider: {snapshot.provider} · MCP /mcp
           </span>
         ) : (
@@ -358,66 +452,50 @@ function TopologyView() {
       </div>
 
       {error && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200">
-          Unable to load Perforce topology from <code className="font-mono">/api/v1/topology</code>: {error}
+        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-700 dark:text-rose-200">
+          Unable to load Perforce topology from{' '}
+          <code className="font-mono">/api/v1/topology</code>: {error}
         </div>
       )}
 
       {snapshot && (
         <>
           <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
-            <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-              <div className="flex items-center justify-between text-xs text-slate-400">
-                <span>Cluster Health</span>
-                <Activity className="h-4 w-4 text-emerald-400" />
-              </div>
-              <div className="mt-2 text-2xl font-bold">
-                {snapshot.summary.healthyServers} / {snapshot.summary.totalServers}
-              </div>
-              <p className="mt-1 text-xs text-slate-400">
-                {snapshot.summary.degradedServers} degraded · {snapshot.summary.offlineServers} offline
-              </p>
-            </div>
-
-            <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-              <div className="flex items-center justify-between text-xs text-slate-400">
-                <span>Commit Servers</span>
-                <Database className="h-4 w-4 text-violet-400" />
-              </div>
-              <div className="mt-2 text-2xl font-bold">
-                {snapshot.summary.commitServerCount}
-              </div>
-              <p className="mt-1 text-xs text-slate-400">
-                {snapshot.groups.length} commit {snapshot.groups.length === 1 ? 'environment' : 'environments'} detected
-              </p>
-            </div>
-
-            <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-              <div className="flex items-center justify-between text-xs text-slate-400">
-                <span>Active Users</span>
-                <Users className="h-4 w-4 text-indigo-400" />
-              </div>
-              <div className="mt-2 text-2xl font-bold">{snapshot.summary.totalActiveUsers.toLocaleString()}</div>
-              <p className="mt-1 text-xs text-slate-400">Across all commit & edge nodes</p>
-            </div>
-
-            <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-              <div className="flex items-center justify-between text-xs text-slate-400">
-                <span>Active Commands</span>
-                <Terminal className="h-4 w-4 text-sky-400" />
-              </div>
-              <div className="mt-2 text-2xl font-bold">{snapshot.summary.totalActiveCommands}</div>
-              <p className="mt-1 text-xs text-slate-400">In-flight p4 monitor tasks</p>
-            </div>
-
-            <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-              <div className="flex items-center justify-between text-xs text-slate-400">
-                <span>Peak Replication Lag</span>
-                <Cpu className="h-4 w-4 text-amber-400" />
-              </div>
-              <div className="mt-2 text-2xl font-bold">{formatLag(snapshot.summary.maxReplicationLagMs)}</div>
-              <p className="mt-1 text-xs text-slate-400">Highest commit → edge delta</p>
-            </div>
+            <KpiCard
+              label="Cluster Health"
+              value={`${snapshot.summary.healthyServers} / ${snapshot.summary.totalServers}`}
+              detail={`${snapshot.summary.degradedServers} degraded · ${snapshot.summary.offlineServers} offline`}
+              icon={Activity}
+              iconTone="text-emerald-500 dark:text-emerald-400"
+            />
+            <KpiCard
+              label="Commit Servers"
+              value={String(snapshot.summary.commitServerCount)}
+              detail={`${snapshot.groups.length} commit ${snapshot.groups.length === 1 ? 'environment' : 'environments'} detected`}
+              icon={Database}
+              iconTone="text-violet-500 dark:text-violet-400"
+            />
+            <KpiCard
+              label="Active Users"
+              value={snapshot.summary.totalActiveUsers.toLocaleString()}
+              detail="Across all commit & edge nodes"
+              icon={Users}
+              iconTone="text-indigo-500 dark:text-indigo-400"
+            />
+            <KpiCard
+              label="Active Commands"
+              value={String(snapshot.summary.totalActiveCommands)}
+              detail="In-flight p4 monitor tasks"
+              icon={Terminal}
+              iconTone="text-sky-500 dark:text-sky-400"
+            />
+            <KpiCard
+              label="Peak Replication Lag"
+              value={formatLag(snapshot.summary.maxReplicationLagMs)}
+              detail="Highest commit → edge delta"
+              icon={Cpu}
+              iconTone="text-amber-500 dark:text-amber-400"
+            />
           </section>
 
           <div className="flex flex-col gap-2">
@@ -464,21 +542,27 @@ function TopologyView() {
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('topology');
+  const { mode, setMode } = useTheme();
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
-      <header className="border-b border-slate-800/80 bg-slate-900/50 backdrop-blur">
+    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      <header className="border-b border-slate-200 bg-white/80 backdrop-blur dark:border-slate-800/80 dark:bg-slate-900/50">
         <div className="mx-auto max-w-7xl px-6 pt-4">
-          <div className="flex items-center gap-3">
-            <img
-              src="/logo.svg"
-              alt="p4hub logo"
-              className="h-9 w-9 rounded-[14%] shadow-[0_0_16px_rgba(99,102,241,0.35)] ring-1 ring-indigo-500/30"
-            />
-            <div>
-              <h1 className="text-lg font-bold tracking-tight">p4hub</h1>
-              <p className="text-xs text-slate-400">Perforce Topology & Health Control Plane</p>
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-3">
+              <img
+                src="/logo.svg"
+                alt="p4hub logo"
+                className="h-9 w-9 shrink-0 rounded-[14%] shadow-[0_0_16px_rgba(99,102,241,0.35)] ring-1 ring-indigo-500/30"
+              />
+              <div className="min-w-0">
+                <h1 className="text-lg font-bold tracking-tight">p4hub</h1>
+                <p className="truncate text-xs text-slate-500 dark:text-slate-400">
+                  Perforce Topology & Health Control Plane
+                </p>
+              </div>
             </div>
+            <ThemeToggle mode={mode} onChange={setMode} />
           </div>
 
           <nav aria-label="Primary" className="mt-4 flex gap-1">
@@ -490,8 +574,8 @@ export default function App() {
                 aria-current={tab === item.id ? 'page' : undefined}
                 className={`rounded-t-lg px-4 py-2 text-sm font-medium transition ${
                   tab === item.id
-                    ? 'border-b-2 border-indigo-500 bg-indigo-500/10 text-indigo-300'
-                    : 'border-b-2 border-transparent text-slate-400 hover:text-slate-200'
+                    ? 'border-b-2 border-indigo-500 bg-indigo-500/10 text-indigo-600 dark:text-indigo-300'
+                    : 'border-b-2 border-transparent text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
                 }`}
               >
                 {item.label}
