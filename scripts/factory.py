@@ -166,7 +166,7 @@ REVIEW_ENABLED = os.environ.get("FACTORY_REVIEW_ENABLED", "true").strip().lower(
     "false",
     "0",
 )
-REVIEW_MODEL = os.environ.get("FACTORY_REVIEW_MODEL", "gemini-4-neon-xhigh")
+REVIEW_MODEL = os.environ.get("FACTORY_REVIEW_MODEL", "gemini-4-neon-medium")
 MAX_REVIEW_ROUNDS = int(os.environ.get("FACTORY_MAX_REVIEW_ROUNDS", "2"))
 # Number of open PRs reviewed concurrently (reviews also run in parallel with
 # local Basalt issue dispatch so the GPU is never idle during ~3m Neon reviews).
@@ -182,7 +182,7 @@ REVIEW_ESCALATE_MODEL = os.environ.get(
 # Claude fallbacks (isolated PR reviews & final escalation rounds) used when
 # the Gemini quota pool is exhausted or in cooldown.
 CLAUDE_REVIEW_MODEL = os.environ.get(
-    "FACTORY_CLAUDE_REVIEW_MODEL", "claude-opus-5-5-high"
+    "FACTORY_CLAUDE_REVIEW_MODEL", "claude-opus-5-5-medium"
 )
 CLAUDE_ESCALATE_MODEL = os.environ.get(
     "FACTORY_CLAUDE_ESCALATE_MODEL", "claude-opus-5-5-medium"
@@ -1230,7 +1230,7 @@ def recover_failed_prs() -> bool:
             if worktree.exists():
                 run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
             run(
-                ["git", "worktree", "add", "-b", branch, str(worktree), f"origin/{branch}"],
+                ["git", "worktree", "add", "--detach", str(worktree), f"origin/{branch}"],
                 cwd=REPO_ROOT,
             )
 
@@ -1322,7 +1322,7 @@ def recover_failed_prs() -> bool:
                         ],
                         cwd=worktree,
                     )
-                    push_res = run(["git", "push", "origin", branch], cwd=worktree, check=False)
+                    push_res = run(["git", "push", "origin", f"HEAD:{branch}"], cwd=worktree, check=False)
                     if push_res.returncode != 0:
                         retry_error = f"git push failed: {(push_res.stderr or push_res.stdout).strip()[:300]}"
                         log(f"[PR #{num}] {retry_error}")
