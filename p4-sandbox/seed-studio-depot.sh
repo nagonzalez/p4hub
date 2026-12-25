@@ -224,48 +224,56 @@ create_clients() {
 }
 
 # --- Register the commit server spec so `p4 -ztag servers` is not empty -------
-# NOTE: `p4 server -o <ServerID>` always exits 0, printing a fully commented
-# template spec (defaulting `Services: standard`) when no spec exists, so
-# existence must be probed for an uncommented `ServerID:` field instead of the
-# command exit status.
+# NOTE: `p4 server -o <ServerID>` always exits 0 and prints a template with
+# `ServerID: <ServerID>` even when no `db.server` record exists. Probe
+# `p4 -ztag servers` for a record with BOTH ServerID == $P4_SERVER_ID and
+# Services == commit-server.
+has_registered_commit_server() {
+  p4as "$P4USER" -ztag servers 2>/dev/null | awk -v id="$P4_SERVER_ID" '
+    /^\.\.\. ServerID / {
+      if (cur_id == id && cur_svc == "commit-server") found = 1
+      cur_id = $3; cur_svc = ""
+    }
+    /^\.\.\. Services / { cur_svc = $3 }
+    END {
+      if (cur_id == id && cur_svc == "commit-server") found = 1
+      exit (found ? 0 : 1)
+    }
+  '
+}
+
 register_server() {
   local spec_file
   spec_file="$(mktemp)"
   trap 'rm -f "$spec_file"' RETURN
 
-  if p4as "$P4USER" server -o "$P4_SERVER_ID" 2>/dev/null | grep -qE '^ServerID:'; then
-    log "server spec already registered: ${P4_SERVER_ID}"
-  else
-    # Seed a minimal commit-server spec with real spec fields (ServerID, Type,
-    # Name, Address, Services). The template's `Services: standard` default
-    # must not be written back, or the server registers as a standard server.
-    cat >"$spec_file" <<EOF
+  if has_registered_commit_server; then
+    log "commit server spec already registered: ${P4_SERVER_ID}"
+    return 0
+  fi
+
+  cat >"$spec_file" <<EOF
 ServerID:	${P4_SERVER_ID}
 Type:	server
 Name:	${P4_SERVER_ID}
 Address:	${P4PORT}
 Services:	commit-server
 EOF
-    if ! p4as "$P4USER" server -i <"$spec_file" >/dev/null 2>&1; then
-      # Non-fatal: the local commit server is still discoverable via `p4 servers`.
-      log "warning: p4 server spec registration failed; continuing"
-    fi
+  if ! p4as "$P4USER" server -i <"$spec_file" >/dev/null; then
+    err "p4 server -i failed for ${P4_SERVER_ID}"
+    return 1
   fi
 
-  # Verify the commit server role is reported. `-ztag servers` emits lines
-  # prefixed with `... ` and carries the role as `... Services commit-server`
-  # (there is no `Type:` ztag field for the server role).
   local i
   for i in 1 2 3 4 5; do
-    if p4as "$P4USER" -ztag servers 2>/dev/null \
-      | grep -qE '^\.\.\. Services[[:space:]]+commit-server'; then
+    if has_registered_commit_server; then
       log "commit server registered (ServerID: ${P4_SERVER_ID})"
       return 0
     fi
     sleep 1
   done
-  log "warning: no commit server found in p4 -ztag servers output"
-  return 0
+  err "commit server ${P4_SERVER_ID} not found in p4 -ztag servers after registration"
+  return 1
 }
 
 # --- File helpers --------------------------------------------------------------
@@ -288,7 +296,7 @@ write_file() {
 submit_as() {
   local user="$1" client="$2" desc="$3"; shift 3
   p4as "$user" -c "$client" add "$@" >/dev/null
-  if p4as "$user" -c "$client" opened | grep -q .; then
+  if p4as "$user" -c "$client" opened -c default 2>/dev/null | grep -q .; then
     p4as "$user" -c "$client" submit -d "$desc" >/dev/null
     log "submitted ($user@$client): $desc"
   else
@@ -298,11 +306,16 @@ submit_as() {
 
 # Open the given files (added via the client) in a fresh pending changelist.
 # Usage: open_pending <user> <client> <description> <file>...
-# Any of the files left opened from a previous partial run are reverted first
-# so `p4 add` does not fail on already-open files during retries.
+# Reverts opened files and removes any prior numbered pending changelists on
+# the client so retries never leak empty pending changelists.
 open_pending() {
   local user="$1" client="$2" desc="$3"; shift 3
   p4as "$user" -c "$client" revert "$@" >/dev/null 2>&1 || true
+  local existing_cl
+  for existing_cl in $(p4as "$user" -c "$client" changes -s pending -c "$client" 2>/dev/null | awk '/^Change / {print $2}'); do
+    p4as "$user" -c "$client" revert -c "$existing_cl" //... >/dev/null 2>&1 || true
+    p4as "$user" -c "$client" change -d "$existing_cl" >/dev/null 2>&1 || true
+  done
   p4as "$user" -c "$client" add "$@" >/dev/null
   local num
   num="$(printf 'Change:\tnew\n\nDescription:\n\t%s\n' "$desc" \
@@ -396,27 +409,19 @@ verify() {
     err "expected 1-2 pending changelists, found ${pending:-0}"
     return 1
   fi
-  log "verified: ${users} users, ${depots} depots, ${streams} streams, ${submitted} submitted + ${pending} pending changelists"
+  if ! has_registered_commit_server; then
+    err "commit server spec ${P4_SERVER_ID} (Services: commit-server) not registered"
+    return 1
+  fi
+  log "verified: ${users} users, ${depots} depots, ${streams} streams, ${submitted} submitted + ${pending} pending changelists, server ${P4_SERVER_ID}"
 }
 
 main() {
-  # Wait for p4d first, then apply the idempotency check. The guard must key
-  # off the LAST seeding artifact (submitted changelists across //platform,
-  # //sdk, and //release-tools), not //platform/main: streams are created
-  # before clients, server registration, and changelists, so a retry after a
-  # partial failure would otherwise exit 0 with a half-seeded depot and the
-  # entrypoint would mark it initialized. `p4 changes` exits 0 with empty
-  # output when nothing matches, so test for non-empty output.
+  # Wait for p4d first, then gate early exit on the complete post-seed criteria
+  # (verify) so a retry after any partial failure completes all remaining steps.
   wait_for_server
-  local seeded=1 d
-  for d in //platform/... //sdk/... //release-tools/...; do
-    if ! p4as "$P4USER" changes -s submitted "$d" 2>/dev/null | grep -q '^Change ' ; then
-      seeded=0
-      break
-    fi
-  done
-  if [ "$seeded" -eq 1 ]; then
-    log "studio depot already seeded (submitted changelists present); nothing to do"
+  if verify >/dev/null 2>&1; then
+    log "studio depot already fully seeded and verified; nothing to do"
     return 0
   fi
 
