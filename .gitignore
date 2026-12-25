@@ -4,5 +4,9 @@
 .env.*.local
 !.env.schema
 
+# Python
+__pycache__/
+*.pyc
+
 # OS / Editor
 .DS_Store
