@@ -643,7 +643,11 @@ class _StateDirTestCase(unittest.TestCase):
         self.addCleanup(patcher.stop)
         # Isolate the shared JSON state files too: their locked
         # read-modify-write sidecar lock files live next to them.
-        for attr in ("PR_RECOVERY_STATE_FILE", "PR_REVIEW_STATE_FILE"):
+        for attr in (
+            "PR_RECOVERY_STATE_FILE",
+            "PR_REVIEW_STATE_FILE",
+            "CONFLICT_RECOVERY_STATE_FILE",
+        ):
             p = mock.patch.object(
                 factory, attr, self.state_dir / f"test-{attr}.json"
             )
@@ -1571,6 +1575,258 @@ class DistillerTests(_StateDirTestCase):
             ok = factory.review_single_pr(pr, "gemini-4-neon-medium")
         self.assertTrue(ok)
         mock_distill.assert_not_called()
+
+
+def _dirty_pr(num: int = 42, branch: str = "factory/issue-42") -> dict:
+    return {
+        "number": num,
+        "title": "feat: overlapping area",
+        "url": f"https://github.com/nagonzalez/p4hub/pull/{num}",
+        "body": f"Closes #{num}",
+        "headRefName": branch,
+        "headRefOid": "deadbeef",
+        "author": {"login": "nagonzalez"},
+        "statusCheckRollup": [],
+        "mergeStateStatus": "DIRTY",
+        "mergeable": "CONFLICTING",
+    }
+
+
+def _git_run_spy(
+    merge_rc: int = 0,
+    unmerged_files: str = "",
+    porcelain: str = "M backend/src/api.rs\n",
+    push_rc: int = 0,
+    main_sha: str = "a" * 40,
+):
+    """Build a `factory.run` stand-in that fakes just enough git for the
+    DIRTY-PR conflict-recovery flow, while recording every command."""
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        joined = " ".join(cmd)
+        if "rev-parse" in joined and "origin/main" in joined:
+            return _completed(0, stdout=main_sha + "\n")
+        if "merge --no-edit origin/main" in joined:
+            return _completed(merge_rc)
+        if "--diff-filter=U" in joined:
+            return _completed(0, stdout=unmerged_files)
+        if "--porcelain" in joined:
+            return _completed(0, stdout=porcelain)
+        if "push" in cmd:
+            return _completed(push_rc)
+        if "diff" in joined:
+            return _completed(0, stdout="@@ conflict hunk @@")
+        return _completed(0)
+
+    return fake_run, calls
+
+
+class ConflictRecoveryTests(_StateDirTestCase):
+    """DIRTY PR auto-update: clean auto-merge push, conflicted worker
+    resolution, and the max-attempt needs-human guard."""
+
+    def _patch_env(
+        self,
+        prs: list[dict],
+        fake_run,
+        *,
+        basalt_ok: bool = True,
+        gate_ok: bool = True,
+        worker_rc: int = 0,
+        quota_hit: bool = False,
+    ):
+        worktrees = Path(self.state_dir) / "worktrees"
+        return (
+            mock.patch.object(factory, "fetch_open_factory_prs", return_value=prs),
+            mock.patch.object(factory, "run", side_effect=fake_run),
+            mock.patch.object(factory, "WORKTREES_DIR", worktrees),
+            mock.patch.object(factory, "check_basalt_available", return_value=(basalt_ok, "mock")),
+            mock.patch.object(factory, "run_verification_gate", return_value=(gate_ok, "gate")),
+            mock.patch.object(factory, "run_pi_worker", return_value=(worker_rc, "worker error")),
+            mock.patch.object(
+                factory, "run_cloud_burst", return_value=(worker_rc == 0, "burst output", quota_hit)
+            ),
+            mock.patch.object(factory, "select_cloud_model", return_value=("burst-model", "quota ok")),
+            mock.patch.object(factory, "burst_fallback_enabled", return_value=(True, "enabled")),
+            mock.patch.object(factory, "arm_auto_merge", return_value=True),
+            mock.patch.object(factory, "AUTO_MERGE", True),
+            mock.patch.object(factory, "log"),
+        )
+
+    def test_pr_is_dirty_detects_dirty_and_conflicting_states(self) -> None:
+        self.assertTrue(factory.pr_is_dirty({"mergeStateStatus": "DIRTY"}))
+        self.assertTrue(factory.pr_is_dirty({"mergeStateStatus": "CLEAN", "mergeable": "CONFLICTING"}))
+        self.assertFalse(factory.pr_is_dirty({"mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE"}))
+        self.assertFalse(factory.pr_is_dirty({}))
+
+    def test_clean_auto_merge_pushes_without_any_worker(self) -> None:
+        pr = _dirty_pr()
+        fake_run, calls = _git_run_spy(merge_rc=0, porcelain="")
+        (
+            p_prs,
+            p_run,
+            p_wt,
+            p_basalt,
+            p_gate,
+            p_pi,
+            p_burst,
+            p_select,
+            p_fallback,
+            p_arm,
+            _p_am,
+            _p_log,
+        ) = self._patch_env([pr], fake_run)
+        with p_prs, p_run, p_wt, p_basalt, p_gate, p_pi as mock_pi, p_burst as mock_burst, \
+                p_select, p_fallback, p_arm as mock_arm, _p_am, _p_log:
+            ok = factory.recover_dirty_prs()
+        self.assertTrue(ok)
+        # Clean merge: merge attempted, gate passed, pushed with zero tokens.
+        self.assertTrue(any("merge" in c and "--no-edit" in c for c in calls))
+        self.assertTrue(
+            any("push" in c and "HEAD:factory/issue-42" in c for c in calls)
+        )
+        mock_pi.assert_not_called()
+        mock_burst.assert_not_called()
+        # Auto-merge re-armed once pushed.
+        mock_arm.assert_called_once()
+        # Attempt tracker cleared for the PR after the successful update.
+        self.assertEqual(factory.load_pr_conflict_state(), {})
+
+    def test_conflicted_merge_dispatches_worker_commits_and_pushes(self) -> None:
+        pr = _dirty_pr()
+        fake_run, calls = _git_run_spy(
+            merge_rc=1,
+            unmerged_files="backend/src/api.rs\nfrontend/src/App.tsx\n",
+        )
+        (
+            p_prs,
+            p_run,
+            p_wt,
+            p_basalt,
+            p_gate,
+            p_pi,
+            p_burst,
+            p_select,
+            p_fallback,
+            p_arm,
+            _p_am,
+            _p_log,
+        ) = self._patch_env([pr], fake_run)
+        with p_prs, p_run, p_wt, p_basalt, p_gate, p_pi as mock_pi, p_burst as mock_burst, \
+                p_select, p_fallback, p_arm as mock_arm, _p_am, _p_log:
+            ok = factory.recover_dirty_prs()
+        self.assertTrue(ok)
+        # Local Basalt worker resolved the conflict (Basalt online).
+        mock_pi.assert_called_once()
+        mock_burst.assert_not_called()
+        prompt = mock_pi.call_args[0][0]
+        self.assertIn("backend/src/api.rs", prompt)
+        self.assertIn("frontend/src/App.tsx", prompt)
+        # Resolution committed and pushed as a merge commit.
+        commit_calls = [c for c in calls if "commit" in c]
+        self.assertTrue(any("resolve conflicts with origin/main" in " ".join(c) for c in commit_calls))
+        self.assertTrue(any("push" in c and "HEAD:factory/issue-42" in c for c in calls))
+        mock_arm.assert_called_once()
+        # Head SHA changed: attempt counters for the PR cleared.
+        self.assertEqual(factory.load_pr_conflict_state(), {})
+
+    def test_basalt_offline_falls_back_to_cloud_burst_worker(self) -> None:
+        pr = _dirty_pr()
+        fake_run, _calls = _git_run_spy(
+            merge_rc=1, unmerged_files="backend/src/mcp.rs\n"
+        )
+        (
+            p_prs,
+            p_run,
+            p_wt,
+            p_basalt,
+            p_gate,
+            p_pi,
+            p_burst,
+            p_select,
+            p_fallback,
+            p_arm,
+            _p_am,
+            _p_log,
+        ) = self._patch_env([pr], fake_run, basalt_ok=False)
+        with p_prs, p_run, p_wt, p_basalt, p_gate, p_pi as mock_pi, p_burst as mock_burst, \
+                p_select, p_fallback, p_arm, _p_am, _p_log:
+            ok = factory.recover_dirty_prs()
+        self.assertTrue(ok)
+        mock_pi.assert_not_called()
+        mock_burst.assert_called_once()
+
+    def test_exhausted_attempts_escalates_needs_human_with_files(self) -> None:
+        pr = _dirty_pr()
+        # Prior tick already burned both attempts against this main SHA.
+        factory.update_pr_conflict_state(
+            lambda s: s.update(
+                {
+                    "42@" + "a" * 40: {
+                        "attempts": factory.MAX_CONFLICT_ATTEMPTS,
+                        "files": ["backend/src/api.rs"],
+                    }
+                }
+            )
+        )
+        main_sha = "a" * 40
+        fake_run, calls = _git_run_spy(merge_rc=1, main_sha=main_sha)
+        with (
+            mock.patch.object(factory, "fetch_open_factory_prs", return_value=[pr]),
+            mock.patch.object(factory, "run", side_effect=fake_run),
+            mock.patch.object(factory, "WORKTREES_DIR", Path(self.state_dir) / "worktrees"),
+            mock.patch.object(factory, "set_labels") as mock_labels,
+            mock.patch.object(factory, "log"),
+        ):
+            ok = factory.recover_dirty_prs()
+        self.assertFalse(ok)
+        # The linked issue is labeled needs-human; the PR branch was never
+        # touched again (no git worktree churn, no merge attempt).
+        mock_labels.assert_called_once_with(42, add=["needs-human"])
+        self.assertFalse(any("worktree" in " ".join(c) for c in calls))
+        # The comment on issue #42 lists the conflicting files.
+        comment_body = next(
+            c[-1] for c in calls if "comment" in c and "issue" in c
+        )
+        self.assertIn("backend/src/api.rs", comment_body)
+
+    def test_worker_failures_burn_attempts_then_escalate(self) -> None:
+        pr = _dirty_pr()
+        fake_run, calls = _git_run_spy(
+            merge_rc=1,
+            unmerged_files="backend/src/p4/mod.rs\n",
+        )
+        (
+            p_prs,
+            p_run,
+            p_wt,
+            p_basalt,
+            p_gate,
+            p_pi,
+            p_burst,
+            p_select,
+            p_fallback,
+            p_arm,
+            _p_am,
+            _p_log,
+        ) = self._patch_env([pr], fake_run, worker_rc=1)
+        with p_prs, p_run, p_wt, p_basalt, p_gate, p_pi as mock_pi, p_burst, \
+                p_select, p_fallback, p_arm, _p_am, _p_log, \
+            mock.patch.object(factory, "set_labels") as mock_labels:
+            ok = factory.recover_dirty_prs()
+        self.assertFalse(ok)
+        # Worker ran once per attempt (both of the 2 attempts failed) ->
+        # escalation, and the branch was never pushed.
+        self.assertEqual(mock_pi.call_count, factory.MAX_CONFLICT_ATTEMPTS)
+        self.assertFalse(any("push" in c for c in calls))
+        mock_labels.assert_called_once_with(42, add=["needs-human"])
+        # The bounded tracker recorded the conflicting files for the PR.
+        state = factory.load_pr_conflict_state()
+        entry = next(v for k, v in state.items() if k.startswith("42@"))
+        self.assertEqual(entry["files"], ["backend/src/p4/mod.rs"])
+        self.assertEqual(entry["attempts"], factory.MAX_CONFLICT_ATTEMPTS)
 
 
 if __name__ == "__main__":

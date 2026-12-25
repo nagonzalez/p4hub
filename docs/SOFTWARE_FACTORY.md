@@ -296,6 +296,28 @@ Related settings reused by the loop: `FACTORY_AGY_BIN`, `FACTORY_GEMINI_MIN_QUOT
 
 ---
 
+## DIRTY PR Auto-Update & Conflict Resolution
+
+Parallel factory PRs that touch overlapping files (`backend/src/api.rs`, `backend/src/mcp.rs`, `backend/src/p4/mod.rs`, `frontend/src/App.tsx`, …) routinely turn **`mergeStateStatus: DIRTY`** the moment a sibling PR merges into `main` — even when they were already `APPROVED`. Instead of leaving them stuck until a human rebases, `recover_dirty_prs()` in `scripts/factory.py` auto-updates them on every tick, concurrently with reviews and issue dispatch (parallelize-first: distinct PRs update in parallel, each guarded by its own `pr-<N>.lock`):
+
+1. **Detection:** every open factory PR whose `mergeStateStatus` is `DIRTY` (or `mergeable == CONFLICTING`) is a candidate; the tick first fetches `origin/main` once and records its SHA.
+2. **Bounded tracker:** attempts are tracked **per PR + origin/main SHA** in `FACTORY_CONFLICT_RECOVERY_STATE_FILE`, capped by `FACTORY_MAX_CONFLICT_ATTEMPTS` (default `2`), so a genuinely stuck conflict can never loop forever.
+3. **Clean merge — zero LLM tokens:** the branch is checked out in a detached worktree (`git worktree add --detach`) and a plain `git merge --no-edit origin/main` is attempted first. When it merges cleanly and the full verification gate passes, `HEAD:<branch>` is pushed immediately — no worker, no tokens.
+4. **Conflicted merge — worker resolution:** when git reports conflict markers, the conflicted file list (`git diff --diff-filter=U`) plus the merge diff context is sent to a conflict-resolution worker — local Basalt `pi` (`qwen4`) preferred, cloud burst when Basalt is offline, escalate-role cloud model as the final-attempt fallback — which must integrate BOTH sides (PR feature + latest `main`), pass the full verification gate (`cargo fmt --check` / `clippy` / `test`, `pnpm typecheck/test/build`, Python tests), after which the resolution is committed and pushed.
+5. **Re-arm auto-merge:** once pushed, GitHub auto-merge (squash) is re-armed with the `in clean status` immediate-merge fallback, so approved PRs with green CI merge without human intervention.
+6. **Exhaustion guard:** if conflicts survive `FACTORY_MAX_CONFLICT_ATTEMPTS`, the linked issue is labeled `needs-human` with a concise comment listing the conflicting files (the PR is commented too when there is no linked issue).
+
+### Conflict Recovery Environment Variables
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `FACTORY_CONFLICT_RECOVERY` | `"true"` | Set `"false"`/`"0"` to disable DIRTY-PR auto-update entirely. |
+| `FACTORY_MAX_CONFLICT_ATTEMPTS` | `"2"` | Max conflict-resolution attempts per PR + origin/main SHA before `needs-human`. |
+| `FACTORY_CONFLICT_RECOVERY_STATE_FILE` | `"/tmp/p4hub-pr-conflicts.json"` | Bounded per-PR + main-SHA attempt tracker (cross-process locked read-modify-write). |
+| `FACTORY_CONFLICT_DIFF_MAX_CHARS` | `"120000"` | Truncation cap for the merge diff context injected into the worker prompt. |
+
+---
+
 ## Closed-Loop Review Distiller & Budgeted `docs/LESSONS_LEARNED.md`
 
 The factory learns from its own review history so local `qwen4` (and cloud burst) workers stop repeating the same mistakes across PRs:
