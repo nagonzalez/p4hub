@@ -6,6 +6,12 @@ maintainers), provisions an isolated git worktree per issue, runs the
 containerized `pi` coding worker against Basalt (qwen4), runs the local
 verification gate, and opens a GitHub Pull Request.
 
+It also runs post-PR CI auto-recovery: open factory PRs whose GitHub Actions
+checks have settled on FAILURE are automatically re-attempted by the local
+worker (capped via FACTORY_MAX_PR_FIX_ATTEMPTS, tracked per PR + head SHA in
+FACTORY_PR_RECOVERY_STATE_FILE), then escalated to a human (`needs-human`) if
+recovery attempts are exhausted. Set FACTORY_PR_RECOVERY=false to disable.
+
 Usage:
   varlock run -- python3 scripts/factory.py --dry-run
   varlock run -- python3 scripts/factory.py --issue 3
@@ -69,6 +75,18 @@ AUTO_MERGE = os.environ.get("FACTORY_AUTO_MERGE", "true").strip().lower() not in
     "0",
 )
 DEPLOY_STATE_FILE = Path(os.environ.get("FACTORY_DEPLOY_STATE_FILE", "/tmp/p4hub-deployed.sha"))
+
+# Post-PR CI auto-recovery: fix open factory PRs that fail GitHub Actions CI.
+PR_RECOVERY_ENABLED = os.environ.get("FACTORY_PR_RECOVERY", "true").strip().lower() not in (
+    "false",
+    "0",
+)
+MAX_PR_FIX_ATTEMPTS = int(os.environ.get("FACTORY_MAX_PR_FIX_ATTEMPTS", "2"))
+# Tracks recovery attempts per PR + head SHA so a stuck PR cannot loop forever.
+PR_RECOVERY_STATE_FILE = Path(
+    os.environ.get("FACTORY_PR_RECOVERY_STATE_FILE", "/tmp/p4hub-pr-recovery.json")
+)
+FAILED_CI_LOG_TAIL_CHARS = 2500
 
 
 def log(msg: str) -> None:
@@ -623,6 +641,380 @@ def process_issue(issue: dict) -> bool:
             run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
 
 
+# ---------------------------------------------------------------------------
+# Post-PR GitHub Actions CI auto-recovery
+# ---------------------------------------------------------------------------
+
+
+def load_pr_recovery_state() -> dict:
+    """Load {"<pr_number>@<head_sha>": attempt_count} from the temp state file."""
+    if not PR_RECOVERY_STATE_FILE.exists():
+        return {}
+    try:
+        data = json.loads(PR_RECOVERY_STATE_FILE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_pr_recovery_state(state: dict) -> None:
+    try:
+        PR_RECOVERY_STATE_FILE.write_text(json.dumps(state, indent=2) + "\n")
+    except OSError:
+        pass
+
+
+def fetch_open_factory_prs() -> list[dict]:
+    """Open PRs on factory branches strictly authored by allowlisted maintainers."""
+    res = run(
+        [
+            "gh",
+            "pr",
+            "list",
+            "--repo",
+            REPO,
+            "--state",
+            "open",
+            "--json",
+            "number,title,url,body,headRefName,headRefOid,author,statusCheckRollup",
+            "--limit",
+            "100",
+        ]
+    )
+    prs: list[dict] = []
+    for pr in json.loads(res.stdout):
+        author = (pr.get("author") or {}).get("login", "")
+        branch = pr.get("headRefName", "")
+        if author not in ALLOWED_AUTHORS:
+            continue
+        if not branch.startswith("factory/issue-"):
+            continue
+        prs.append(pr)
+    return prs
+
+
+def _check_is_failed(entry: dict) -> bool:
+    """A completed check counts as failed on FAILURE conclusion / status."""
+    if entry.get("__typename") == "StatusContext":
+        return (entry.get("state") or "").upper() == "FAILURE"
+    return (entry.get("conclusion") or "").upper() == "FAILURE"
+
+
+def _check_is_pending(entry: dict) -> bool:
+    if entry.get("__typename") == "StatusContext":
+        return (entry.get("state") or "").upper() in ("PENDING", "EXPECTED")
+    return (entry.get("conclusion") or "").upper() in (
+        "QUEUED",
+        "IN_PROGRESS",
+        "WAITING",
+        "PENDING",
+        "REQUESTED",
+    )
+
+
+def pr_has_settled_ci_failure(pr: dict) -> bool:
+    """True when a check has completed FAILURE and nothing is still running."""
+    rollup = [c for c in (pr.get("statusCheckRollup") or []) if c]
+    if any(_check_is_failed(c) for c in rollup):
+        return not any(_check_is_pending(c) for c in rollup)
+    return False
+
+
+def failed_run_ids(pr: dict) -> list[str]:
+    """Extract GitHub Actions run ids from failed check detail URLs."""
+    run_ids: list[str] = []
+    for entry in pr.get("statusCheckRollup") or []:
+        if not entry or not _check_is_failed(entry):
+            continue
+        m = re.search(r"/actions/runs/(\d+)", entry.get("detailsUrl") or "")
+        if m and m.group(1) not in run_ids:
+            run_ids.append(m.group(1))
+    return run_ids
+
+
+def fetch_failed_ci_log(run_ids: list[str], branch: str) -> str:
+    """Fetch failed CI logs via `gh run view --log-failed`, truncated cleanly."""
+    chunks: list[str] = []
+    for run_id in run_ids[:2]:
+        res = run(
+            ["gh", "run", "view", run_id, "--repo", REPO, "--log-failed"],
+            check=False,
+        )
+        if res.returncode == 0 and (res.stdout or "").strip():
+            chunks.append(res.stdout.strip())
+        else:
+            chunks.append(
+                f"(could not fetch log for run {run_id}: "
+                f"{(res.stderr or res.stdout or '').strip()[:300]})"
+            )
+    if not chunks:
+        # Fallback: discover the most recent failed run for the branch
+        res = run(
+            [
+                "gh",
+                "run",
+                "list",
+                "--repo",
+                REPO,
+                "--branch",
+                branch,
+                "--limit",
+                "5",
+                "--json",
+                "databaseId,conclusion",
+            ],
+            check=False,
+        )
+        if res.returncode == 0:
+            try:
+                runs = json.loads(res.stdout)
+                failed = [r for r in runs if (r.get("conclusion") or "") == "FAILURE"]
+                for r in failed[:2]:
+                    vres = run(
+                        ["gh", "run", "view", str(r["databaseId"]), "--repo", REPO, "--log-failed"],
+                        check=False,
+                    )
+                    if vres.returncode == 0:
+                        chunks.append(vres.stdout.strip())
+            except (ValueError, KeyError):
+                pass
+    log_text = "\n\n".join(chunks).strip()
+    return log_text[-FAILED_CI_LOG_TAIL_CHARS:]
+
+
+def linked_issue_number(pr: dict) -> int | None:
+    m = re.search(r"factory/issue-(\d+)", pr.get("headRefName", ""))
+    if m:
+        return int(m.group(1))
+    m = re.search(r"Closes #(\d+)", pr.get("body") or "")
+    return int(m.group(1)) if m else None
+
+
+def build_recovery_prompt(
+    pr: dict,
+    ci_log: str,
+    issue_num: int | None,
+    attempt: int,
+    retry_error: str | None = None,
+) -> str:
+    retry_text = ""
+    if retry_error:
+        retry_text = (
+            "\n\n## Previous Fix Failure (Fix This Too)\n"
+            f"```\n{retry_error}\n```"
+        )
+    issue_ref = f" (originating issue #{issue_num})" if issue_num else ""
+    return (
+        f"You are fixing failing GitHub Actions CI on an existing factory PR{issue_ref} "
+        f"in {REPO}.\n"
+        "Follow AGENTS.md strictly. Only edit files inside the current repository directory.\n"
+        "Do NOT run git commit or git push — the host orchestrator handles git.\n\n"
+        f"## PR: {pr['title']}\n"
+        f"Branch: {pr['headRefName']}\n\n"
+        "## Task\n"
+        "The CI checks on this PR failed. Diagnose the failure from the CI log below, "
+        "fix the root cause in the repository, and keep the change minimal and focused.\n"
+        "All existing tests must keep passing (the full verification gate runs next).\n\n"
+        f"## Failed CI Log (last {FAILED_CI_LOG_TAIL_CHARS} chars)\n"
+        f"```\n{ci_log or '(log unavailable — infer failure from the code and repository state)'}\n```"
+        f"{retry_text}\n\n"
+        f"Recovery attempt {attempt}/{MAX_PR_FIX_ATTEMPTS}.\n"
+        "Summarize what you changed and why it fixes the CI failure."
+    )
+
+
+def escalate_pr_to_human(pr: dict, reason: str) -> None:
+    """Comment on the PR and mark the linked issue `needs-human` to stop the loop."""
+    pr_num = pr["number"]
+    issue_num = linked_issue_number(pr)
+    body = (
+        "Factory CI auto-recovery exhausted its attempts for this PR. "
+        "Handing off to a human maintainer.\n\n"
+        f"```\n{reason[:1500]}\n```"
+    )
+    run(
+        ["gh", "pr", "comment", str(pr_num), "--repo", REPO, "--body", body],
+        check=False,
+    )
+    if issue_num:
+        set_labels(issue_num, add=["needs-human"])
+        log(f"[PR #{pr_num}] Linked issue #{issue_num} labeled needs-human.")
+    log(f"[PR #{pr_num}] Escalated to human after exhausting recovery attempts.")
+
+
+def recover_failed_prs() -> bool:
+    """Post-PR CI auto-recovery: fix open factory PRs failing GitHub Actions.
+
+    Attempt counts are tracked per PR + head SHA in PR_RECOVERY_STATE_FILE.
+    Once FACTORY_MAX_PR_FIX_ATTEMPTS is exhausted for a given head SHA the PR
+    is escalated to a human (PR comment + `needs-human` on the linked issue)
+    so the loop cannot run forever.
+    """
+    if not PR_RECOVERY_ENABLED:
+        log("PR recovery: disabled (FACTORY_PR_RECOVERY=false); skipping.")
+        return True
+
+    try:
+        prs = fetch_open_factory_prs()
+    except subprocess.CalledProcessError as exc:
+        log(f"PR recovery: could not list PRs: {(exc.stderr or exc.stdout or '').strip()[:200]}")
+        return False
+
+    failing = [pr for pr in prs if pr_has_settled_ci_failure(pr)]
+    if not failing:
+        log(f"PR recovery: {len(prs)} open factory PR(s), no settled CI failures.")
+        return True
+
+    state = load_pr_recovery_state()
+    all_ok = True
+    touched = False
+    for pr in failing:
+        num = pr["number"]
+        branch = pr["headRefName"]
+        head_sha = pr.get("headRefOid") or "unknown"
+        key = f"{num}@{head_sha}"
+        attempts = int(state.get(key, 0))
+        url = pr.get("url", "")
+
+        if attempts >= MAX_PR_FIX_ATTEMPTS:
+            escalate_pr_to_human(
+                pr,
+                f"Recovery attempted {attempts} time(s) for head {head_sha[:12]} "
+                f"without producing a green fix.",
+            )
+            touched = True
+            continue
+
+        log(f"[PR #{num}] CI failure detected on {branch}; attempting recovery "
+            f"(attempt {attempts + 1}/{MAX_PR_FIX_ATTEMPTS}).")
+        ci_log = fetch_failed_ci_log(failed_run_ids(pr), branch)
+
+        worktree = WORKTREES_DIR / f"pr-{num}"
+        WORKTREES_DIR.mkdir(parents=True, exist_ok=True)
+        retry_error: str | None = None
+        fixed = False
+        try:
+            run(["git", "fetch", "origin", branch], cwd=REPO_ROOT)
+            if worktree.exists():
+                run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
+            run(
+                ["git", "worktree", "add", "-b", branch, str(worktree), f"origin/{branch}"],
+                cwd=REPO_ROOT,
+            )
+
+            for attempt in range(attempts + 1, MAX_PR_FIX_ATTEMPTS + 1):
+                attempts = attempt
+                state[key] = attempts
+                touched = True
+                save_pr_recovery_state(state)
+
+                prompt = build_recovery_prompt(
+                    pr, ci_log, linked_issue_number(pr), attempt, retry_error=retry_error
+                )
+                worker_res = run(
+                    [
+                        "docker",
+                        "run",
+                        "--rm",
+                        "-e",
+                        "BASALT_API_KEY",
+                        "-e",
+                        "BASALT_OPENAI_BASE_URL",
+                        "-e",
+                        "CARGO_TARGET_DIR=/cargo-target",
+                        "-v",
+                        "p4hub-cargo-registry:/usr/local/cargo/registry",
+                        "-v",
+                        "p4hub-cargo-target:/cargo-target",
+                        "-v",
+                        f"{worktree}:/workspace",
+                        WORKER_IMAGE,
+                        "--offline",
+                        "--no-session",
+                        "--provider",
+                        "basalt",
+                        "--model",
+                        BASALT_MODEL,
+                        "-p",
+                        prompt,
+                    ],
+                    check=False,
+                )
+                if worker_res.returncode != 0:
+                    retry_error = (
+                        worker_res.stderr or worker_res.stdout or "Worker exited non-zero"
+                    ).strip()
+                    log(f"[PR #{num}] Recovery worker error: {retry_error[:300]}")
+                    continue
+
+                ok, gate_msg = run_verification_gate(worktree)
+                if ok:
+                    diff = run(["git", "status", "--porcelain"], cwd=worktree).stdout.strip()
+                    if not diff:
+                        retry_error = "Worker produced no changes."
+                        log(f"[PR #{num}] {retry_error}")
+                        continue
+                    run(["git", "add", "-A"], cwd=worktree)
+                    run(
+                        [
+                            "git",
+                            "commit",
+                            "-m",
+                            f"fix: CI auto-recovery for {branch}",
+                        ],
+                        cwd=worktree,
+                    )
+                    push_res = run(["git", "push", "origin", branch], cwd=worktree, check=False)
+                    if push_res.returncode != 0:
+                        retry_error = f"git push failed: {(push_res.stderr or push_res.stdout).strip()[:300]}"
+                        log(f"[PR #{num}] {retry_error}")
+                        continue
+                    log(f"[PR #{num}] Pushed CI fix to {branch}; GitHub Actions will re-run.")
+                    if AUTO_MERGE:
+                        am_res = run(
+                            [
+                                "gh",
+                                "pr",
+                                "merge",
+                                url,
+                                "--repo",
+                                REPO,
+                                "--auto",
+                                "--squash",
+                                "--delete-branch",
+                            ],
+                            check=False,
+                        )
+                        if am_res.returncode == 0:
+                            log(f"[PR #{num}] Re-armed GitHub auto-merge (squash).")
+                        else:
+                            log(
+                                f"[PR #{num}] Could not re-arm auto-merge: "
+                                f"{(am_res.stderr or am_res.stdout).strip()[:200]}"
+                            )
+                    # Head SHA changed: clear stale attempt counters for this PR
+                    stale = [k for k in state if k.startswith(f"{num}@")]
+                    for k in stale:
+                        state.pop(k, None)
+                    save_pr_recovery_state(state)
+                    fixed = True
+                    break
+                retry_error = gate_msg
+                log(f"[PR #{num}] Local verification gate failed: {gate_msg[:300]}")
+        finally:
+            if worktree.exists():
+                run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
+
+        if not fixed:
+            escalate_pr_to_human(
+                pr,
+                retry_error or f"Recovery failed for head {head_sha[:12]}.",
+            )
+            all_ok = False
+
+    return all_ok
+
+
 def sync_and_deploy_if_needed() -> None:
     """Continuous local deployment: fast-forward local main and rebuild the
     p4hub container whenever origin/main advances."""
@@ -701,6 +1093,7 @@ def main() -> int:
     try:
         if not args.dry_run:
             sync_and_deploy_if_needed()
+            recover_failed_prs()
 
         issues = fetch_ready_issues(issue_number=args.issue)
         if not issues:
