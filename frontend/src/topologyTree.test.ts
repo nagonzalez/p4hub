@@ -210,6 +210,52 @@ describe('composite (commitGroup, serverId) identity', () => {
     expect(getParentChain([commitA, edgeA, commitB, orphanB], orphanB)).toEqual([]);
   });
 
+  it('resolves a grouped parent referenced by its id when its serverId differs', () => {
+    // Mirrors `stamps_composite_identity_defaulting_to_the_commit_root_server_id`
+    // in the backend: the parent reports a provider `serverId` distinct from
+    // its `id`, while the child's `parentId` references the parent's `id`.
+    // The child must attach under the parent (not be detached into a
+    // top-level root) for both the forest and the parent chain.
+    const commit = server('p4-commit-01', { role: 'commit-server', parentId: null });
+    const edgeA = server('edge-a', {
+      role: 'edge-server',
+      parentId: 'p4-commit-01',
+      commitGroup: 'p4-commit-01',
+      serverId: 'edge-a-id',
+    });
+    const fwdA = server('fwd-a', {
+      role: 'forwarding-replica',
+      parentId: 'edge-a',
+      commitGroup: 'p4-commit-01',
+    });
+
+    const servers = [commit, edgeA, fwdA];
+    const roots = buildTopologyForest(servers);
+    expect(roots.map((root) => root.node.id)).toEqual(['p4-commit-01']);
+    expect(roots[0]!.children.map((child) => child.node.id)).toEqual(['edge-a']);
+    expect(roots[0]!.children[0]!.children.map((child) => child.node.id)).toEqual(['fwd-a']);
+
+    // The parent chain resolves through the id-referenced parent too.
+    expect(getParentChain(servers, fwdA).map((node) => node.id)).toEqual([
+      'p4-commit-01',
+      'edge-a',
+    ]);
+
+    // A grouped node in another group referencing the same id still never
+    // cross-wires: it stays a root instead of attaching under group A.
+    const foreignReplica = server('fwd-b', {
+      role: 'forwarding-replica',
+      parentId: 'edge-a',
+      commitGroup: 'p4-commit-02',
+    });
+    const rootsWithForeign = buildTopologyForest([...servers, foreignReplica]);
+    expect(rootsWithForeign.map((root) => root.node.id)).toEqual([
+      'p4-commit-01',
+      'fwd-b',
+    ]);
+    expect(rootsWithForeign[1]!.children).toHaveLength(0);
+  });
+
   it('keys composite identities unambiguously for colon-containing ids', () => {
     // Fallback `P4PORT`-derived ids like `ssl:host:1666` contain colons; a
     // bare `:` delimiter would make these two distinct identities collide.

@@ -63,30 +63,43 @@ export function serverKey(node: ServerNode): string {
 }
 
 /**
- * Builds lookup maps keyed by the composite `(commitGroup, serverId)` identity
- * plus a global id map used only as a fallback for legacy payloads that carry
- * no commit-group context. Nodes with an explicit `commitGroup` must never be
- * resolved through the global fallback, so cross-group wiring is impossible.
+ * Builds lookup maps keyed by the composite `(commitGroup, serverId)`
+ * identity, a group-scoped id map, and a global id map used only as a
+ * fallback for legacy payloads that carry no commit-group context. Nodes
+ * with an explicit `commitGroup` must never be resolved through the global
+ * fallback, so cross-group wiring is impossible.
  */
 function indexServers(servers: ServerNode[]): {
   byKey: Map<string, ServerNode>;
   byId: Map<string, ServerNode>;
   /**
-   * Resolves a parent by `(commitGroup, serverId)`. The global id fallback is
-   * only consulted when `legacy` is true (the looking-up node has no
-   * `commitGroup`); grouped nodes resolve strictly within their own group.
+   * Resolves a parent by `(commitGroup, serverId)`, falling back to the
+   * parent's `id` **within the same commit group** (a child may reference a
+   * parent whose reported `serverId` differs from its `id`). The global id
+   * fallback is only consulted when `legacy` is true (the looking-up node has
+   * no `commitGroup`); grouped nodes resolve strictly within their own group.
    */
   find: (commitGroup: string, serverId: string, legacy: boolean) => ServerNode | undefined;
 } {
   const byKey = new Map<string, ServerNode>();
   const byId = new Map<string, ServerNode>();
+  // Group-scoped index keyed by `(commitGroup, id)` so a grouped parent whose
+  // `serverId` differs from its `id` still resolves when a child's `parentId`
+  // references the parent's `id`.
+  const byGroupId = new Map<string, ServerNode>();
   for (const server of servers) {
     byKey.set(serverKey(server), server);
+    const groupKey = `${commitGroupOf(server)}\u0000${server.id}`;
+    if (!byGroupId.has(groupKey)) byGroupId.set(groupKey, server);
     if (!byId.has(server.id)) byId.set(server.id, server);
   }
   const find = (commitGroup: string, serverId: string, legacy: boolean): ServerNode | undefined => {
     const scoped = byKey.get(`${commitGroup}\u0000${serverId}`);
     if (scoped) return scoped;
+    // Same-group lookup by `id`: parents may be referenced by their `id`
+    // even when the provider reported a distinct `serverId`.
+    const sameGroupById = byGroupId.get(`${commitGroup}\u0000${serverId}`);
+    if (sameGroupById) return sameGroupById;
     if (!legacy) return undefined;
     // Fallback for legacy payloads without `commitGroup` context: resolve the
     // parent by id globally (first occurrence wins).

@@ -260,11 +260,13 @@ pub fn commit_group_of(node: &ServerNode) -> &str {
 
 /// Walks the `parent_id` chain from `start` toward its commit server root.
 ///
-/// Parent lookups are scoped to the current node's own `commit_group` whenever
-/// it is non-empty, so a duplicated downstream `ServerID` (e.g. a
-/// `shared-edge` present in two commit groups) can never resolve through a
-/// node belonging to a different commit group. Nodes without an explicit
-/// `commit_group` resolve by `id` alone (legacy/unordered payloads).
+/// Parent lookups are scoped to the current node's own effective commit
+/// group (`commit_group_of`) whenever it has one, so a duplicated downstream
+/// `ServerID` (e.g. a `shared-edge` present in two commit groups) can never
+/// resolve through a node belonging to a different commit group. Grouped
+/// lookups match either the parent's `id` or its effective `server_id`.
+/// Nodes without an explicit `commit_group` resolve by `id` alone
+/// (legacy/unordered payloads).
 ///
 /// Returns the root [`ServerNode`] itself, or `None` when the chain hits a
 /// cycle, a dangling parent reference, or a node that is not a primary root (a
@@ -289,12 +291,21 @@ fn resolve_commit_root_node<'a>(
         }
         let parent_id = current.parent_id.as_deref()?;
         let current_group = current.commit_group.as_str();
+        // A parent may be referenced either by its `id` or by its
+        // provider-reported effective `server_id` (mirrors
+        // `is_composite_key_of`). Grouped lookups compare against
+        // `commit_group_of(s)` (not the raw `commit_group`) so an unstamped
+        // commit root still resolves via its own `id`; legacy (unstamped)
+        // lookups stay unscoped, matching by `id`/`server_id` alone.
+        let matches_parent =
+            |s: &&ServerNode| s.id == parent_id || effective_server_id(s) == parent_id;
         current = if current_group.is_empty() {
-            servers.iter().find(|s| s.id == parent_id)?
+            servers.iter().find(matches_parent)?
         } else {
             servers
                 .iter()
-                .find(|s| s.commit_group == current_group && s.id == parent_id)?
+                .filter(|s| commit_group_of(s) == current_group)
+                .find(matches_parent)?
         };
     }
 }
@@ -780,6 +791,48 @@ mod tests {
         stamp_commit_groups(&mut servers);
         assert_eq!(servers[1].server_id, "edge-a-id");
         assert_eq!(servers[1].commit_group, "p4-commit-01");
+    }
+
+    #[test]
+    fn stamps_groups_through_unstamped_roots_and_server_id_parents() {
+        // The commit root itself is still unstamped (`commit_group` empty)
+        // while its 1-hop child already carries `commit_group = <root.id>`
+        // and a 2-hop grandchild references its parent by the parent's
+        // provider-reported `server_id`, not its `id`. `resolve_commit_root_node`
+        // must walk the whole chain via `commit_group_of` + effective
+        // `server_id` instead of dropping the nodes.
+        let mut servers = vec![
+            node("p4-commit-01", ServerRole::CommitServer, None),
+            node("edge-a", ServerRole::EdgeServer, Some("p4-commit-01")),
+            node("fwd-a", ServerRole::ForwardingReplica, Some("edge-a-id")),
+        ];
+        servers[1].server_id = "edge-a-id".into();
+        servers[1].commit_group = "p4-commit-01".into();
+        // Root and grandchild are intentionally left unstamped.
+
+        stamp_commit_groups(&mut servers);
+
+        let groups: Vec<(&str, &str, &str)> = servers
+            .iter()
+            .map(|s| (s.id.as_str(), s.commit_group.as_str(), s.server_id.as_str()))
+            .collect();
+        assert_eq!(
+            groups,
+            vec![
+                ("p4-commit-01", "p4-commit-01", "p4-commit-01"),
+                ("edge-a", "p4-commit-01", "edge-a-id"),
+                // The 2-hop grandchild resolves through the stamped parent's
+                // effective `server_id`, never defaulting to its own `id`.
+                ("fwd-a", "p4-commit-01", "fwd-a"),
+            ]
+        );
+
+        // Grouping keeps the unstamped-root descendant as a member of the
+        // root's group instead of silently dropping it.
+        let groups = group_by_commit_server(&servers);
+        assert_eq!(groups.len(), 1);
+        let member_ids: Vec<&str> = groups[0].members.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(member_ids, vec!["edge-a", "fwd-a"]);
     }
 
     #[test]

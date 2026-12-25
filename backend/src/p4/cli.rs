@@ -1969,6 +1969,10 @@ esac"#,
 
         #[tokio::test]
         async fn get_topology_enriches_versions_and_keeps_duplicate_server_ids() {
+            // Serialize fake-`p4` script writes with every other fake-p4 test:
+            // concurrent `write_fake_p4` + subprocess spawns otherwise fail
+            // intermittently with `ETXTBSY` on Linux CI.
+            let _guard = fake_p4_script_lock().lock().await;
             // Two commit groups that reuse the same `ServerID` (`shared-edge`)
             // on their downstream servers, with `p4 -ztag servers` reporting
             // no versions: the composite `(commitGroup, serverId)` identity

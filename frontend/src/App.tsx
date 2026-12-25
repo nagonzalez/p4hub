@@ -381,7 +381,7 @@ function NodeDetailDrawer({
           </DetailRow>
           <DetailRow label="Commit group">
             <span className="font-mono text-xs" title="Commit group (commit root ServerID)">
-              {node.commitGroup || node.id}
+              {commitGroupOf(node)}
             </span>
           </DetailRow>
           <DetailRow label="Server ID">

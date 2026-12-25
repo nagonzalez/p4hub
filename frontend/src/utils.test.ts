@@ -225,6 +225,13 @@ describe('commit server filtering helpers', () => {
     expect(commitServerMatches({ commitServer: '\tcommit-eu-central' }, selected)).toBe(false);
   });
 
+  it('matches selected servers even when the selection has stray whitespace', () => {
+    // Selected pill values are trimmed on both sides, as documented.
+    const selected = ['  commit-us-west  '];
+    expect(commitServerMatches({ commitServer: 'commit-us-west' }, selected)).toBe(true);
+    expect(commitServerMatches({ commitServer: 'commit-eu-central' }, selected)).toBe(false);
+  });
+
   it('narrows a multi-server dataset the way the views combine filters', () => {
     const rows = [
       { commitServer: 'p4-commit-01', commitGroup: 'commit-us-west', name: 'game' },

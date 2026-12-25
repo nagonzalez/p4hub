@@ -127,7 +127,10 @@ export function commitServerMatches(
   selected: readonly string[],
 ): boolean {
   if (selected.length === 0) return true;
-  return commitServerIdentities(item).some((identity) => selected.includes(identity));
+  // Trim the selected entries too, so pills carrying stray whitespace still
+  // match the trimmed entity identities.
+  const selectedTrimmed = selected.map((entry) => entry.trim());
+  return commitServerIdentities(item).some((identity) => selectedTrimmed.includes(identity));
 }
 
 /** Human-readable label for every official Helix Core server/service role. */
