@@ -38,6 +38,8 @@ MAX_RETRIES = int(os.environ.get("FACTORY_MAX_RETRIES", "2"))
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKTREES_DIR = REPO_ROOT.parent / f"{REPO_ROOT.name}-worktrees"
 LOCK_FILE = Path(os.environ.get("FACTORY_LOCK_FILE", "/tmp/p4hub-factory.lock"))
+AUTO_DEPLOY = os.environ.get("FACTORY_AUTO_DEPLOY", "true").strip().lower()
+DEPLOY_STATE_FILE = Path(os.environ.get("FACTORY_DEPLOY_STATE_FILE", "/tmp/p4hub-deployed.sha"))
 
 
 def log(msg: str) -> None:
@@ -364,6 +366,63 @@ def process_issue(issue: dict) -> bool:
             run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
 
 
+def sync_and_deploy_if_needed() -> None:
+    """Continuous local deployment: fast-forward local main and rebuild the
+    p4hub container whenever origin/main advances."""
+    if AUTO_DEPLOY in ("false", "0"):
+        return
+    if not (REPO_ROOT / "docker-compose.yml").exists():
+        log("Auto-deploy: docker-compose.yml not found; skipping deploy.")
+        return
+
+    # Fetch latest origin/main (never fail the factory run on git errors)
+    fetch = run(["git", "fetch", "origin", "main"], cwd=REPO_ROOT, check=False)
+    if fetch.returncode != 0:
+        log("Auto-deploy: git fetch origin main failed; skipping deploy.")
+        return
+
+    origin_sha = run(
+        ["git", "rev-parse", "origin/main"], cwd=REPO_ROOT, check=False
+    ).stdout.strip()
+    if not origin_sha:
+        log("Auto-deploy: could not resolve origin/main SHA; skipping deploy.")
+        return
+
+    # Fast-forward local main only when we are on main and the checkout is clean
+    branch_res = run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=REPO_ROOT, check=False)
+    current_branch = branch_res.stdout.strip()
+    status = run(["git", "status", "--porcelain"], cwd=REPO_ROOT, check=False).stdout.strip()
+    if current_branch == "main" and not status:
+        ff = run(
+            ["git", "merge", "--ff-only", "origin/main"], cwd=REPO_ROOT, check=False
+        )
+        if ff.returncode == 0 and (ff.stdout or "").strip():
+            log(f"Auto-deploy: fast-forwarded local main to {origin_sha[:12]}.")
+        elif ff.returncode != 0:
+            log("Auto-deploy: fast-forward of local main failed; continuing with origin/main.")
+    else:
+        log(
+            f"Auto-deploy: on branch '{current_branch or '?'}' "
+            f"(clean={not status}); not fast-forwarding local main."
+        )
+
+    # Compare against last deployed SHA and rebuild if needed
+    last_sha = DEPLOY_STATE_FILE.read_text().strip() if DEPLOY_STATE_FILE.exists() else ""
+    if last_sha == origin_sha:
+        return
+
+    log(f"Auto-deploy: origin/main advanced ({last_sha[:12] or 'none'} -> {origin_sha[:12]}); rebuilding container...")
+    deploy = run(
+        ["docker", "compose", "up", "-d", "--build"], cwd=REPO_ROOT, check=False
+    )
+    if deploy.returncode != 0:
+        log("Auto-deploy: docker compose up failed; keeping previous deployed SHA.")
+        return
+
+    DEPLOY_STATE_FILE.write_text(origin_sha + "\n")
+    log(f"Auto-deploy: deployed {origin_sha[:12]} successfully.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="p4hub lightweight software factory orchestrator")
     parser.add_argument("--dry-run", action="store_true", help="List eligible issues without running workers")
@@ -383,6 +442,9 @@ def main() -> int:
         return 0
 
     try:
+        if not args.dry_run:
+            sync_and_deploy_if_needed()
+
         issues = fetch_ready_issues(issue_number=args.issue)
         if not issues:
             log("No eligible ready issues found.")
