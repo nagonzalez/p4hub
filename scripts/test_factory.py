@@ -595,6 +595,9 @@ class DependencyDagTests(unittest.TestCase):
         with (
             self._patch_meta(meta),
             mock.patch.object(factory, "fetch_ready_issues", return_value=ready),
+            # Keep the unit test hermetic: never shell out to a live
+            # `gh issue list` for in-progress issues.
+            mock.patch.object(factory, "_fetch_in_progress_issues", return_value=[]),
             mock.patch.object(factory, "fetch_open_factory_prs", return_value=[fake_pr]),
             mock.patch.object(factory, "log"),
         ):

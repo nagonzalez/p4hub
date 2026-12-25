@@ -757,12 +757,18 @@ def render_dependency_dag() -> str:
         seen.add(num)
         active.append(issue)
     # In-review issues may carry neither `ready` nor `in-progress`: fetch the
-    # ones not already covered so they are seeded into the graph.
-    for num in sorted(in_review - seen):
-        m = fetch_issue_meta(num)
-        if m is not None and _is_open_issue(m):
-            seen.add(num)
-            active.append(m)
+    # ones not already covered so they are seeded into the graph. Fan these
+    # fetches out concurrently (parallelize-first factory), bounded by
+    # DEP_FETCH_CONCURRENCY, consistent with build_issue_dependency_graph().
+    pending = sorted(in_review - seen)
+    if pending:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(DEP_FETCH_CONCURRENCY, len(pending))
+        ) as pool:
+            for num, m in zip(pending, pool.map(fetch_issue_meta, pending)):
+                if m is not None and _is_open_issue(m):
+                    seen.add(num)
+                    active.append(m)
 
     meta, deps_map, truncated = build_issue_dependency_graph(active)
     cycles = detect_dependency_cycles(meta, deps_map)
