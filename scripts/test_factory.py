@@ -1135,9 +1135,18 @@ class DistillerTests(_StateDirTestCase):
         mock_merge.assert_not_called()
         self.assertNotIn("distilled_sha", factory.load_pr_review_state()["105"])
 
+    FULL_SECTIONS_MD = (
+        "# Lessons Learned\n\n"
+        "## Rust / Axum\n\n- r\n\n"
+        "## React / TypeScript\n\n- t\n\n"
+        "## Perforce / p4 -ztag\n\n- p\n\n"
+        "## Shell / Docker\n\n- s\n\n"
+        "## Factory\n\n- new recurring lesson\n"
+    )
+
     def test_should_update_true_opens_lessons_pr(self) -> None:
         pr = {"number": 105, "title": "feat: x", "url": "u"}
-        updated = "# Lessons Learned\n\n## Factory\n\n- new recurring lesson\n"
+        updated = self.FULL_SECTIONS_MD
         worktrees = self.state_dir / "worktrees"
 
         def _fake_run(cmd, **_kwargs):
@@ -1175,6 +1184,8 @@ class DistillerTests(_StateDirTestCase):
             mock.patch.object(factory, "run", side_effect=_fake_run) as mock_run,
             mock.patch.object(factory, "arm_auto_merge", return_value=True) as mock_merge,
             mock.patch.object(factory, "AUTO_MERGE", True),
+            # Review loop disabled: immediate auto-merge matches normal PRs.
+            mock.patch.object(factory, "REVIEW_ENABLED", False),
             mock.patch.object(factory, "log"),
         ):
             result = factory.distill_lessons_from_pr(pr, "sha105")
@@ -1202,9 +1213,59 @@ class DistillerTests(_StateDirTestCase):
         state = factory.load_pr_review_state()
         self.assertEqual(state["105"]["distilled_sha"], "sha105")
 
+    def test_lessons_pr_defers_auto_merge_while_review_enabled(self) -> None:
+        # With the isolated review loop enabled, a freshly opened lessons PR
+        # must NEVER be auto-merge armed on green CI alone: LLM-edited lessons
+        # injected into every worker prompt must pass the review gate first.
+        pr = {"number": 105, "title": "feat: x", "url": "u"}
+        worktrees = self.state_dir / "worktrees"
+
+        def _fake_run(cmd, **_kwargs):
+            if cmd[:2] == ["git", "status"]:
+                return _completed(0, stdout=" M docs/LESSONS_LEARNED.md\n")
+            if cmd[:3] == ["gh", "pr", "create"]:
+                return _completed(
+                    0, stdout=f"https://github.com/{factory.REPO}/pull/106\n"
+                )
+            return _completed(0)
+
+        with (
+            self._patch_lessons(),
+            mock.patch.object(factory, "WORKTREES_DIR", worktrees),
+            mock.patch.object(
+                factory,
+                "select_cloud_model",
+                return_value=("gemini-4-neon-medium", "quota ok"),
+            ),
+            mock.patch.object(
+                factory,
+                "run_cloud_distill",
+                return_value=(
+                    0,
+                    json.dumps(
+                        {
+                            "should_update": True,
+                            "summary": "s",
+                            "updated_markdown": self.FULL_SECTIONS_MD,
+                        }
+                    ),
+                    False,
+                ),
+            ),
+            mock.patch.object(factory, "run", side_effect=_fake_run),
+            mock.patch.object(factory, "arm_auto_merge") as mock_merge,
+            mock.patch.object(factory, "AUTO_MERGE", True),
+            mock.patch.object(factory, "REVIEW_ENABLED", True),
+            mock.patch.object(factory, "log"),
+        ):
+            self.assertTrue(factory.distill_lessons_from_pr(pr, "sha105"))
+        mock_merge.assert_not_called()
+
     def test_overlong_model_output_is_truncated_to_budget(self) -> None:
         pr = {"number": 105, "title": "t", "url": "u"}
-        long_md = "\n".join(f"- lesson {i}" for i in range(120)) + "\n"
+        # Required section headers up front survive budget truncation.
+        headers = [f"## {s}" for s in factory.REQUIRED_LESSONS_SECTIONS]
+        long_md = "\n".join(headers + [f"- lesson {i}" for i in range(120)]) + "\n"
         with (
             self._patch_lessons(),
             mock.patch.object(
@@ -1234,6 +1295,94 @@ class DistillerTests(_StateDirTestCase):
         pushed = mock_open.call_args.args[2]
         self.assertLessEqual(len(pushed.splitlines()), factory.LESSONS_MAX_LINES)
 
+    def test_truncated_output_dropping_required_sections_is_rejected(self) -> None:
+        # Hard truncation that drops required sections (breaking the hygiene
+        # CI test) must never open a lessons PR: reject and no-op instead.
+        pr = {"number": 105, "title": "t", "url": "u"}
+        long_md = "\n".join(f"- lesson {i}" for i in range(120)) + "\n"
+        with (
+            self._patch_lessons(),
+            mock.patch.object(
+                factory,
+                "select_cloud_model",
+                return_value=("gemini-4-neon-medium", "quota ok"),
+            ),
+            mock.patch.object(
+                factory,
+                "run_cloud_distill",
+                return_value=(
+                    0,
+                    json.dumps(
+                        {
+                            "should_update": True,
+                            "summary": "s",
+                            "updated_markdown": long_md,
+                        }
+                    ),
+                    False,
+                ),
+            ),
+            mock.patch.object(factory, "_open_lessons_pr", return_value=True) as mock_open,
+            mock.patch.object(factory, "log"),
+        ):
+            self.assertFalse(factory.distill_lessons_from_pr(pr, "sha105"))
+        mock_open.assert_not_called()
+        state = factory.load_pr_review_state()
+        self.assertNotIn("distilled_sha", state.get("105", {}))
+
+    def test_distiller_prompts_from_origin_main_not_stale_local_checkout(self) -> None:
+        # When using the default repo lessons file, the Distiller must fetch
+        # origin/main and prompt from origin/main:docs/LESSONS_LEARNED.md so a
+        # stale REPO_ROOT checkout cannot prompt from outdated content and
+        # silently revert recently merged lessons.
+        pr = {"number": 105, "title": "t", "url": "u"}
+        default_path = factory.REPO_ROOT / "docs" / "LESSONS_LEARNED.md"
+        origin_content = "# Lessons Learned\n\n## Factory\n\n- freshly merged lesson\n"
+
+        def _fake_run(cmd, **_kwargs):
+            if cmd[:2] == ["git", "show"]:
+                return _completed(0, stdout=origin_content)
+            return _completed(0)
+
+        with (
+            mock.patch.object(factory, "LESSONS_FILE", default_path),
+            mock.patch.object(
+                factory,
+                "select_cloud_model",
+                return_value=("gemini-4-neon-medium", "quota ok"),
+            ),
+            mock.patch.object(
+                factory,
+                "run_cloud_distill",
+                return_value=(
+                    0,
+                    '{"should_update": false, "summary": "s", "updated_markdown": ""}',
+                    False,
+                ),
+            ) as mock_distill,
+            mock.patch.object(factory, "run", side_effect=_fake_run) as mock_run,
+            mock.patch.object(factory, "log"),
+        ):
+            self.assertFalse(factory.distill_lessons_from_pr(pr, "sha105"))
+        self.assertIn("freshly merged lesson", mock_distill.call_args.args[0])
+        run_cmds = [c.args[0] for c in mock_run.call_args_list]
+        self.assertIn(["git", "fetch", "origin", "main"], run_cmds)
+        self.assertIn(["git", "show", "origin/main:docs/LESSONS_LEARNED.md"], run_cmds)
+
+    def test_read_current_lessons_falls_back_to_local_file(self) -> None:
+        # git/origin unavailable (file absent on origin/main): fall back to
+        # reading the local LESSONS_FILE rather than skipping distillation.
+        default_path = factory.REPO_ROOT / "docs" / "LESSONS_LEARNED.md"
+        with (
+            mock.patch.object(factory, "LESSONS_FILE", default_path),
+            mock.patch.object(
+                factory,
+                "run",
+                side_effect=lambda cmd, **_kw: _completed(1, stderr="no origin/main"),
+            ),
+        ):
+            self.assertEqual(factory.read_current_lessons(), default_path.read_text())
+
     def test_distiller_skips_when_no_cloud_model_available(self) -> None:
         pr = {"number": 105, "title": "t", "url": "u"}
         with (
@@ -1259,6 +1408,83 @@ class DistillerTests(_StateDirTestCase):
             payload,
         )
         self.assertIsNone(factory.parse_distill_json("no json here"))
+
+    def test_accumulate_review_findings_keeps_all_rounds_within_cap(self) -> None:
+        combined = factory.accumulate_review_findings("- round 1 finding", "- round 2 nit")
+        self.assertIn("round 1 finding", combined)
+        self.assertIn("round 2 nit", combined)
+        # Empty previous round: just the new findings.
+        self.assertEqual(factory.accumulate_review_findings("", "- only"), "- only")
+        # Over the cap: trimmed from the end so the EARLIEST rounds survive.
+        combined = factory.accumulate_review_findings("A" * 6000, "B" * 6000, cap=8000)
+        self.assertLessEqual(len(combined), 8000)
+        self.assertTrue(combined.startswith("AAAA"))
+        # Round 1 is fully intact within the cap; only the newest round's tail
+        # is cut when the total exceeds it.
+        self.assertIn("\n\n", combined)
+
+    def test_fetch_open_factory_prs_includes_lessons_pr_branches(self) -> None:
+        def _pr(num: int, branch: str) -> dict:
+            return {
+                "number": num,
+                "title": f"PR {num}",
+                "url": "u",
+                "body": "",
+                "headRefName": branch,
+                "headRefOid": f"sha{num}",
+                "author": {"login": "nagonzalez"},
+                "statusCheckRollup": [],
+            }
+
+        payload = [
+            _pr(1, "factory/issue-1"),
+            _pr(106, "factory/lessons-pr-105"),
+            _pr(2, "feature/not-a-factory-branch"),
+            {**_pr(3, "factory/issue-3"), "author": {"login": "random-user"}},
+        ]
+        with mock.patch.object(
+            factory, "run", return_value=_completed(0, stdout=json.dumps(payload))
+        ):
+            prs = factory.fetch_open_factory_prs()
+        self.assertEqual({p["number"] for p in prs}, {1, 106})
+
+    def test_lessons_pr_is_reviewed_without_linked_issue(self) -> None:
+        # factory/lessons-pr-<N> branches have no linked issue but must still
+        # go through the isolated reviewer (never silently skipped).
+        pr = _green_pr(106)
+        pr["headRefName"] = "factory/lessons-pr-105"
+        with (
+            mock.patch.object(
+                factory,
+                "fetch_pr_diff",
+                return_value="diff",
+            ),
+            mock.patch.object(
+                factory,
+                "run_cloud_pr_review",
+                return_value=(
+                    0,
+                    json.dumps({"verdict": "APPROVE", "summary": "ok", "findings": []}),
+                    False,
+                ),
+            ) as mock_review,
+            mock.patch.object(
+                factory,
+                "select_cloud_model",
+                return_value=("gemini-4-neon-medium", "ok"),
+            ),
+            mock.patch.object(factory, "DISTILL_LESSONS_ENABLED", True),
+            mock.patch.object(factory, "distill_lessons_from_pr") as mock_distill,
+            mock.patch.object(factory, "arm_auto_merge"),
+            mock.patch.object(factory, "AUTO_MERGE", True),
+            mock.patch.object(factory, "run", return_value=_completed(0)),
+            mock.patch.object(factory, "log"),
+        ):
+            ok = factory.review_single_pr(pr, "gemini-4-neon-medium")
+        self.assertTrue(ok)
+        mock_review.assert_called_once()
+        # A lessons PR never distills itself.
+        mock_distill.assert_not_called()
 
     def test_distillation_failure_never_blocks_approved_pr(self) -> None:
         # The Distiller runs strictly AFTER auto-merge is armed and swallows
