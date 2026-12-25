@@ -29,7 +29,10 @@ const X_CACHE: HeaderName = HeaderName::from_static("x-cache");
 /// `X-Cache-Backend` response header advertising `valkey` or `moka`.
 const X_CACHE_BACKEND: HeaderName = HeaderName::from_static("x-cache-backend");
 
-/// Builds the cache status headers shared by every cached GET endpoint.
+/// Builds the cache status headers shared by every cached GET endpoint. The
+/// backend is the one that *actually served* the request (returned alongside
+/// the outcome), so `X-Cache-Backend` can never disagree with the request's
+/// own outcome during a degradation/recovery transition.
 fn cache_headers(outcome: CacheOutcome, backend: &'static str) -> [(HeaderName, &'static str); 2] {
     [(X_CACHE, outcome.as_str()), (X_CACHE_BACKEND, backend)]
 }
@@ -104,15 +107,12 @@ pub async fn topology(
     Query(query): Query<RefreshQuery>,
 ) -> Result<([(HeaderName, &'static str); 2], Json<TopologySnapshot>), (StatusCode, String)> {
     let refresh = parse_refresh(query.refresh.as_ref());
-    let (snapshot, outcome) = state
+    let (snapshot, outcome, backend) = state
         .p4
         .get_topology_cached(refresh)
         .await
         .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))?;
-    Ok((
-        cache_headers(outcome, state.p4.cache_backend_name()),
-        Json(snapshot),
-    ))
+    Ok((cache_headers(outcome, backend), Json(snapshot)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,15 +149,12 @@ pub async fn depots(
 ) -> Result<([(HeaderName, &'static str); 2], Json<Vec<Depot>>), (StatusCode, String)> {
     let refresh = parse_refresh(query.refresh.as_ref());
     let commit_servers = normalize_commit_server_filter(query.commit_server.as_deref());
-    let (depots, outcome) = state
+    let (depots, outcome, backend) = state
         .p4
         .list_depots_cached(commit_servers.as_deref(), refresh)
         .await
         .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))?;
-    Ok((
-        cache_headers(outcome, state.p4.cache_backend_name()),
-        Json(depots),
-    ))
+    Ok((cache_headers(outcome, backend), Json(depots)))
 }
 
 pub async fn streams(
@@ -166,15 +163,12 @@ pub async fn streams(
 ) -> Result<([(HeaderName, &'static str); 2], Json<Vec<Stream>>), (StatusCode, String)> {
     let refresh = parse_refresh(query.refresh.as_ref());
     let commit_servers = normalize_commit_server_filter(query.commit_server.as_deref());
-    let (streams, outcome) = state
+    let (streams, outcome, backend) = state
         .p4
         .list_streams_cached(query.depot.as_deref(), commit_servers.as_deref(), refresh)
         .await
         .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))?;
-    Ok((
-        cache_headers(outcome, state.p4.cache_backend_name()),
-        Json(streams),
-    ))
+    Ok((cache_headers(outcome, backend), Json(streams)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -209,7 +203,7 @@ pub async fn changes(
         None => DEFAULT_CHANGES_LIMIT,
     };
     let commit_servers = normalize_commit_server_filter(query.commit_server.as_deref());
-    let (changes, outcome) = state
+    let (changes, outcome, backend) = state
         .p4
         .list_changes_cached(
             limit,
@@ -223,8 +217,5 @@ pub async fn changes(
             P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })?;
-    Ok((
-        cache_headers(outcome, state.p4.cache_backend_name()),
-        Json(changes),
-    ))
+    Ok((cache_headers(outcome, backend), Json(changes)))
 }

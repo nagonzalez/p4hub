@@ -21,7 +21,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -232,15 +232,21 @@ pub trait CacheStore: Send + Sync {
     /// miss (storing the result under `key` with TTL `ttl`). Implementations
     /// should coalesce concurrent identical loads so only one `p4` command
     /// runs per key (thundering-herd protection).
+    ///
+    /// The third tuple element names the backend that *actually served* the
+    /// request, so response headers can never disagree with the serving
+    /// backend during a degradation/recovery transition.
     async fn get_or_load(
         &self,
         key: String,
         ttl: Duration,
         load: CacheLoadFuture<'_>,
-    ) -> Result<(CacheOutcome, Vec<u8>), P4Error>;
+    ) -> Result<(CacheOutcome, Vec<u8>, &'static str), P4Error>;
 
-    /// Stores `value` under `key`, refreshing any existing entry.
-    async fn set(&self, key: String, value: Vec<u8>, ttl: Duration);
+    /// Stores `value` under `key`, refreshing any existing entry, and returns
+    /// the backend that accepted the write (the one that will serve the next
+    /// read).
+    async fn set(&self, key: String, value: Vec<u8>, ttl: Duration) -> &'static str;
 }
 
 /// One moka cache instance per distinct TTL (moka applies its expiry policy
@@ -308,7 +314,7 @@ impl CacheStore for MokaStore {
         key: String,
         ttl: Duration,
         mut load: CacheLoadFuture<'_>,
-    ) -> Result<(CacheOutcome, Vec<u8>), P4Error> {
+    ) -> Result<(CacheOutcome, Vec<u8>, &'static str), P4Error> {
         let cache = self.cache_for(ttl).await;
         // `try_get_with` coalesces concurrent initializations for the same
         // key: only one loader future runs, waiters reuse its value — and an
@@ -330,11 +336,13 @@ impl CacheStore for MokaStore {
                 CacheOutcome::Hit
             },
             value,
+            CacheBackend::Moka.as_str(),
         ))
     }
 
-    async fn set(&self, key: String, value: Vec<u8>, ttl: Duration) {
+    async fn set(&self, key: String, value: Vec<u8>, ttl: Duration) -> &'static str {
         self.cache_for(ttl).await.insert(key, value).await;
+        CacheBackend::Moka.as_str()
     }
 }
 
@@ -355,30 +363,79 @@ const VALKEY_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// stalling requests indefinitely.
 const VALKEY_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Circuit-breaker cooldown. While Valkey is degraded, requests are served
+/// directly from the in-process fallback and Valkey is probed at most once
+/// per cooldown window, so a failing (or hung) backend never stalls API and
+/// MCP requests with per-request timeouts.
+const VALKEY_PROBE_COOLDOWN: Duration = Duration::from_secs(5);
+
+fn now_ms() -> u64 {
+    std::time::UNIX_EPOCH
+        .elapsed()
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(u64::MAX)
+}
+
+/// Connection manager config shared by the eager and lazy paths. Retries are
+/// disabled: the circuit breaker owns recovery probing, and manager-internal
+/// retries would multiply the per-request stall when Valkey is down.
+fn manager_config(connect_timeout: Duration, command_timeout: Duration) -> ConnectionManagerConfig {
+    ConnectionManagerConfig::new()
+        .set_connection_timeout(Some(connect_timeout))
+        .set_response_timeout(Some(command_timeout))
+        .set_number_of_retries(0)
+}
+
+/// One in-flight load shared by all concurrent requests for the same cache
+/// key. Deliberately separate from the degraded-mode `fallback` cache: the
+/// singleflight never reads (or writes through) stale fallback entries while
+/// Valkey is healthy.
+struct InFlightLoad {
+    /// Held by the leader for the whole load; waiters block on it and are
+    /// guaranteed to observe `result` once they acquire it.
+    gate: Mutex<()>,
+    /// The leader's load result, filled before the gate is released.
+    result: std::sync::Mutex<Option<Result<Vec<u8>, P4Error>>>,
+}
+
 /// Shared Valkey/Redis cache backend with graceful in-process degradation.
 ///
-/// If Valkey is unreachable at startup, [`ValkeyStore::try_connect`] fails and
-/// [`build_cache_store`] falls back to [`MokaStore`]. The connection uses
-/// `redis::aio::ConnectionManager`, which is `Clone` (concurrent commands are
-/// never serialized), lock-free, and reconnects automatically after TCP drops
-/// or Valkey restarts — so [`ValkeyStore::degraded`] recovers by itself once
-/// Valkey is reachable again. While commands fail, p4hub logs a warning once
-/// per degradation transition and serves from an internal `moka` fallback
-/// instead of crashing; [`ValkeyStore::backend_name`] then honestly reports
-/// `moka` as the serving backend.
+/// If Valkey is unreachable at startup (while `VALKEY_URL` still parses), the
+/// store starts in degraded mode with a lazy connection: `/api/v1/health`
+/// reports `degraded: true` and the store probes Valkey again automatically
+/// once it is reachable. The connection uses `redis::aio::ConnectionManager`,
+/// which is `Clone` (concurrent commands are never serialized), lock-free,
+/// and reconnects automatically after TCP drops or Valkey restarts.
+///
+/// While Valkey commands fail, a circuit breaker opens: requests are served
+/// directly from the internal `moka` fallback without network round-trips,
+/// and only a single probe per [`VALKEY_PROBE_COOLDOWN`] window touches the
+/// network to detect recovery. `backend_name` then honestly reports `moka`
+/// as the serving backend.
 pub struct ValkeyStore {
     conn: ConnectionManager,
+    /// Degraded-mode cache only: serves requests (with coalescing) while the
+    /// circuit breaker is open. Never consulted while Valkey is healthy, and
+    /// kept write-through consistent with Valkey so outages never serve
+    /// stale entries over fresh ones.
     fallback: MokaStore,
+    /// In-flight singleflight coalescing for healthy Valkey misses.
+    inflight: Mutex<HashMap<String, Arc<InFlightLoad>>>,
     /// True while Valkey commands are failing and the moka fallback serves.
     degraded: AtomicBool,
+    /// Guards the single recovery probe allowed per cooldown window.
+    probing: AtomicBool,
+    /// Unix millis until the next Valkey probe is allowed while degraded.
+    next_probe_ms: AtomicU64,
 }
 
 impl ValkeyStore {
-    /// Establishes the Valkey connection, failing (with a clear warning at the
-    /// call site) when the server is unreachable within
-    /// [`VALKEY_CONNECT_TIMEOUT`]. Runtime commands are bounded by
-    /// [`VALKEY_COMMAND_TIMEOUT`]; errors never embed raw credentials from
-    /// `url`.
+    /// Establishes the Valkey connection. Fails only when `url` is invalid;
+    /// when the URL parses but the server is unreachable at startup, the
+    /// store starts in degraded mode with a lazy connection instead (p4hub
+    /// never crashes and auto-recovers once Valkey comes up). Runtime
+    /// commands are bounded by [`VALKEY_COMMAND_TIMEOUT`]; errors never
+    /// embed raw credentials from `url`.
     pub async fn try_connect(url: &str) -> Result<Self, String> {
         let redacted = redact_url(url);
         let client = redis::Client::open(url).map_err(|err| {
@@ -387,31 +444,57 @@ impl ValkeyStore {
                 redact_urls_in(&err.to_string(), url)
             )
         })?;
-        let config = ConnectionManagerConfig::new()
-            .set_connection_timeout(Some(VALKEY_CONNECT_TIMEOUT))
-            .set_response_timeout(Some(VALKEY_COMMAND_TIMEOUT));
-        let conn = tokio::time::timeout(
+        let attempt = tokio::time::timeout(
             VALKEY_CONNECT_TIMEOUT + Duration::from_secs(1),
-            ConnectionManager::new_with_config(client, config),
-        )
-        .await
-        .map_err(|_| {
-            format!(
-                "connection to {redacted} timed out after {}s",
-                (VALKEY_CONNECT_TIMEOUT + Duration::from_secs(1)).as_secs()
+            ConnectionManager::new_with_config(
+                client.clone(),
+                manager_config(VALKEY_CONNECT_TIMEOUT, VALKEY_COMMAND_TIMEOUT),
+            ),
+        );
+        let degraded = |err: String| -> Result<Self, String> {
+            warn!(
+                error = %err,
+                "valkey cache unreachable at startup; \
+                 starting in degraded mode with the in-process moka fallback"
+            );
+            let conn = ConnectionManager::new_lazy_with_config(
+                client.clone(),
+                manager_config(VALKEY_COMMAND_TIMEOUT, VALKEY_COMMAND_TIMEOUT),
             )
-        })?
-        .map_err(|err| {
-            format!(
+            .map_err(|err| redact_urls_in(&err.to_string(), url))?;
+            Ok(Self::with_connection(conn, true))
+        };
+        match attempt.await {
+            Ok(Ok(conn)) => Ok(Self::with_connection(conn, false)),
+            Ok(Err(err)) => degraded(format!(
                 "connection to {redacted} failed: {}",
                 redact_urls_in(&err.to_string(), url)
-            )
-        })?;
-        Ok(Self {
+            )),
+            Err(_) => degraded(format!(
+                "connection to {redacted} timed out after {}s",
+                (VALKEY_CONNECT_TIMEOUT + Duration::from_secs(1)).as_secs()
+            )),
+        }
+    }
+
+    fn with_connection(conn: ConnectionManager, degraded: bool) -> Self {
+        Self {
             conn,
             fallback: MokaStore::new(),
-            degraded: AtomicBool::new(false),
-        })
+            inflight: Mutex::new(HashMap::new()),
+            degraded: AtomicBool::new(degraded),
+            probing: AtomicBool::new(false),
+            // A store starting degraded probes Valkey on its first request.
+            next_probe_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn serving_backend(&self) -> &'static str {
+        if self.degraded.load(Ordering::Acquire) {
+            CacheBackend::Moka.as_str()
+        } else {
+            CacheBackend::Valkey.as_str()
+        }
     }
 
     fn mark_degraded(&self, err: &str) {
@@ -422,12 +505,41 @@ impl ValkeyStore {
                 "valkey cache unreachable; degrading to the in-process moka fallback"
             );
         }
+        // Open (or extend) the circuit-breaker window: subsequent requests
+        // are served from the fallback without Valkey round-trips until the
+        // cooldown expires and one probe succeeds.
+        self.next_probe_ms.store(
+            now_ms() + VALKEY_PROBE_COOLDOWN.as_millis() as u64,
+            Ordering::Release,
+        );
     }
 
     fn mark_healthy(&self) {
         if self.degraded.swap(false, Ordering::AcqRel) {
             tracing::info!("valkey cache is reachable again; leaving moka fallback");
         }
+    }
+
+    /// `true` while the circuit breaker is open and the request must be
+    /// served from the fallback without touching the network. Once the
+    /// cooldown expires, exactly one request claims the recovery probe via
+    /// [`Self::release_probe`]; everyone else keeps serving from the
+    /// fallback.
+    fn circuit_open(&self) -> bool {
+        if !self.degraded.load(Ordering::Acquire) {
+            return false;
+        }
+        if now_ms() < self.next_probe_ms.load(Ordering::Acquire) {
+            return true;
+        }
+        // Cooldown expired: claim the single recovery probe for this window.
+        self.probing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    }
+
+    fn release_probe(&self) {
+        self.probing.store(false, Ordering::Release);
     }
 
     async fn valkey_get(&self, key: &str) -> ValkeyStatus<Vec<u8>> {
@@ -480,6 +592,73 @@ impl ValkeyStore {
             )),
         }
     }
+
+    /// Serves a request from the degraded-mode fallback cache (with its own
+    /// coalescing), never touching the network.
+    async fn serve_from_fallback(
+        &self,
+        key: String,
+        ttl: Duration,
+        load: CacheLoadFuture<'_>,
+    ) -> Result<(CacheOutcome, Vec<u8>, &'static str), P4Error> {
+        let (outcome, value, _) = self.fallback.get_or_load(key, ttl, load).await?;
+        Ok((outcome, value, CacheBackend::Moka.as_str()))
+    }
+
+    /// Coalesces concurrent loads for the same key (thundering-herd
+    /// protection) *without* consulting the degraded-mode fallback cache:
+    /// the leader loads, persists the fresh payload into Valkey, and keeps
+    /// the fallback as a consistent write-through warm copy; waiters reuse
+    /// the leader's fresh value. A Valkey miss therefore always recomputes
+    /// and always repopulates Valkey — never a stale fallback hit.
+    async fn singleflight_load(
+        &self,
+        key: String,
+        ttl: Duration,
+        mut load: CacheLoadFuture<'_>,
+    ) -> Result<(CacheOutcome, Vec<u8>, &'static str), P4Error> {
+        let (slot, leader) = {
+            let mut inflight = self.inflight.lock().await;
+            if let Some(slot) = inflight.get(&key) {
+                (Arc::clone(slot), false)
+            } else {
+                let slot = Arc::new(InFlightLoad {
+                    gate: Mutex::new(()),
+                    result: std::sync::Mutex::new(None),
+                });
+                inflight.insert(key.clone(), Arc::clone(&slot));
+                (slot, true)
+            }
+        };
+        if leader {
+            let _gate = slot.gate.lock().await;
+            let loaded = load.as_mut().await;
+            if let Ok(bytes) = &loaded {
+                // Persist into Valkey and keep the degraded-mode fallback as
+                // a consistent warm copy, so a later outage or Valkey restart
+                // can never serve a stale entry over a fresh one.
+                if let Err(err) = self.valkey_set(&key, bytes, ttl).await {
+                    self.mark_degraded(&err);
+                }
+                self.fallback.set(key.clone(), bytes.clone(), ttl).await;
+            }
+            *slot.result.lock().expect("cache load slot poisoned") = Some(loaded.clone());
+            self.inflight.lock().await.remove(&key);
+            drop(_gate); // Waiters wake and observe the completed result.
+            let bytes = loaded?;
+            Ok((CacheOutcome::Miss, bytes, self.serving_backend()))
+        } else {
+            // Waiter: block until the leader finishes, then reuse its value.
+            let _gate = slot.gate.lock().await;
+            let value = slot
+                .result
+                .lock()
+                .expect("cache load slot poisoned")
+                .clone()
+                .expect("leader fills the result before releasing the gate")?;
+            Ok((CacheOutcome::Hit, value, self.serving_backend()))
+        }
+    }
 }
 
 #[async_trait]
@@ -487,15 +666,11 @@ impl CacheStore for ValkeyStore {
     /// Reports the backend that is *actually serving*: `valkey` while healthy,
     /// `moka` while degraded so `X-Cache-Backend` never misreports.
     fn backend_name(&self) -> &'static str {
-        if self.degraded.load(Ordering::SeqCst) {
-            CacheBackend::Moka.as_str()
-        } else {
-            CacheBackend::Valkey.as_str()
-        }
+        self.serving_backend()
     }
 
     fn degraded(&self) -> bool {
-        self.degraded.load(Ordering::SeqCst)
+        self.degraded.load(Ordering::Acquire)
     }
 
     async fn get_or_load(
@@ -503,40 +678,58 @@ impl CacheStore for ValkeyStore {
         key: String,
         ttl: Duration,
         load: CacheLoadFuture<'_>,
-    ) -> Result<(CacheOutcome, Vec<u8>), P4Error> {
+    ) -> Result<(CacheOutcome, Vec<u8>, &'static str), P4Error> {
+        // Circuit breaker: while degraded, serve from the in-process fallback
+        // without Valkey round-trips; only the single request that claims the
+        // probe slot touches the network per cooldown window.
+        if self.circuit_open() {
+            return self.serve_from_fallback(key, ttl, load).await;
+        }
         match self.valkey_get(&key).await {
             ValkeyStatus::Ok(Some(value)) => {
                 self.mark_healthy();
-                return Ok((CacheOutcome::Hit, value));
+                self.release_probe();
+                Ok((CacheOutcome::Hit, value, CacheBackend::Valkey.as_str()))
             }
             ValkeyStatus::Ok(None) => {
                 self.mark_healthy();
-                // Coalesce concurrent misses through the in-process fallback
-                // (thundering-herd protection on the default backend), then
-                // persist the recomputed payload into Valkey.
-                let (outcome, value) = self.fallback.get_or_load(key.clone(), ttl, load).await?;
-                if outcome == CacheOutcome::Miss {
-                    if let Err(err) = self.valkey_set(&key, &value, ttl).await {
-                        // The value already lives in the moka fallback; just
-                        // flag the degradation so health/headers reflect it.
-                        self.mark_degraded(&err);
-                    }
-                }
-                return Ok((outcome, value));
+                self.release_probe();
+                // Healthy miss: recompute via singleflight and always
+                // repopulate Valkey (never serve the fallback stale entry).
+                self.singleflight_load(key, ttl, load).await
             }
             ValkeyStatus::Down => {
-                // Graceful degradation: delegate to the moka fallback so
-                // request coalescing is preserved while ConnectionManager
-                // reconnects in the background.
-                self.fallback.get_or_load(key, ttl, load).await
+                self.release_probe();
+                // Graceful degradation: the fallback keeps coalescing while
+                // the circuit breaker probes Valkey periodically.
+                self.serve_from_fallback(key, ttl, load).await
             }
         }
     }
 
-    async fn set(&self, key: String, value: Vec<u8>, ttl: Duration) {
-        if let Err(err) = self.valkey_set(&key, &value, ttl).await {
-            self.mark_degraded(&err);
+    async fn set(&self, key: String, value: Vec<u8>, ttl: Duration) -> &'static str {
+        // While the circuit breaker is open, do not stall the write on a
+        // failing Valkey: keep the fallback consistent; Valkey is retried on
+        // the next probe window.
+        if self.degraded.load(Ordering::Acquire)
+            && now_ms() < self.next_probe_ms.load(Ordering::Acquire)
+        {
             self.fallback.set(key, value, ttl).await;
+            return CacheBackend::Moka.as_str();
+        }
+        match self.valkey_set(&key, &value, ttl).await {
+            Ok(()) => {
+                // A successful write proves Valkey is back: leave degraded
+                // mode and keep the fallback write-through consistent.
+                self.mark_healthy();
+                self.fallback.set(key, value, ttl).await;
+                CacheBackend::Valkey.as_str()
+            }
+            Err(err) => {
+                self.mark_degraded(&err);
+                self.fallback.set(key, value, ttl).await;
+                CacheBackend::Moka.as_str()
+            }
         }
     }
 }
@@ -546,8 +739,11 @@ impl CacheStore for ValkeyStore {
 /// Resolution order:
 /// 1. `P4HUB_CACHE_BACKEND=moka` (or auto-selection without `VALKEY_URL`) →
 ///    [`MokaStore`].
-/// 2. Valkey selected → attempt [`ValkeyStore::try_connect`]; on failure log a
-///    clear warning and fall back to [`MokaStore`] (never crash p4hub).
+/// 2. Valkey selected → [`ValkeyStore::try_connect`]: an invalid URL logs a
+///    clear warning and falls back to [`MokaStore`]; a valid but currently
+///    unreachable server starts a *degraded* [`ValkeyStore`] (health reports
+///    `degraded: true`) that auto-recovers once Valkey is reachable. p4hub
+///    never crashes and never sticks on plain moka until restart.
 ///
 /// An empty or whitespace-only `VALKEY_URL` counts as unset and falls back to
 /// [`MokaStore`] without panicking.
@@ -560,14 +756,21 @@ pub async fn build_cache_store(
         CacheBackend::Valkey => match url {
             Some(url) => match ValkeyStore::try_connect(url).await {
                 Ok(store) => {
-                    tracing::info!("cache backend: valkey ({})", redact_url(url));
+                    if store.degraded() {
+                        warn!(
+                            "valkey cache unreachable at startup ({}); \
+                             serving from the in-process moka fallback until Valkey recovers",
+                            redact_url(url)
+                        );
+                    } else {
+                        tracing::info!("cache backend: valkey ({})", redact_url(url));
+                    }
                     Arc::new(store)
                 }
                 Err(err) => {
                     warn!(
                         error = %err,
-                        "valkey cache unreachable at startup; \
-                         falling back to the in-process moka cache"
+                        "invalid VALKEY_URL; falling back to the in-process moka cache"
                     );
                     Arc::new(MokaStore::new())
                 }
@@ -636,7 +839,10 @@ impl CachedP4Client {
         serde_json::to_string(params).unwrap_or_default()
     }
 
-    /// Runs `load` through the cache, deserializing the typed result.
+    /// Runs `load` through the cache, deserializing the typed result. The
+    /// third tuple element is the backend that *actually served* the request
+    /// (so `X-Cache-Backend` always matches the outcome even while a
+    /// degradation/recovery transition is in flight).
     async fn cached<T, F, Fut>(
         &self,
         endpoint: &str,
@@ -644,7 +850,7 @@ impl CachedP4Client {
         ttl: Duration,
         refresh: bool,
         load: F,
-    ) -> Result<(T, CacheOutcome), P4Error>
+    ) -> Result<(T, CacheOutcome, &'static str), P4Error>
     where
         T: Serialize + DeserializeOwned + Send,
         F: Fn() -> Fut + Clone + Send,
@@ -658,7 +864,7 @@ impl CachedP4Client {
             } else {
                 CacheOutcome::Miss
             };
-            return Ok((load().await?, outcome));
+            return Ok((load().await?, outcome, self.store.backend_name()));
         }
 
         let key = self.cache_key(endpoint, params);
@@ -669,8 +875,8 @@ impl CachedP4Client {
             let value = load().await?;
             let bytes =
                 serde_json::to_vec(&value).map_err(|err| P4Error::ParseError(err.to_string()))?;
-            self.store.set(key, bytes, ttl).await;
-            return Ok((value, CacheOutcome::Bypass));
+            let backend = self.store.set(key, bytes, ttl).await;
+            return Ok((value, CacheOutcome::Bypass, backend));
         }
 
         let load_boxed: CacheLoadFuture<'_> = {
@@ -680,9 +886,10 @@ impl CachedP4Client {
                 serde_json::to_vec(&value).map_err(|err| P4Error::ParseError(err.to_string()))
             })
         };
-        let (outcome, bytes) = self.store.get_or_load(key.clone(), ttl, load_boxed).await?;
+        let (outcome, bytes, backend) =
+            self.store.get_or_load(key.clone(), ttl, load_boxed).await?;
         match serde_json::from_slice::<T>(&bytes) {
-            Ok(value) => Ok((value, outcome)),
+            Ok(value) => Ok((value, outcome, backend)),
             Err(err) => {
                 // A cached payload written by an older p4hub version (schema
                 // drift) must not 502 for the whole TTL: treat the corrupt
@@ -695,8 +902,8 @@ impl CachedP4Client {
                 let value = load().await?;
                 let bytes = serde_json::to_vec(&value)
                     .map_err(|err| P4Error::ParseError(err.to_string()))?;
-                self.store.set(key, bytes, ttl).await;
-                Ok((value, CacheOutcome::Miss))
+                let backend = self.store.set(key, bytes, ttl).await;
+                Ok((value, CacheOutcome::Miss, backend))
             }
         }
     }
@@ -704,7 +911,7 @@ impl CachedP4Client {
     pub async fn get_topology_cached(
         &self,
         refresh: bool,
-    ) -> Result<(TopologySnapshot, CacheOutcome), P4Error> {
+    ) -> Result<(TopologySnapshot, CacheOutcome, &'static str), P4Error> {
         self.cached("topology", "", self.ttls.topology, refresh, || {
             self.inner.get_topology()
         })
@@ -715,7 +922,7 @@ impl CachedP4Client {
         &self,
         commit_servers: Option<&[String]>,
         refresh: bool,
-    ) -> Result<(Vec<Depot>, CacheOutcome), P4Error> {
+    ) -> Result<(Vec<Depot>, CacheOutcome, &'static str), P4Error> {
         let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
         let params = Self::json_params(&servers);
         self.cached("depots", &params, self.ttls.depots, refresh, move || {
@@ -730,7 +937,7 @@ impl CachedP4Client {
         depot: Option<&str>,
         commit_servers: Option<&[String]>,
         refresh: bool,
-    ) -> Result<(Vec<Stream>, CacheOutcome), P4Error> {
+    ) -> Result<(Vec<Stream>, CacheOutcome, &'static str), P4Error> {
         let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
         let params = Self::json_params(&(depot, servers.as_deref()));
         let depot_owned = depot.map(str::to_owned);
@@ -752,7 +959,7 @@ impl CachedP4Client {
         depot: Option<&str>,
         commit_servers: Option<&[String]>,
         refresh: bool,
-    ) -> Result<(Vec<Changelist>, CacheOutcome), P4Error> {
+    ) -> Result<(Vec<Changelist>, CacheOutcome, &'static str), P4Error> {
         let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
         let params = Self::json_params(&(limit, depot, servers.as_deref()));
         let depot_owned = depot.map(str::to_owned);
@@ -778,13 +985,13 @@ impl P4Client for CachedP4Client {
     async fn get_topology(&self) -> Result<TopologySnapshot, P4Error> {
         self.get_topology_cached(false)
             .await
-            .map(|(value, _)| value)
+            .map(|(value, ..)| value)
     }
 
     async fn list_depots(&self, commit_servers: Option<&[String]>) -> Result<Vec<Depot>, P4Error> {
         self.list_depots_cached(commit_servers, false)
             .await
-            .map(|(value, _)| value)
+            .map(|(value, ..)| value)
     }
 
     async fn list_streams(
@@ -794,7 +1001,7 @@ impl P4Client for CachedP4Client {
     ) -> Result<Vec<Stream>, P4Error> {
         self.list_streams_cached(depot, commit_servers, false)
             .await
-            .map(|(value, _)| value)
+            .map(|(value, ..)| value)
     }
 
     async fn list_changes(
@@ -805,7 +1012,7 @@ impl P4Client for CachedP4Client {
     ) -> Result<Vec<Changelist>, P4Error> {
         self.list_changes_cached(limit, depot, commit_servers, false)
             .await
-            .map(|(value, _)| value)
+            .map(|(value, ..)| value)
     }
 }
 
@@ -891,16 +1098,166 @@ mod tests {
 
     /// Builds a [`ValkeyStore`] whose connection points at a dead port, so
     /// every runtime command fails and the moka fallback must serve.
-    async fn dead_valkey_store() -> ValkeyStore {
+    fn dead_valkey_store() -> ValkeyStore {
         let client = redis::Client::open("redis://127.0.0.1:1").unwrap();
-        let config = ConnectionManagerConfig::new()
-            .set_connection_timeout(Some(Duration::from_millis(200)))
-            .set_response_timeout(Some(Duration::from_millis(500)));
-        let conn = ConnectionManager::new_lazy_with_config(client, config).unwrap();
-        ValkeyStore {
-            conn,
-            fallback: MokaStore::new(),
-            degraded: AtomicBool::new(false),
+        let conn = ConnectionManager::new_lazy_with_config(
+            client,
+            manager_config(Duration::from_millis(200), Duration::from_millis(500)),
+        )
+        .unwrap();
+        ValkeyStore::with_connection(conn, false)
+    }
+
+    /// Minimal in-process RESP stub server (PING / GET / SET ... EX /
+    /// FLUSHALL) so the Valkey happy path, restart/flush behavior, and
+    /// degradation/recovery can be exercised end to end without a real
+    /// server.
+    struct RespStub {
+        storage: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+        /// When true, connections are accepted and closed immediately and
+        /// in-flight sessions stop answering (simulating an outage/restart).
+        down: Arc<AtomicBool>,
+        /// When true, commands are read but never answered (blackhole), so
+        /// client commands burn their timeout.
+        hang: Arc<AtomicBool>,
+    }
+
+    impl RespStub {
+        async fn spawn() -> (Self, u16) {
+            let stub = Self {
+                storage: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                down: Arc::new(AtomicBool::new(false)),
+                hang: Arc::new(AtomicBool::new(false)),
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let storage = Arc::clone(&stub.storage);
+            let down = Arc::clone(&stub.down);
+            let hang = Arc::clone(&stub.hang);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    if down.load(Ordering::Acquire) {
+                        // Refuse connections like a stopped server.
+                        drop(stream);
+                        continue;
+                    }
+                    let storage = Arc::clone(&storage);
+                    let down = Arc::clone(&down);
+                    let hang = Arc::clone(&hang);
+                    tokio::spawn(async move {
+                        serve_stub_connection(stream, storage, down, hang).await;
+                    });
+                }
+            });
+            (stub, port)
+        }
+
+        fn url(&self, port: u16) -> String {
+            format!("redis://127.0.0.1:{port}")
+        }
+
+        /// Simulates a Valkey restart with an empty dataset (`--save ""`).
+        async fn clear(&self) {
+            self.storage.lock().unwrap().clear();
+        }
+    }
+
+    async fn serve_stub_connection(
+        stream: tokio::net::TcpStream,
+        storage: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+        down: Arc<AtomicBool>,
+        hang: Arc<AtomicBool>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(reader);
+        loop {
+            // Read one RESP array command: `*N`, then N bulk strings.
+            let mut header = String::new();
+            if reader.read_line(&mut header).await.unwrap_or(0) == 0 {
+                break; // Client disconnected.
+            }
+            let Some(arg_count) = header
+                .trim()
+                .strip_prefix('*')
+                .and_then(|count| count.parse::<usize>().ok())
+            else {
+                break;
+            };
+            let mut args = Vec::with_capacity(arg_count);
+            let mut complete = true;
+            for _ in 0..arg_count {
+                let mut len_line = String::new();
+                if reader.read_line(&mut len_line).await.unwrap_or(0) == 0 {
+                    complete = false;
+                    break;
+                }
+                let Ok(len) = len_line
+                    .trim()
+                    .strip_prefix('$')
+                    .unwrap_or_default()
+                    .parse::<usize>()
+                else {
+                    complete = false;
+                    break;
+                };
+                let mut buf = vec![0; len];
+                if reader.read_exact(&mut buf).await.is_err() {
+                    complete = false;
+                    break;
+                }
+                let mut crlf = [0; 2];
+                if reader.read_exact(&mut crlf).await.is_err() {
+                    complete = false;
+                    break;
+                }
+                args.push(buf);
+            }
+            if !complete {
+                break;
+            }
+            // Stop answering like a downed server before replying.
+            if down.load(Ordering::Acquire) {
+                break;
+            }
+            if hang.load(Ordering::Acquire) {
+                // Blackhole: never answer, so client commands time out.
+                std::future::pending::<()>().await;
+            }
+            let command = args
+                .first()
+                .map(|arg| String::from_utf8_lossy(arg).to_ascii_uppercase());
+            let response = match command.as_deref() {
+                Some("PING") => b"+PONG\r\n".to_vec(),
+                Some("GET") if args.len() == 2 => {
+                    let key = String::from_utf8_lossy(&args[1]);
+                    match storage.lock().unwrap().get(key.as_ref()) {
+                        Some(value) => {
+                            let mut resp = format!("${}\r\n", value.len()).into_bytes();
+                            resp.extend_from_slice(value);
+                            resp.extend_from_slice(b"\r\n");
+                            resp
+                        }
+                        None => b"$-1\r\n".to_vec(),
+                    }
+                }
+                Some("SET") if args.len() >= 3 => {
+                    let key = String::from_utf8_lossy(&args[1]).into_owned();
+                    storage.lock().unwrap().insert(key, args[2].clone());
+                    b"+OK\r\n".to_vec()
+                }
+                Some("FLUSHALL") => {
+                    storage.lock().unwrap().clear();
+                    b"+OK\r\n".to_vec()
+                }
+                _ => b"+OK\r\n".to_vec(),
+            };
+            if writer.write_all(&response).await.is_err() {
+                break;
+            }
         }
     }
 
@@ -909,14 +1266,14 @@ mod tests {
         let store = MokaStore::new();
         let ttl = Duration::from_secs(30);
 
-        let (outcome, value) = store
+        let (outcome, value, _) = store
             .get_or_load("k1".into(), ttl, load_value(b"payload".to_vec()))
             .await
             .unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
         assert_eq!(value, b"payload");
 
-        let (outcome, value) = store
+        let (outcome, value, _) = store
             .get_or_load("k1".into(), ttl, load_value(b"other".to_vec()))
             .await
             .unwrap();
@@ -925,7 +1282,7 @@ mod tests {
         assert_eq!(value, b"payload");
 
         // Distinct keys are independent.
-        let (outcome, _) = store
+        let (outcome, _, _) = store
             .get_or_load("k2".into(), ttl, load_value(b"two".to_vec()))
             .await
             .unwrap();
@@ -946,7 +1303,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert!(store.get("k", ttl).await.is_none());
 
-        let (outcome, value) = store
+        let (outcome, value, _) = store
             .get_or_load("k".into(), ttl, load_value(b"v2".to_vec()))
             .await
             .unwrap();
@@ -982,7 +1339,7 @@ mod tests {
         let mut values = Vec::new();
         let mut misses = 0;
         for task in tasks {
-            let (outcome, value) = task.await.unwrap().unwrap();
+            let (outcome, value, _) = task.await.unwrap().unwrap();
             if outcome == CacheOutcome::Miss {
                 misses += 1;
             }
@@ -993,7 +1350,7 @@ mod tests {
         assert!(values.iter().all(|value| value == b"coalesced"));
 
         // Subsequent requests are served from the cache.
-        let (outcome, _) = store
+        let (outcome, _, _) = store
             .get_or_load("hot".into(), ttl, load_value(b"ignored".to_vec()))
             .await
             .unwrap();
@@ -1059,14 +1416,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn valkey_store_falls_back_to_moka_when_unreachable() {
+    async fn valkey_store_starts_degraded_when_unreachable_at_startup() {
         // Port 1 on localhost is reserved and refuses connections instantly.
         let url = "redis://127.0.0.1:1";
-        assert!(ValkeyStore::try_connect(url).await.is_err());
+        // A parseable URL with an unreachable server starts in degraded mode
+        // (lazy connection) instead of failing or sticking on plain moka:
+        // health must report degraded and the store must auto-recover.
+        let store = ValkeyStore::try_connect(url).await.unwrap();
+        assert!(store.degraded());
+        assert_eq!(store.backend_name(), "moka");
 
-        // build_cache_store must never fail: it degrades to moka instead.
+        // build_cache_store must never fail and must keep the degraded
+        // ValkeyStore (not a plain MokaStore) so recovery is automatic.
         let store = build_cache_store(CacheBackend::Valkey, Some(url)).await;
         assert_eq!(store.backend_name(), "moka");
+        assert!(store.degraded());
+
+        // An invalid URL still falls back to plain moka (no recovery possible).
+        let store = build_cache_store(CacheBackend::Valkey, Some("invalid://localhost")).await;
+        assert_eq!(store.backend_name(), "moka");
+        assert!(!store.degraded());
 
         // The moka-only path is selected without any URL.
         let store = build_cache_store(CacheBackend::Moka, None).await;
@@ -1083,17 +1452,18 @@ mod tests {
     async fn valkey_store_degrades_to_moka_on_command_failure() {
         // A store whose Valkey endpoint is dead serves everything through
         // the internal moka fallback without panicking.
-        let store = dead_valkey_store().await;
+        let store = dead_valkey_store();
         assert_eq!(store.backend_name(), "valkey");
         assert!(!store.degraded());
 
         let ttl = Duration::from_secs(30);
-        let (outcome, value) = store
+        let (outcome, value, backend) = store
             .get_or_load("k".into(), ttl, load_value(b"v".to_vec()))
             .await
             .unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
         assert_eq!(value, b"v");
+        assert_eq!(backend, "moka");
         assert!(store.degraded());
         // A degraded store reports the backend that actually serves
         // requests, so headers/health never misreport `valkey`.
@@ -1101,12 +1471,224 @@ mod tests {
 
         // The fallback cache serves the next identical request (with
         // coalescing preserved), and it is reported as a hit.
-        let (outcome, value) = store
+        let (outcome, value, backend) = store
             .get_or_load("k".into(), ttl, load_value(b"ignored".to_vec()))
             .await
             .unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
         assert_eq!(value, b"v");
+        assert_eq!(backend, "moka");
+    }
+
+    #[tokio::test]
+    async fn valkey_store_serves_hits_misses_and_refresh_against_live_valkey() {
+        let (stub, port) = RespStub::spawn().await;
+        let store = ValkeyStore::try_connect(&stub.url(port)).await.unwrap();
+        assert!(!store.degraded());
+        assert_eq!(store.backend_name(), "valkey");
+
+        let ttl = Duration::from_secs(30);
+        // Miss: the loader runs and the payload lands in Valkey.
+        let (outcome, value, backend) = store
+            .get_or_load("k".into(), ttl, load_value(b"v1".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(value, b"v1");
+        assert_eq!(backend, "valkey");
+        assert_eq!(
+            stub.storage.lock().unwrap().get("k").map(Vec::as_slice),
+            Some(&b"v1"[..])
+        );
+
+        // Hit: served from Valkey; the loader is never consulted again.
+        let (outcome, value, backend) = store
+            .get_or_load("k".into(), ttl, load_value(b"stale".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(value, b"v1");
+        assert_eq!(backend, "valkey");
+
+        // `?refresh=true` write path: Valkey and the fallback stay consistent.
+        assert_eq!(store.set("k".into(), b"v2".to_vec(), ttl).await, "valkey");
+        let (outcome, value, _) = store
+            .get_or_load("k".into(), ttl, load_value(b"stale".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(value, b"v2");
+        assert!(!store.degraded());
+    }
+
+    #[tokio::test]
+    async fn valkey_store_repopulates_valkey_after_restart_or_eviction() {
+        // Regression: a Valkey miss (restart, eviction, flush) must never be
+        // papered over by a stale fallback entry, and must repopulate Valkey.
+        let (stub, port) = RespStub::spawn().await;
+        let store = ValkeyStore::try_connect(&stub.url(port)).await.unwrap();
+        let ttl = Duration::from_secs(30);
+        store
+            .get_or_load("k".into(), ttl, load_value(b"v1".to_vec()))
+            .await
+            .unwrap();
+        // Simulate a Valkey restart with an empty dataset (`--save ""`).
+        stub.clear().await;
+
+        let (outcome, value, backend) = store
+            .get_or_load("k".into(), ttl, load_value(b"v2".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss, "a Valkey miss must recompute");
+        assert_eq!(value, b"v2");
+        assert_eq!(backend, "valkey");
+        assert!(!store.degraded());
+        // Valkey is repopulated with the fresh value.
+        assert_eq!(
+            stub.storage.lock().unwrap().get("k").map(Vec::as_slice),
+            Some(&b"v2"[..])
+        );
+    }
+
+    #[tokio::test]
+    async fn valkey_store_refresh_survives_outage_without_stale_fallback_reads() {
+        // Regression: after `?refresh=true` updates Valkey, a later outage
+        // must not serve the pre-refresh stale value from the fallback.
+        let (stub, port) = RespStub::spawn().await;
+        let store = ValkeyStore::try_connect(&stub.url(port)).await.unwrap();
+        let ttl = Duration::from_secs(30);
+        store
+            .get_or_load("k".into(), ttl, load_value(b"v1".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(store.set("k".into(), b"v2".to_vec(), ttl).await, "valkey");
+
+        // Valkey goes away: the next request degrades and serves from the
+        // write-through fallback, which must hold the refreshed value.
+        stub.down.store(true, Ordering::SeqCst);
+        let (outcome, value, backend) = store
+            .get_or_load("k".into(), ttl, load_value(b"v3".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(value, b"v2");
+        assert_eq!(backend, "moka");
+        assert!(store.degraded());
+    }
+
+    #[tokio::test]
+    async fn valkey_store_degrades_and_recovers_with_circuit_breaker() {
+        let (stub, port) = RespStub::spawn().await;
+        let store = ValkeyStore::try_connect(&stub.url(port)).await.unwrap();
+        let ttl = Duration::from_secs(30);
+        store
+            .get_or_load("k".into(), ttl, load_value(b"v1".to_vec()))
+            .await
+            .unwrap();
+
+        // Outage: the command fails fast and the store degrades to the
+        // fallback, which still holds the write-through entry.
+        stub.down.store(true, Ordering::SeqCst);
+        let (outcome, value, backend) = store
+            .get_or_load("k".into(), ttl, load_value(b"v2".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(value, b"v1");
+        assert_eq!(backend, "moka");
+        assert!(store.degraded());
+
+        // While the circuit breaker is open, requests are served from the
+        // fallback without any Valkey round-trip (fast, no probe stall).
+        let start = std::time::Instant::now();
+        let (outcome, _, backend) = store
+            .get_or_load("k".into(), ttl, load_value(b"ignored".to_vec()))
+            .await
+            .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "degraded requests must not wait on Valkey"
+        );
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(backend, "moka");
+
+        // Valkey comes back; once the probe cooldown expires, the next
+        // request probes, recovers, and serves from Valkey again.
+        stub.down.store(false, Ordering::SeqCst);
+        store.next_probe_ms.store(0, Ordering::Release);
+        let (outcome, value, backend) = store
+            .get_or_load("k".into(), ttl, load_value(b"stale".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(value, b"v1", "recovered hits must come from Valkey");
+        assert_eq!(backend, "valkey");
+        assert!(!store.degraded());
+    }
+
+    #[tokio::test]
+    async fn valkey_store_circuit_breaker_bounds_stalls_on_hanging_valkey() {
+        let (stub, port) = RespStub::spawn().await;
+        let store = ValkeyStore::try_connect(&stub.url(port)).await.unwrap();
+        let ttl = Duration::from_secs(30);
+
+        // Blackholed Valkey: the first probe burns the command timeout ...
+        stub.hang.store(true, Ordering::SeqCst);
+        let start = std::time::Instant::now();
+        let (outcome, value, backend) = store
+            .get_or_load("k".into(), ttl, load_value(b"v1".to_vec()))
+            .await
+            .unwrap();
+        assert!(start.elapsed() >= VALKEY_COMMAND_TIMEOUT);
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(value, b"v1");
+        assert_eq!(backend, "moka");
+        assert!(store.degraded());
+
+        // ... but subsequent requests within the cooldown window are served
+        // from the fallback immediately, without waiting on the hang.
+        stub.hang.store(false, Ordering::SeqCst);
+        let start = std::time::Instant::now();
+        let (outcome, value, backend) = store
+            .get_or_load("k".into(), ttl, load_value(b"ignored".to_vec()))
+            .await
+            .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "degraded requests must not wait on a hanging Valkey"
+        );
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(value, b"v1");
+        assert_eq!(backend, "moka");
+    }
+
+    #[tokio::test]
+    async fn cached_client_reports_serving_backend_alongside_outcome() {
+        // The X-Cache-Backend header must always name the backend that
+        // actually served the request, even across a degradation transition.
+        let (stub, port) = RespStub::spawn().await;
+        let store = Arc::new(ValkeyStore::try_connect(&stub.url(port)).await.unwrap());
+        let inner = Arc::new(CountingP4Client::new(Duration::ZERO));
+        let client = CachedP4Client::new(inner.clone(), store.clone(), CacheTtls::default());
+
+        let (_, outcome, backend) = client.get_topology_cached(false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(backend, "valkey");
+
+        let (_, outcome, backend) = client.get_topology_cached(false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(backend, "valkey");
+
+        // Outage: the request degrades mid-flight and reports moka.
+        stub.down.store(true, Ordering::SeqCst);
+        let (_, outcome, backend) = client.get_topology_cached(false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(backend, "moka");
+
+        // `?refresh=true` while degraded reports the serving backend too.
+        let (_, outcome, backend) = client.get_topology_cached(true).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Bypass);
+        assert_eq!(backend, "moka");
     }
 
     #[tokio::test]
@@ -1119,20 +1701,20 @@ mod tests {
         );
         assert_eq!(client.cache_backend_name(), "moka");
 
-        let (snapshot, outcome) = client.get_topology_cached(false).await.unwrap();
+        let (snapshot, outcome, _) = client.get_topology_cached(false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
         assert_eq!(snapshot.summary.total_servers, 0);
 
-        let (_, outcome) = client.get_topology_cached(false).await.unwrap();
+        let (_, outcome, _) = client.get_topology_cached(false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
         assert_eq!(inner.calls(), 1);
 
         // `refresh=true` bypasses the read but refreshes the entry.
-        let (_, outcome) = client.get_topology_cached(true).await.unwrap();
+        let (_, outcome, _) = client.get_topology_cached(true).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Bypass);
         assert_eq!(inner.calls(), 2);
 
-        let (_, outcome) = client.get_topology_cached(false).await.unwrap();
+        let (_, outcome, _) = client.get_topology_cached(false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
         assert_eq!(inner.calls(), 2);
     }
@@ -1147,14 +1729,14 @@ mod tests {
         );
 
         let servers = vec!["commit-a".to_string()];
-        let (_, outcome) = client
+        let (_, outcome, _) = client
             .list_depots_cached(Some(&servers), false)
             .await
             .unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
 
         // Same filter set: cache hit.
-        let (_, outcome) = client
+        let (_, outcome, _) = client
             .list_depots_cached(Some(&servers), false)
             .await
             .unwrap();
@@ -1162,14 +1744,14 @@ mod tests {
 
         // A different commit server filter is a different cache key.
         let other = vec!["commit-b".to_string()];
-        let (_, outcome) = client
+        let (_, outcome, _) = client
             .list_depots_cached(Some(&other), false)
             .await
             .unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
 
         // A different endpoint is a different cache key too.
-        let (_, outcome) = client.list_streams_cached(None, None, false).await.unwrap();
+        let (_, outcome, _) = client.list_streams_cached(None, None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
         assert_eq!(inner.calls(), 3);
     }
@@ -1186,32 +1768,32 @@ mod tests {
             CacheTtls::default(),
         );
 
-        let (_, outcome) = client
+        let (_, outcome, _) = client
             .list_streams_cached(Some(""), None, false)
             .await
             .unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
-        let (_, outcome) = client.list_streams_cached(None, None, false).await.unwrap();
+        let (_, outcome, _) = client.list_streams_cached(None, None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
         assert_eq!(inner.calls(), 2);
 
         // Each key is stable on repetition.
-        let (_, outcome) = client
+        let (_, outcome, _) = client
             .list_streams_cached(Some(""), None, false)
             .await
             .unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
-        let (_, outcome) = client.list_streams_cached(None, None, false).await.unwrap();
+        let (_, outcome, _) = client.list_streams_cached(None, None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
         assert_eq!(inner.calls(), 2);
 
         // A `|` inside a filter value cannot collide with another field.
-        let (_, outcome) = client
+        let (_, outcome, _) = client
             .list_changes_cached(1, Some("a|b"), None, false)
             .await
             .unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
-        let (_, outcome) = client
+        let (_, outcome, _) = client
             .list_changes_cached(1, None, Some(&["b".to_string()]), false)
             .await
             .unwrap();
@@ -1229,7 +1811,7 @@ mod tests {
         let client = CachedP4Client::new(inner.clone(), Arc::new(MokaStore::new()), ttls);
 
         for _ in 0..3 {
-            let (_, outcome) = client.get_topology_cached(false).await.unwrap();
+            let (_, outcome, _) = client.get_topology_cached(false).await.unwrap();
             assert_eq!(outcome, CacheOutcome::Miss);
         }
         assert_eq!(inner.calls(), 3);
@@ -1246,12 +1828,12 @@ mod tests {
         };
         let client = CachedP4Client::new(inner.clone(), Arc::new(MokaStore::new()), ttls);
 
-        let (_, outcome) = client.get_topology_cached(true).await.unwrap();
+        let (_, outcome, _) = client.get_topology_cached(true).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Bypass);
         assert_eq!(inner.calls(), 1);
 
         // Nothing was stored: a regular request still recomputes.
-        let (_, outcome) = client.get_topology_cached(false).await.unwrap();
+        let (_, outcome, _) = client.get_topology_cached(false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
         assert_eq!(inner.calls(), 2);
     }
@@ -1272,13 +1854,13 @@ mod tests {
             )
             .await;
 
-        let (snapshot, outcome) = client.get_topology_cached(false).await.unwrap();
+        let (snapshot, outcome, _) = client.get_topology_cached(false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
         assert_eq!(snapshot.summary.total_servers, 0);
         assert_eq!(inner.calls(), 1);
 
         // The refreshed entry is now a valid hit.
-        let (_, outcome) = client.get_topology_cached(false).await.unwrap();
+        let (_, outcome, _) = client.get_topology_cached(false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
         assert_eq!(inner.calls(), 1);
     }

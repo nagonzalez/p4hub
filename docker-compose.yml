@@ -10,8 +10,21 @@ services:
     # Official Valkey image (Docker Hub `valkey/valkey`; the bare library
     # image `valkey` does not exist).
     image: valkey/valkey:8-alpine
-    # Ephemeral cache only: disable RDB snapshots and AOF persistence.
-    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    # Ephemeral cache only: disable RDB snapshots and AOF persistence, and
+    # cap memory with LRU eviction so high-cardinality query parameters
+    # cannot grow Valkey unboundedly (mirrors the in-process moka bound).
+    command:
+      [
+        "valkey-server",
+        "--save",
+        "",
+        "--appendonly",
+        "no",
+        "--maxmemory",
+        "256mb",
+        "--maxmemory-policy",
+        "allkeys-lru",
+      ]
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "valkey-cli", "ping"]
