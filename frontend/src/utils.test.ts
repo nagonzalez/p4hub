@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   changeMatchesQuery,
+  commitServerIdentities,
   commitServerMatches,
   formatEpoch,
   formatLag,
@@ -61,6 +62,8 @@ describe('formatters', () => {
 describe('streamKind', () => {
   const stream = (path: string): Stream => ({
     commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
     stream: path,
     update: null,
     access: null,
@@ -93,6 +96,8 @@ describe('streamKind', () => {
 describe('changeMatchesQuery', () => {
   const change = (overrides: Partial<Changelist> = {}): Changelist => ({
     commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
     change: 48_231,
     time: 1_740_086_400,
     user: 'alice',
@@ -144,6 +149,20 @@ describe('commit server filtering helpers', () => {
     ]);
   });
 
+  it('prefers the commit group as the primary filter pill identifier', () => {
+    const entities = [
+      { commitServer: 'p4-commit-01', commitGroup: 'commit-us-west', serverId: 'p4-commit-01' },
+      { commitServer: 'p4-commit-02', commitGroup: 'commit-eu-central', serverId: 'p4-commit-02' },
+      // Legacy entity without group/server identity falls back to commitServer.
+      { commitServer: 'p4-commit-03' },
+    ];
+    expect(uniqueCommitServers(entities)).toEqual([
+      'commit-eu-central',
+      'commit-us-west',
+      'p4-commit-03',
+    ]);
+  });
+
   it('returns an empty option list for empty data', () => {
     expect(uniqueCommitServers([])).toEqual([]);
   });
@@ -160,38 +179,74 @@ describe('commit server filtering helpers', () => {
     expect(uniqueCommitServers([{ commitServer: '' }, { commitServer: '  ' }])).toEqual([]);
   });
 
+  it('collects every distinct identity of an entity', () => {
+    expect(
+      commitServerIdentities({
+        commitServer: 'p4-commit-01',
+        commitGroup: 'commit-us-west',
+        serverId: 'p4-commit-01',
+      }),
+    ).toEqual(['commit-us-west', 'p4-commit-01']);
+    expect(commitServerIdentities({ commitServer: '' })).toEqual([]);
+    expect(commitServerIdentities({ commitServer: '  ', commitGroup: ' g1 ' })).toEqual(['g1']);
+  });
+
   it('treats the empty selection as the All pill matching every server', () => {
-    expect(commitServerMatches('commit-us-west', [])).toBe(true);
-    expect(commitServerMatches('commit-eu-central', [])).toBe(true);
+    expect(commitServerMatches({ commitServer: 'commit-us-west' }, [])).toBe(true);
+    expect(commitServerMatches({ commitServer: 'commit-eu-central' }, [])).toBe(true);
   });
 
   it('matches only the selected commit servers', () => {
     const selected = ['commit-us-west', 'commit-eu-central'];
-    expect(commitServerMatches('commit-us-west', selected)).toBe(true);
-    expect(commitServerMatches('commit-eu-central', selected)).toBe(true);
-    expect(commitServerMatches('p4-commit-01', selected)).toBe(false);
+    expect(commitServerMatches({ commitServer: 'commit-us-west' }, selected)).toBe(true);
+    expect(commitServerMatches({ commitServer: 'commit-eu-central' }, selected)).toBe(true);
+    expect(commitServerMatches({ commitServer: 'p4-commit-01' }, selected)).toBe(false);
+  });
+
+  it('matches entities by any of their commit-server identities', () => {
+    // Pills are built from commit groups, but rows may still match by server
+    // ID or commit server name when the group identity is absent.
+    const depot = {
+      commitServer: 'p4-commit-01',
+      commitGroup: 'commit-us-west',
+      serverId: 'p4-commit-01',
+    };
+    expect(commitServerMatches(depot, ['commit-us-west'])).toBe(true);
+    expect(commitServerMatches(depot, ['p4-commit-01'])).toBe(true);
+    expect(commitServerMatches(depot, ['commit-eu-central'])).toBe(false);
   });
 
   it('matches selected servers even when the entity ID has stray whitespace', () => {
     // `uniqueCommitServers` trims IDs when building pills; matching must
     // tolerate the same whitespace on the entity side.
     const selected = ['commit-us-west'];
-    expect(commitServerMatches('commit-us-west', selected)).toBe(true);
-    expect(commitServerMatches('  commit-us-west  ', selected)).toBe(true);
-    expect(commitServerMatches('\tcommit-eu-central', selected)).toBe(false);
+    expect(commitServerMatches({ commitServer: 'commit-us-west' }, selected)).toBe(true);
+    expect(commitServerMatches({ commitServer: '  commit-us-west  ' }, selected)).toBe(true);
+    expect(commitServerMatches({ commitServer: '\tcommit-eu-central' }, selected)).toBe(false);
+  });
+
+  it('matches selected servers even when the selection has stray whitespace', () => {
+    // Selected pill values are trimmed on both sides, as documented.
+    const selected = ['  commit-us-west  '];
+    expect(commitServerMatches({ commitServer: 'commit-us-west' }, selected)).toBe(true);
+    expect(commitServerMatches({ commitServer: 'commit-eu-central' }, selected)).toBe(false);
   });
 
   it('narrows a multi-server dataset the way the views combine filters', () => {
     const rows = [
-      { commitServer: 'p4-commit-01', name: 'game' },
-      { commitServer: 'commit-eu-central', name: 'tools' },
-      { commitServer: 'commit-us-west', name: 'docs' },
+      { commitServer: 'p4-commit-01', commitGroup: 'commit-us-west', name: 'game' },
+      { commitServer: 'p4-commit-02', commitGroup: 'commit-eu-central', name: 'tools' },
+      { commitServer: 'p4-commit-03', commitGroup: 'commit-us-west', name: 'docs' },
     ];
+    // Pills carry commit-group identifiers; rows from two different commit
+    // servers in the same group both stay visible.
     const visible = rows.filter((row) =>
-      commitServerMatches(row.commitServer, ['p4-commit-01', 'commit-us-west']),
+      commitServerMatches(row, ['commit-us-west', 'commit-eu-central']),
     );
-    expect(visible.map((row) => row.name)).toEqual(['game', 'docs']);
+    expect(visible.map((row) => row.name)).toEqual(['game', 'tools', 'docs']);
+    const usOnly = rows.filter((row) => commitServerMatches(row, ['commit-us-west']));
+    expect(usOnly.map((row) => row.name)).toEqual(['game', 'docs']);
     // With All selected everything stays visible again.
-    expect(rows.filter((row) => commitServerMatches(row.commitServer, []))).toHaveLength(3);
+    expect(rows.filter((row) => commitServerMatches(row, []))).toHaveLength(3);
   });
 });

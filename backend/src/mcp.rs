@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::api::{AppState, DEFAULT_CHANGES_LIMIT, MAX_CHANGES_LIMIT};
-use crate::p4::{normalize_commit_server_filter, P4Client, P4Error};
+use crate::p4::{normalize_commit_server_filters, P4Client, P4Error};
 
 /// Reads an optional string tool argument.
 ///
@@ -17,11 +17,16 @@ fn string_argument<'a>(args: Option<&'a Value>, key: &str) -> Result<Option<&'a 
     }
 }
 
-/// Reads an optional comma-separated `commitServer` tool argument into a
-/// normalized filter list.
+/// Reads the optional comma-separated `commitServer` and `commitGroup` tool
+/// arguments into one merged, normalized filter list.
+///
+/// Both arguments match an entity's `commitGroup`, `serverId`, or
+/// `commitServer`; a non-string value for either is rejected with `Err(())`
+/// (mapped to JSON-RPC -32602) instead of being silently coerced.
 fn commit_server_argument(args: Option<&Value>) -> Result<Option<Vec<String>>, ()> {
-    Ok(normalize_commit_server_filter(
+    Ok(normalize_commit_server_filters(
         string_argument(args, "commitServer")?.map(str::trim),
+        string_argument(args, "commitGroup")?.map(str::trim),
     ))
 }
 
@@ -30,7 +35,16 @@ fn commit_server_argument(args: Option<&Value>) -> Result<Option<Vec<String>>, (
 fn commit_server_schema() -> Value {
     json!({
         "type": "string",
-        "description": "Optional commit server identifier(s) (e.g. \"commit-eu-central\" or \"commit-us-west,commit-eu-central\") to limit results to those commit servers. Omit to query every configured commit server."
+        "description": "Optional commit server identifier(s) (e.g. \"commit-eu-central\" or \"commit-us-west,commit-eu-central\") to limit results to those commit servers. Matches an entity's commitServer, commitGroup, or serverId. Omit to query every configured commit server."
+    })
+}
+
+/// The shared `commitGroup` input schema property advertised by every
+/// Perforce list tool alongside `commitServer`.
+fn commit_group_schema() -> Value {
+    json!({
+        "type": "string",
+        "description": "Optional commit group identifier(s) (e.g. \"p4-commit-01\") to limit results to those commit groups. A commit group is rooted by one commit server's ServerID; entities match when their commitGroup, serverId, or commitServer equals one of the requested identifiers. May be combined with commitServer."
     })
 }
 
@@ -105,7 +119,7 @@ pub async fn handle_mcp(
                     },
                     {
                         "name": "p4_get_topology",
-                        "description": "Return the Perforce commit/edge/replica topology snapshot with replication lag, load, and health metrics, grouped by commit server for multi-commit environments.",
+                        "description": "Return the Perforce commit/edge/replica topology snapshot with replication lag, load, and health metrics, grouped by commit server for multi-commit environments. Every server carries its composite (commitGroup, serverId) identity: commitGroup is the commit root's ServerID (e.g. \"p4-commit-01\"), serverId is the server's own ServerID, so identical serverIds in different commit groups never collide.",
                         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                     },
                     {
@@ -113,7 +127,10 @@ pub async fn handle_mcp(
                         "description": "List Perforce depots across every configured commit server, each attributed to the commit server it lives on, with its type, mapping, description, and stream depth.",
                         "inputSchema": {
                             "type": "object",
-                            "properties": { "commitServer": commit_server_schema() },
+                            "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
                             "additionalProperties": false
                         }
                     },
@@ -127,7 +144,8 @@ pub async fn handle_mcp(
                                     "type": "string",
                                     "description": "Optional depot name (e.g. \"game\" or \"//game\") to limit streams to that depot."
                                 },
-                                "commitServer": commit_server_schema()
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
                             },
                             "additionalProperties": false
                         }
@@ -147,7 +165,8 @@ pub async fn handle_mcp(
                                     "type": "string",
                                     "description": "Optional depot name (e.g. \"game\" or \"//game\") to limit changelists to that depot."
                                 },
-                                "commitServer": commit_server_schema()
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
                             },
                             "additionalProperties": false
                         }
@@ -184,16 +203,15 @@ pub async fn handle_mcp(
                     Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
                 },
                 "p4_list_depots" => {
-                    let commit_servers = match commit_server_argument(req.params.get("arguments")) {
-                        Ok(commit_servers) => commit_servers,
-                        Err(()) => {
-                            return Json(JsonRpcResponse::err(
+                    let commit_servers =
+                        match commit_server_argument(req.params.get("arguments")) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
                                 id,
                                 -32602,
-                                "Invalid params: 'commitServer' must be a string",
-                            ))
-                        }
-                    };
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
                     match state.p4.list_depots(commit_servers.as_deref()).await {
                         Ok(depots) => {
                             let text = serde_json::to_string_pretty(&depots).unwrap_or_default();
@@ -219,16 +237,15 @@ pub async fn handle_mcp(
                             ))
                         }
                     };
-                    let commit_servers = match commit_server_argument(args) {
-                        Ok(commit_servers) => commit_servers,
-                        Err(()) => {
-                            return Json(JsonRpcResponse::err(
+                    let commit_servers =
+                        match commit_server_argument(args) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
                                 id,
                                 -32602,
-                                "Invalid params: 'commitServer' must be a string",
-                            ))
-                        }
-                    };
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
                     match state
                         .p4
                         .list_streams(depot, commit_servers.as_deref())
@@ -248,9 +265,10 @@ pub async fn handle_mcp(
                 }
                 "p4_list_changes" => {
                     let args = req.params.get("arguments");
-                    // Enforce the advertised schema: a non-string `depot` or
-                    // `commitServer` must be rejected instead of silently
-                    // coerced to `None` (which would skip the filter).
+                    // Enforce the advertised schema: a non-string `depot`,
+                    // `commitServer`, or `commitGroup` must be rejected
+                    // instead of silently coerced to `None` (which would
+                    // skip the filter).
                     let depot = match string_argument(args, "depot") {
                         Ok(depot) => depot,
                         Err(()) => {
@@ -261,16 +279,15 @@ pub async fn handle_mcp(
                             ))
                         }
                     };
-                    let commit_servers = match commit_server_argument(args) {
-                        Ok(commit_servers) => commit_servers,
-                        Err(()) => {
-                            return Json(JsonRpcResponse::err(
+                    let commit_servers =
+                        match commit_server_argument(args) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
                                 id,
                                 -32602,
-                                "Invalid params: 'commitServer' must be a string",
-                            ))
-                        }
-                    };
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
                     // Enforce the advertised `minimum: 1` schema and reject
                     // non-integer values instead of silently defaulting: `p4
                     // changes -m` requires a positive integer. Clamp on `u64`

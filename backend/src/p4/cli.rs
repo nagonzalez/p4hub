@@ -3,8 +3,8 @@ use tokio::process::Command;
 
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
-    summarize_servers, validate_depot_name, Changelist, Depot, HealthStatus, P4Client, P4Error,
-    ServerNode, ServerRole, Stream, TopologySnapshot,
+    stamp_commit_groups, summarize_servers, validate_depot_name, Changelist, Depot, HealthStatus,
+    P4Client, P4Error, ServerNode, ServerRole, Stream, TopologySnapshot,
 };
 use async_trait::async_trait;
 
@@ -14,13 +14,16 @@ use async_trait::async_trait;
 /// default `P4PORT`), and `id` is the `ServerID` reported by `p4 -ztag info`
 /// for that connection (falling back to the port string when `info` succeeds
 /// without a `serverID`). `server_name` is the optional server name reported
-/// by the same `info` call; `commitServer` filters accept either identifier.
-/// Every entity read through this connection is tagged with `id` as its
-/// `commitServer`.
+/// by the same `info` call; `commitServer` / `commitGroup` filters accept
+/// either identifier. Every entity read through this connection is tagged
+/// with `id` as its `commitServer` and `serverId`, and with `commit_group`
+/// (the commit root `ServerID`, equal to `id` for a directly connected commit
+/// server) as its `commitGroup`.
 #[derive(Debug, Clone)]
 struct CommitServerTarget {
     port: Option<String>,
     id: String,
+    commit_group: String,
     server_name: Option<String>,
 }
 
@@ -93,8 +96,28 @@ impl CliP4Client {
     /// Discovers the topology visible from one connection: prefers `p4 -ztag
     /// servers`, falling back to a single-node `p4 -ztag info` view when the
     /// servers list is empty or unavailable (e.g. insufficient permissions).
+    ///
+    /// The `servers` and `info` probes are independent and run concurrently
+    /// (Parallelize-First); a failed `info` probe never fails the whole
+    /// topology. `p4 -ztag info` also supplies the connected server's
+    /// `ServerID` and `serverVersion`, which `p4 -ztag servers` does not
+    /// report: the matching commit server node is enriched with the real
+    /// `P4D/...` version so neither `version: "unknown"` nor a `ServerID`
+    /// fallback occurs when `p4 info` reports them.
+    ///
+    /// The composite `(commitGroup, serverId)` identity is stamped on this
+    /// port's nodes **before** they are merged with other ports' nodes, so a
+    /// duplicated `ServerID` can never resolve its parent chain through an
+    /// identically named node reported by another commit server's port.
     async fn topology_for_port(&self, port: Option<&str>) -> Result<Vec<ServerNode>, P4Error> {
-        let mut nodes = match self.run_ztag(port, &["servers"]).await {
+        // `servers` and `info` are independent probes of the same connection:
+        // fan them out concurrently instead of awaiting them sequentially.
+        let (servers_result, info_result) = tokio::join!(
+            self.run_ztag(port, &["servers"]),
+            self.run_ztag(port, &["info"])
+        );
+
+        let mut nodes = match servers_result {
             Ok(records) => records
                 .iter()
                 .filter_map(server_node_from_record)
@@ -109,55 +132,51 @@ impl CliP4Client {
             }
         };
 
+        // Probe `p4 -ztag info` for the connected server's identity and
+        // version. A failed probe never fails the whole topology: the servers
+        // records (or the info fallback below) still carry the view.
+        let mut info_failure: Option<P4Error> = None;
+        let info_record = match info_result {
+            Ok(records) => records.into_iter().next(),
+            Err(err) => {
+                tracing::warn!(
+                    port = port.unwrap_or("<default>"),
+                    %err,
+                    "p4 -ztag info failed; skipping commit server version enrichment"
+                );
+                info_failure = Some(err);
+                None
+            }
+        };
+
+        if let Some(info) = &info_record {
+            enrich_commit_node_from_info(&mut nodes, info);
+        }
+
         if nodes.is_empty() {
             tracing::debug!(
                 port = port.unwrap_or("<default>"),
                 "p4 -ztag servers returned no usable records; falling back to p4 -ztag info"
             );
-            nodes.push(self.info_node(port).await?);
+            match info_record {
+                Some(info) => nodes.push(node_from_info(port, &info)),
+                // Reuse the first `info` probe's failure instead of re-running
+                // the CLI against a server that already failed; an `info`
+                // probe that succeeded but reported no records is a parse
+                // failure either way.
+                None => {
+                    return Err(info_failure
+                        .unwrap_or_else(|| P4Error::ParseError("empty p4 info output".into())))
+                }
+            }
         }
 
+        // Stamp the composite identity per port, before merging, so each
+        // port's own server list is the authoritative source of its commit
+        // group membership even when `serverId`s are duplicated across ports.
+        stamp_commit_groups(&mut nodes);
+
         Ok(nodes)
-    }
-
-    /// Builds a single [`ServerNode`] from `p4 -ztag info` for the connected
-    /// server; used as the fallback when `p4 -ztag servers` is unavailable.
-    async fn info_node(&self, port: Option<&str>) -> Result<ServerNode, P4Error> {
-        let info_records = self.run_ztag(port, &["info"]).await?;
-        let info = info_records
-            .first()
-            .ok_or_else(|| P4Error::ParseError("empty p4 info output".into()))?;
-
-        let server_id = info
-            .get("serverID")
-            .cloned()
-            .unwrap_or_else(|| "primary".into());
-        let address = info
-            .get("serverAddress")
-            .cloned()
-            .or_else(|| port.map(String::from))
-            .unwrap_or_else(|| "unknown".into());
-        let version = info
-            .get("serverVersion")
-            .cloned()
-            .unwrap_or_else(|| "unknown".into());
-
-        Ok(ServerNode {
-            id: server_id.clone(),
-            name: server_id,
-            role: ServerRole::CommitServer,
-            region: "local".into(),
-            address,
-            version,
-            status: HealthStatus::Healthy,
-            parent_id: None,
-            replication_lag_ms: 0,
-            active_users: 0,
-            active_commands: 0,
-            uptime_seconds: 0,
-            cpu_percent: 0.0,
-            memory_percent: 0.0,
-        })
     }
 
     /// Resolves every configured `P4PORT` to the commit server it connects to.
@@ -209,9 +228,13 @@ impl CliP4Client {
             .and_then(|record| ztag_field(record, &["serverName", "ServerName"]))
             .filter(|server_name| !server_name.is_empty())
             .map(String::from);
+        let id = id.unwrap_or_else(|| port.unwrap_or("primary").to_string());
         Ok(CommitServerTarget {
             port: port.map(String::from),
-            id: id.unwrap_or_else(|| port.unwrap_or("primary").to_string()),
+            // A directly configured commit server roots its own commit group:
+            // the group identifier defaults to its `ServerID`.
+            commit_group: id.clone(),
+            id,
             server_name,
         })
     }
@@ -358,6 +381,8 @@ fn canonical_path(value: &str) -> String {
 pub fn depot_from_record(record: &HashMap<String, String>) -> Depot {
     Depot {
         commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
         name: canonical_path(ztag_field(record, &["name", "Depot"]).unwrap_or("")),
         time: ztag_field(record, &["time", "Time"]).and_then(|time| time.parse::<i64>().ok()),
         depot_type: ztag_field(record, &["type", "Type"])
@@ -504,6 +529,11 @@ pub fn server_node_from_record(record: &HashMap<String, String>) -> Option<Serve
     Some(ServerNode {
         id: id.to_string(),
         name: id.to_string(),
+        // `p4 -ztag servers` reports no commit group membership; the
+        // composite `(commitGroup, serverId)` identity is stamped by
+        // [`stamp_commit_groups`] from the `ReplicatingFrom` parent chain.
+        commit_group: String::new(),
+        server_id: id.to_string(),
         role,
         region: "local".into(),
         address: address.to_string(),
@@ -523,6 +553,66 @@ pub fn server_node_from_record(record: &HashMap<String, String>) -> Option<Serve
         cpu_percent: 0.0,
         memory_percent: 0.0,
     })
+}
+
+/// Enriches the commit server node matching the connected `p4 -ztag info`
+/// server with the `serverVersion` that `p4 -ztag servers` does not report.
+///
+/// `p4 -ztag servers` omits per-server version details, so without this
+/// enrichment every commit server node would report `version: "unknown"`
+/// even though `p4 info` on the same port knows the real `P4D/...` version.
+/// Nodes are matched by `ServerID`; a missing or blank `serverID` /
+/// `serverVersion` simply leaves the node untouched.
+fn enrich_commit_node_from_info(nodes: &mut [ServerNode], info: &HashMap<String, String>) {
+    let Some(server_id) = ztag_field(info, &["serverID", "ServerID"]) else {
+        return;
+    };
+    let Some(node) = nodes.iter_mut().find(|node| node.id == server_id) else {
+        return;
+    };
+    if let Some(version) = ztag_field(info, &["serverVersion", "ServerVersion"]) {
+        node.version = version.to_string();
+    }
+}
+
+/// Maps one `p4 -ztag info` record onto a single [`ServerNode`] for the
+/// connected server, used both for the topology fallback view (when
+/// `p4 -ztag servers` is unavailable) and for commit server enrichment.
+///
+/// The `ServerID` falls back to the port string (then `"primary"` for the
+/// implicit default connection) only when `info` succeeds without reporting
+/// one — matching [`resolve_commit_target`](CliP4Client::commit_server_target)
+/// so `/api/v1/topology` and the `commitServer` attribution of
+/// `/api/v1/{depots,streams,changes}` never diverge — and the `serverVersion`
+/// to `"unknown"` when `info` omits it.
+fn node_from_info(port: Option<&str>, info: &HashMap<String, String>) -> ServerNode {
+    let server_id = ztag_field(info, &["serverID", "ServerID"])
+        .or_else(|| port.filter(|port| !port.is_empty()))
+        .unwrap_or("primary");
+    let address = ztag_field(info, &["serverAddress", "ServerAddress"])
+        .map(String::from)
+        .or_else(|| port.map(String::from))
+        .unwrap_or_else(|| "unknown".into());
+    let version = ztag_field(info, &["serverVersion", "ServerVersion"]).unwrap_or("unknown");
+
+    ServerNode {
+        id: server_id.to_string(),
+        name: server_id.to_string(),
+        commit_group: String::new(),
+        server_id: server_id.to_string(),
+        role: ServerRole::CommitServer,
+        region: "local".into(),
+        address,
+        version: version.to_string(),
+        status: HealthStatus::Healthy,
+        parent_id: None,
+        replication_lag_ms: 0,
+        active_users: 0,
+        active_commands: 0,
+        uptime_seconds: 0,
+        cpu_percent: 0.0,
+        memory_percent: 0.0,
+    }
 }
 
 /// Maps one `p4 -ztag streams` record onto a typed [`Stream`], preserving every
@@ -558,6 +648,8 @@ pub fn stream_from_record(record: &HashMap<String, String>) -> Stream {
     });
     Stream {
         commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
         stream,
         update: ztag_field(record, &["Update", "update"])
             .and_then(|update| update.parse::<i64>().ok()),
@@ -604,6 +696,8 @@ pub fn changelist_from_record(record: &HashMap<String, String>) -> Option<Change
         .ok()?;
     Some(Changelist {
         commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
         change,
         time: ztag_field(record, &["time", "Time"]).and_then(|time| time.parse::<i64>().ok()),
         user: ztag_field(record, &["user", "User"])
@@ -623,6 +717,13 @@ pub fn changelist_from_record(record: &HashMap<String, String>) -> Option<Change
     })
 }
 
+/// True when `version` carries a real server version rather than the
+/// `"unknown"` placeholder (or an empty value) reported before a
+/// `p4 -ztag info` enrichment ran.
+fn is_real_version(version: &str) -> bool {
+    !version.is_empty() && version != "unknown"
+}
+
 #[async_trait]
 impl P4Client for CliP4Client {
     fn provider_name(&self) -> &'static str {
@@ -630,26 +731,69 @@ impl P4Client for CliP4Client {
     }
 
     async fn get_topology(&self) -> Result<TopologySnapshot, P4Error> {
-        let ports: Vec<Option<&str>> = if self.p4_ports.is_empty() {
+        let ports: Vec<Option<String>> = if self.p4_ports.is_empty() {
             vec![None]
         } else {
-            self.p4_ports
-                .iter()
-                .map(|port| Some(port.as_str()))
-                .collect()
+            self.p4_ports.iter().cloned().map(Some).collect()
         };
 
+        // Parallelize-First: probe every configured port concurrently instead
+        // of awaiting each port sequentially. Completion order is arbitrary,
+        // so results are re-ordered by port index to keep merged output
+        // deterministic.
+        let mut probes = tokio::task::JoinSet::new();
+        for (index, port) in ports.into_iter().enumerate() {
+            let client = self.clone();
+            probes.spawn(async move { (index, client.topology_for_port(port.as_deref()).await) });
+        }
+        let mut ordered: Vec<(usize, Result<Vec<ServerNode>, P4Error>)> =
+            Vec::with_capacity(probes.len());
+        while let Some(probed) = probes.join_next().await {
+            ordered.push(probed.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 topology probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _)| *index);
+
         let mut servers = Vec::new();
-        for port in ports {
-            servers.extend(self.topology_for_port(port).await?);
+        for (_, result) in ordered {
+            servers.extend(result?);
         }
 
-        // Several configured ports can report overlapping server lists (each
-        // server knows the full topology); keep the first occurrence of every ID.
-        let mut seen = HashSet::new();
-        servers.retain(|node| seen.insert(node.id.clone()));
+        // The composite `(commitGroup, serverId)` identity is already stamped
+        // per port by `topology_for_port`; re-stamping here only fills gaps
+        // (e.g. nodes whose group was never resolved) and preserves every
+        // existing value. Several configured ports can report overlapping
+        // `p4 -ztag servers` lists (each server knows the full topology), and
+        // independent commit groups may reuse the same `ServerID` values.
+        // Only nodes with the *same* composite identity are merged; identical
+        // `serverId` values under different commit groups are both preserved.
+        stamp_commit_groups(&mut servers);
 
-        Ok(summarize_servers(self.provider_name(), servers))
+        // Merge duplicate `(commitGroup, serverId)` entries instead of
+        // dropping later occurrences: when overlapping server lists mean the
+        // same server is reported from several ports, only the port that
+        // actually connected to it enriched it with a real `serverVersion`,
+        // so a real version must overwrite an unenriched `"unknown"` one
+        // rather than being discarded as a duplicate.
+        let mut merged: Vec<ServerNode> = Vec::with_capacity(servers.len());
+        let mut merged_at: HashMap<(String, String), usize> = HashMap::new();
+        for node in servers {
+            let key = (node.commit_group.clone(), node.server_id.clone());
+            match merged_at.get(&key) {
+                Some(&index) => {
+                    if is_real_version(&node.version) && !is_real_version(&merged[index].version) {
+                        merged[index].version.clone_from(&node.version);
+                    }
+                }
+                None => {
+                    merged_at.insert(key, merged.len());
+                    merged.push(node);
+                }
+            }
+        }
+
+        Ok(summarize_servers(self.provider_name(), merged))
     }
 
     async fn list_depots(&self, commit_servers: Option<&[String]>) -> Result<Vec<Depot>, P4Error> {
@@ -661,6 +805,8 @@ impl P4Client for CliP4Client {
             for record in &records {
                 let mut depot = depot_from_record(record);
                 depot.commit_server.clone_from(&target.id);
+                depot.commit_group.clone_from(&target.commit_group);
+                depot.server_id.clone_from(&target.id);
                 // One server can report a depot name only once; other commit
                 // servers legitimately report the same name.
                 if seen.insert((target.id.clone(), depot.name.clone())) {
@@ -685,6 +831,8 @@ impl P4Client for CliP4Client {
             for record in &records {
                 let mut stream = stream_from_record(record);
                 stream.commit_server.clone_from(&target.id);
+                stream.commit_group.clone_from(&target.commit_group);
+                stream.server_id.clone_from(&target.id);
                 if let Some(filter) = &filter {
                     if stream.depot != *filter {
                         continue;
@@ -746,6 +894,8 @@ impl P4Client for CliP4Client {
                     continue;
                 };
                 change.commit_server.clone_from(&target.id);
+                change.commit_group.clone_from(&target.commit_group);
+                change.server_id.clone_from(&target.id);
                 if seen.insert((target.id.clone(), change.change)) {
                     changes.push(change);
                 }
@@ -763,9 +913,9 @@ impl P4Client for CliP4Client {
 #[cfg(test)]
 mod tests {
     use super::{
-        changelist_from_record, depot_from_record, parse_ztag, server_node_from_record,
-        server_role_from_service_token, server_role_from_services, server_role_from_type,
-        stream_from_record, HealthStatus, ServerRole,
+        changelist_from_record, depot_from_record, node_from_info, parse_ztag,
+        server_node_from_record, server_role_from_service_token, server_role_from_services,
+        server_role_from_type, stream_from_record, HealthStatus, ServerRole,
     };
     use crate::p4::{group_by_commit_server, summarize_servers};
     use std::collections::HashMap;
@@ -1684,6 +1834,46 @@ Reviewed-by: QA. Fixes #4812.
         assert_eq!(node.parent_id, None);
     }
 
+    /// `node_from_info` identity fallbacks: the reported `serverID` wins;
+    /// without one, the connection's port string is used (matching
+    /// `commit_server_target` attribution for `/api/v1/{depots,streams,changes}`);
+    /// without a port either, the implicit default reports `"primary"`. Two
+    /// ports falling back to different identifiers never collide during
+    /// topology de-duplication.
+    #[test]
+    fn node_from_info_falls_back_to_port_string_then_primary() {
+        let no_server_id = parse_ztag("... serverVersion P4D/LINUX26X86_64/2025.2\n");
+        let info = no_server_id.first().expect("info record");
+
+        // A reported `serverID` always wins over the port.
+        let mut with_id = HashMap::from([("serverID".to_string(), "commit-1".to_string())]);
+        with_id.insert("serverVersion".to_string(), "P4D/test".to_string());
+        let node = node_from_info(Some("ssl:p4a:1666"), &with_id);
+        assert_eq!(node.id, "commit-1");
+        assert_eq!(node.server_id, "commit-1");
+
+        // No `serverID`: the port string is the stable identifier, so
+        // topology attribution matches the entity attribution.
+        let node = node_from_info(Some("ssl:p4a:1666"), info);
+        assert_eq!(node.id, "ssl:p4a:1666");
+        assert_eq!(node.server_id, "ssl:p4a:1666");
+        let other = node_from_info(Some("ssl:p4b:1666"), info);
+        assert_eq!(other.id, "ssl:p4b:1666");
+        assert_ne!(node.id, other.id);
+
+        // Implicit default connection (and empty port strings) report
+        // `"primary"`.
+        assert_eq!(node_from_info(None, info).id, "primary");
+        assert_eq!(node_from_info(Some(""), info).id, "primary");
+
+        // The version fallback is unchanged.
+        let bare = parse_ztag("... serverAddress ssl:p4.example.com:1666\n");
+        assert_eq!(
+            node_from_info(None, bare.first().expect("info")).version,
+            "unknown"
+        );
+    }
+
     /// End-to-end coverage of [`CliP4Client::get_topology`] against a fake `p4`
     /// shell script: the `servers` discovery path plus both fallback paths
     /// (command failure and empty output) to `p4 -ztag info`.
@@ -1761,6 +1951,8 @@ esac"#,
             assert_eq!(snapshot.summary.commit_server_count, 1);
             assert_eq!(snapshot.groups.len(), 1);
             assert_eq!(snapshot.groups[0].commit_server.id, "commit-1");
+            assert_eq!(snapshot.groups[0].commit_group, "commit-1");
+            assert_eq!(snapshot.groups[0].server_id, "commit-1");
 
             let edge = snapshot
                 .servers
@@ -1771,6 +1963,138 @@ esac"#,
             assert_eq!(edge.parent_id.as_deref(), Some("commit-1"));
             assert_eq!(edge.address, "10.0.0.2:1666");
             assert_eq!(edge.status, HealthStatus::Healthy);
+            assert_eq!(edge.commit_group, "commit-1");
+            assert_eq!(edge.server_id, "edge-1");
+        }
+
+        #[tokio::test]
+        async fn get_topology_enriches_versions_and_keeps_duplicate_server_ids() {
+            // Serialize fake-`p4` script writes with every other fake-p4 test:
+            // concurrent `write_fake_p4` + subprocess spawns otherwise fail
+            // intermittently with `ETXTBSY` on Linux CI.
+            let _guard = fake_p4_script_lock().lock().await;
+            // Two commit groups that reuse the same `ServerID` (`shared-edge`)
+            // on their downstream servers, with `p4 -ztag servers` reporting
+            // no versions: the composite `(commitGroup, serverId)` identity
+            // must keep all four servers, and `p4 -ztag info` on each port
+            // must supply the real `P4D/...` versions (no `"primary"` ids,
+            // no `"unknown"` versions).
+            let binary = write_fake_p4(
+                "servers-duplicate-groups",
+                r#"case "$*" in
+*"-ztag servers"*)
+  case "$*" in
+  *p4a*)
+    printf '%s\n' \
+      '... ServerID p4-commit-01' \
+      '... Type commit' \
+      '... Address ssl:p4a.example.com:1666' \
+      '' \
+      '... ServerID shared-edge' \
+      '... Type edge' \
+      '... Address ssl:edge-a.example.com:1666' \
+      '... ReplicatingFrom p4-commit-01' \
+      '' ;;
+  *)
+    printf '%s\n' \
+      '... ServerID p4-commit-02' \
+      '... Type commit' \
+      '... Address ssl:p4b.example.com:1666' \
+      '' \
+      '... ServerID shared-edge' \
+      '... Type edge' \
+      '... Address ssl:edge-b.example.com:1666' \
+      '... ReplicatingFrom p4-commit-02' \
+      '' ;;
+  esac ;;
+*"-ztag info"*)
+  case "$*" in
+  *p4a*)
+    printf '%s\n' \
+      '... serviceLevel 2' \
+      '... serverID p4-commit-01' \
+      '... serverVersion P4D/LINUX26X86_64/2025.2/2714820 (2025/11/12)' ;;
+  *)
+    printf '%s\n' \
+      '... serviceLevel 2' \
+      '... serverID p4-commit-02' \
+      '... serverVersion P4D/LINUX26X86_64/2026.1/2800000 (2026/05/01)' ;;
+  esac ;;
+esac"#,
+            );
+            let snapshot = multi_commit_client(binary)
+                .get_topology()
+                .await
+                .expect("topology");
+
+            // All four servers survive: the duplicate `shared-edge` ServerIDs
+            // are distinct under their composite `(commitGroup, serverId)`
+            // identity, and neither commit root was collapsed into the other.
+            assert_eq!(snapshot.summary.total_servers, 4);
+            assert_eq!(snapshot.summary.commit_server_count, 2);
+            assert_eq!(snapshot.groups.len(), 2);
+
+            let group_ids: Vec<(&str, &str)> = snapshot
+                .groups
+                .iter()
+                .map(|group| (group.commit_group.as_str(), group.server_id.as_str()))
+                .collect();
+            assert_eq!(
+                group_ids,
+                vec![
+                    ("p4-commit-01", "p4-commit-01"),
+                    ("p4-commit-02", "p4-commit-02"),
+                ]
+            );
+            for group in &snapshot.groups {
+                assert_eq!(group.member_count, 1);
+                assert_eq!(group.members[0].id, "shared-edge");
+                assert_eq!(group.members[0].commit_group, group.commit_group);
+            }
+
+            let identities: Vec<(&str, &str)> = snapshot
+                .servers
+                .iter()
+                .map(|node| (node.commit_group.as_str(), node.server_id.as_str()))
+                .collect();
+            assert_eq!(
+                identities,
+                vec![
+                    ("p4-commit-01", "p4-commit-01"),
+                    ("p4-commit-01", "shared-edge"),
+                    ("p4-commit-02", "p4-commit-02"),
+                    ("p4-commit-02", "shared-edge"),
+                ]
+            );
+
+            // Real versions come from `p4 -ztag info` on each port; neither
+            // `"primary"` ids nor `"unknown"` versions remain.
+            let version_of = |id: &str| {
+                snapshot
+                    .servers
+                    .iter()
+                    .find(|node| node.id == id)
+                    .expect("server")
+                    .version
+                    .clone()
+            };
+            assert_eq!(
+                version_of("p4-commit-01"),
+                "P4D/LINUX26X86_64/2025.2/2714820 (2025/11/12)"
+            );
+            assert_eq!(
+                version_of("p4-commit-02"),
+                "P4D/LINUX26X86_64/2026.1/2800000 (2026/05/01)"
+            );
+            // Commit server nodes never report `"unknown"`; `"primary"` only
+            // appears when `info` succeeds without a `serverID`, which is not
+            // the case here.
+            assert!(snapshot
+                .servers
+                .iter()
+                .filter(|node| node.role.is_commit_root())
+                .all(|node| node.version != "unknown"));
+            assert!(snapshot.servers.iter().all(|node| node.id != "primary"));
         }
 
         #[tokio::test]
@@ -1822,6 +2146,210 @@ esac"#,
             // No serverID reported by info → defaults to "primary".
             assert_eq!(node.id, "primary");
             assert_eq!(node.address, "ssl:p4.example.com:1666");
+        }
+
+        /// Empty `p4 -ztag servers` output with explicit ports: the info
+        /// fallback identifies each connection by its port string (not a
+        /// colliding `"primary"`), so both commit servers survive and match
+        /// the `commitServer` attribution used by the list endpoints.
+        #[tokio::test]
+        async fn get_topology_info_fallback_uses_port_strings_for_explicit_ports() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "servers-empty-ports",
+                r#"case "$*" in
+*servers*)
+  exit 0
+  ;;
+*info*)
+  printf '%s\n' '... serverAddress ssl:p4.example.com:1666' '... serverVersion P4D/LINUX26X86_64/2026.2'
+  ;;
+esac"#,
+            );
+            let snapshot = multi_commit_client(binary)
+                .get_topology()
+                .await
+                .expect("topology");
+
+            let ids: Vec<&str> = snapshot
+                .servers
+                .iter()
+                .map(|node| node.id.as_str())
+                .collect();
+            assert_eq!(ids, vec!["ssl:p4a:1666", "ssl:p4b:1666"]);
+            let groups: Vec<&str> = snapshot
+                .groups
+                .iter()
+                .map(|group| group.commit_group.as_str())
+                .collect();
+            assert_eq!(groups, vec!["ssl:p4a:1666", "ssl:p4b:1666"]);
+        }
+
+        /// Overlapping `p4 -ztag servers` output across ports: port p4a
+        /// reports the full topology (both commit servers) but its `p4 -ztag
+        /// info` only enriches p4-commit-01, while port p4b enriches
+        /// p4-commit-02. Duplicate `(commitGroup, serverId)` entries must be
+        /// *merged*, not dropped, so p4-commit-02 keeps the real `P4D/...`
+        /// version from port p4b's enrichment instead of the unenriched
+        /// `"unknown"` version reported by p4a.
+        #[tokio::test]
+        async fn get_topology_merges_overlapping_server_lists_and_keeps_enriched_versions() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "servers-overlapping-versions",
+                r#"case "$*" in
+*"-ztag servers"*)
+  case "$*" in
+  *p4a*)
+    printf '%s\n' \
+      '... ServerID p4-commit-01' \
+      '... Type commit' \
+      '... Address ssl:p4a.example.com:1666' \
+      '' \
+      '... ServerID p4-commit-02' \
+      '... Type commit' \
+      '... Address ssl:p4b.example.com:1666' \
+      '' ;;
+  *)
+    printf '%s\n' \
+      '... ServerID p4-commit-02' \
+      '... Type commit' \
+      '... Address ssl:p4b.example.com:1666' \
+      '' ;;
+  esac ;;
+*"-ztag info"*)
+  case "$*" in
+  *p4a*)
+    printf '%s\n' \
+      '... serverID p4-commit-01' \
+      '... serverVersion P4D/LINUX26X86_64/2025.2/2714820 (2025/11/12)' ;;
+  *)
+    printf '%s\n' \
+      '... serverID p4-commit-02' \
+      '... serverVersion P4D/LINUX26X86_64/2026.1/2800000 (2026/05/01)' ;;
+  esac ;;
+esac"#,
+            );
+            let snapshot = multi_commit_client(binary)
+                .get_topology()
+                .await
+                .expect("topology");
+
+            // Exactly two servers: the overlapping p4-commit-02 records were
+            // merged into one, not duplicated or dropped.
+            assert_eq!(snapshot.summary.total_servers, 2);
+            let version_of = |id: &str| {
+                snapshot
+                    .servers
+                    .iter()
+                    .find(|node| node.id == id)
+                    .expect("server")
+                    .version
+                    .clone()
+            };
+            // p4-commit-02 was only enriched from port p4b's `p4 info`, and
+            // the merge kept that real version over p4a's "unknown" one.
+            assert_eq!(
+                version_of("p4-commit-01"),
+                "P4D/LINUX26X86_64/2025.2/2714820 (2025/11/12)"
+            );
+            assert_eq!(
+                version_of("p4-commit-02"),
+                "P4D/LINUX26X86_64/2026.1/2800000 (2026/05/01)"
+            );
+            assert!(snapshot
+                .servers
+                .iter()
+                .all(|node| node.version != "unknown"));
+        }
+
+        /// Multi-hop duplicate `ServerID`s (`p4-commit-02 <- shared-edge <-
+        /// shared-replica`): each port's list is stamped per port before
+        /// merging, so the 2-hop replica resolves through its own commit
+        /// group's `shared-edge` and is never misassigned to (and collapsed
+        /// with) p4-commit-01's identically named edge.
+        #[tokio::test]
+        async fn get_topology_stamps_groups_per_port_for_multi_hop_duplicates() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "servers-multihop-duplicates",
+                r#"case "$*" in
+*"-ztag servers"*)
+  case "$*" in
+  *p4a*)
+    printf '%s\n' \
+      '... ServerID p4-commit-01' \
+      '... Type commit' \
+      '... Address ssl:p4a.example.com:1666' \
+      '' \
+      '... ServerID shared-edge' \
+      '... Type edge' \
+      '... Address ssl:edge-a.example.com:1666' \
+      '... ReplicatingFrom p4-commit-01' \
+      '' ;;
+  *)
+    printf '%s\n' \
+      '... ServerID p4-commit-02' \
+      '... Type commit' \
+      '... Address ssl:p4b.example.com:1666' \
+      '' \
+      '... ServerID shared-edge' \
+      '... Type edge' \
+      '... Address ssl:edge-b.example.com:1666' \
+      '... ReplicatingFrom p4-commit-02' \
+      '' \
+      '... ServerID shared-replica' \
+      '... Type forward' \
+      '... Address ssl:rep-b.example.com:1666' \
+      '... ReplicatingFrom shared-edge' \
+      '' ;;
+  esac ;;
+*"-ztag info"*)
+  case "$*" in
+  *p4a*)
+    printf '%s\n' \
+      '... serverID p4-commit-01' \
+      '... serverVersion P4D/LINUX26X86_64/2025.2' ;;
+  *)
+    printf '%s\n' \
+      '... serverID p4-commit-02' \
+      '... serverVersion P4D/LINUX26X86_64/2026.1' ;;
+  esac ;;
+esac"#,
+            );
+            let snapshot = multi_commit_client(binary)
+                .get_topology()
+                .await
+                .expect("topology");
+
+            // All five servers survive with distinct composite identities.
+            assert_eq!(snapshot.summary.total_servers, 5);
+            assert_eq!(snapshot.groups.len(), 2);
+
+            let identities: Vec<(&str, &str)> = snapshot
+                .servers
+                .iter()
+                .map(|node| (node.commit_group.as_str(), node.id.as_str()))
+                .collect();
+            assert_eq!(
+                identities,
+                vec![
+                    ("p4-commit-01", "p4-commit-01"),
+                    ("p4-commit-01", "shared-edge"),
+                    ("p4-commit-02", "p4-commit-02"),
+                    ("p4-commit-02", "shared-edge"),
+                    // The 2-hop replica stayed in p4-commit-02's group.
+                    ("p4-commit-02", "shared-replica"),
+                ]
+            );
+
+            let group2 = snapshot
+                .groups
+                .iter()
+                .find(|group| group.commit_group == "p4-commit-02")
+                .expect("p4-commit-02 group");
+            let member_ids: Vec<&str> = group2.members.iter().map(|m| m.id.as_str()).collect();
+            assert_eq!(member_ids, vec!["shared-edge", "shared-replica"]);
         }
 
         /// Verifies `list_changes` shells out to `p4 -ztag changes -l -m <limit>

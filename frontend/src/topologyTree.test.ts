@@ -5,6 +5,7 @@ import {
   filterTopologyForest,
   getParentChain,
   nodeMatchesFilters,
+  serverKey,
   uniqueRegions,
   uniqueRoles,
   effectiveRoleFilter,
@@ -18,6 +19,12 @@ function server(
   return {
     id,
     name: id,
+    // Default to a legacy payload (no `commitGroup`) so parent resolution
+    // uses the global id fallback exactly like pre-composite-identity
+    // payloads; identity-specific tests pass explicit `commitGroup` /
+    // `serverId` overrides, which win over these defaults.
+    commitGroup: '',
+    serverId: id,
     region: 'us-west',
     address: `${id}:1666`,
     version: 'P4D 2025.1',
@@ -94,6 +101,181 @@ describe('buildTopologyForest', () => {
 
   it('returns an empty forest for an empty server list', () => {
     expect(buildTopologyForest([])).toEqual([]);
+  });
+});
+
+describe('composite (commitGroup, serverId) identity', () => {
+  it('keeps duplicate serverIds in different commit groups as distinct trees', () => {
+    const commitA = server('p4-commit-01', { role: 'commit-server', parentId: null });
+    const commitB = server('p4-commit-02', { role: 'commit-server', parentId: null });
+    const edgeA = server('shared-edge', {
+      role: 'edge-server',
+      parentId: 'p4-commit-01',
+      commitGroup: 'p4-commit-01',
+    });
+    const edgeB = server('shared-edge', {
+      role: 'edge-server',
+      parentId: 'p4-commit-02',
+      commitGroup: 'p4-commit-02',
+    });
+
+    const roots = buildTopologyForest([commitA, edgeA, commitB, edgeB]);
+    expect(roots.map((root) => root.node.id)).toEqual(['p4-commit-01', 'p4-commit-02']);
+    // Both roots keep their own `shared-edge` child; neither tree bleeds into
+    // the other even though the server IDs are identical.
+    expect(roots[0]!.children.map((child) => child.node.id)).toEqual(['shared-edge']);
+    expect(roots[1]!.children.map((child) => child.node.id)).toEqual(['shared-edge']);
+    expect(roots[0]!.children[0]!.node.commitGroup).toBe('p4-commit-01');
+    expect(roots[1]!.children[0]!.node.commitGroup).toBe('p4-commit-02');
+  });
+
+  it('resolves parents within the node commit group and falls back to ids', () => {
+    const commitA = server('p4-commit-01', { role: 'commit-server', parentId: null });
+    const edgeA = server('shared-edge', {
+      role: 'edge-server',
+      parentId: 'p4-commit-01',
+      commitGroup: 'p4-commit-01',
+    });
+    // Legacy payload without commit-group context: resolves via the id fallback.
+    const legacy = server('legacy-edge', {
+      role: 'edge-server',
+      parentId: 'p4-commit-01',
+      commitGroup: '',
+    });
+
+    const roots = buildTopologyForest([commitA, edgeA, legacy]);
+    expect(roots.map((root) => root.node.id)).toEqual(['p4-commit-01']);
+    expect(roots[0]!.children.map((child) => child.node.id)).toEqual([
+      'shared-edge',
+      'legacy-edge',
+    ]);
+  });
+
+  it('walks parent chains within the node commit group', () => {
+    const commitA = server('p4-commit-01', { role: 'commit-server', parentId: null });
+    const commitB = server('p4-commit-02', { role: 'commit-server', parentId: null });
+    const edgeA = server('shared-edge', {
+      role: 'edge-server',
+      parentId: 'p4-commit-01',
+      commitGroup: 'p4-commit-01',
+    });
+    const edgeB = server('shared-edge', {
+      role: 'edge-server',
+      parentId: 'p4-commit-02',
+      commitGroup: 'p4-commit-02',
+    });
+    const replica = server('replica-x', {
+      role: 'forwarding-replica',
+      parentId: 'shared-edge',
+      commitGroup: 'p4-commit-02',
+    });
+
+    // The replica under group B must walk up to group B's edge/commit server,
+    // never to the identically named node in group A.
+    const servers = [commitA, edgeA, commitB, edgeB, replica];
+    expect(getParentChain(servers, replica).map((node) => node.id)).toEqual([
+      'p4-commit-02',
+      'shared-edge',
+    ]);
+    expect(getParentChain(servers, edgeA).map((node) => node.id)).toEqual(['p4-commit-01']);
+  });
+
+  it('never cross-wires grouped nodes through the global id fallback', () => {
+    // Group B's parent `shared-edge` is missing/offline from the list while
+    // group A has an identically named edge. The group-B node must stay a
+    // root instead of being wired under group A's identically named tree.
+    const commitA = server('p4-commit-01', { role: 'commit-server', parentId: null });
+    const edgeA = server('shared-edge', {
+      role: 'edge-server',
+      parentId: 'p4-commit-01',
+      commitGroup: 'p4-commit-01',
+    });
+    const commitB = server('p4-commit-02', { role: 'commit-server', parentId: null });
+    const orphanB = server('replica-b', {
+      role: 'forwarding-replica',
+      parentId: 'shared-edge',
+      commitGroup: 'p4-commit-02',
+    });
+
+    const roots = buildTopologyForest([commitA, edgeA, commitB, orphanB]);
+    expect(roots.map((root) => root.node.id)).toEqual([
+      'p4-commit-01',
+      'p4-commit-02',
+      'replica-b',
+    ]);
+    // Group A's tree keeps only its own edge; the group-B replica never
+    // attaches under it.
+    expect(roots[0]!.children.map((child) => child.node.id)).toEqual(['shared-edge']);
+    // The parent chain of the grouped orphan stops at the missing parent.
+    expect(getParentChain([commitA, edgeA, commitB, orphanB], orphanB)).toEqual([]);
+  });
+
+  it('resolves a grouped parent referenced by its id when its serverId differs', () => {
+    // Mirrors `stamps_composite_identity_defaulting_to_the_commit_root_server_id`
+    // in the backend: the parent reports a provider `serverId` distinct from
+    // its `id`, while the child's `parentId` references the parent's `id`.
+    // The child must attach under the parent (not be detached into a
+    // top-level root) for both the forest and the parent chain.
+    const commit = server('p4-commit-01', { role: 'commit-server', parentId: null });
+    const edgeA = server('edge-a', {
+      role: 'edge-server',
+      parentId: 'p4-commit-01',
+      commitGroup: 'p4-commit-01',
+      serverId: 'edge-a-id',
+    });
+    const fwdA = server('fwd-a', {
+      role: 'forwarding-replica',
+      parentId: 'edge-a',
+      commitGroup: 'p4-commit-01',
+    });
+
+    const servers = [commit, edgeA, fwdA];
+    const roots = buildTopologyForest(servers);
+    expect(roots.map((root) => root.node.id)).toEqual(['p4-commit-01']);
+    expect(roots[0]!.children.map((child) => child.node.id)).toEqual(['edge-a']);
+    expect(roots[0]!.children[0]!.children.map((child) => child.node.id)).toEqual(['fwd-a']);
+
+    // The parent chain resolves through the id-referenced parent too.
+    expect(getParentChain(servers, fwdA).map((node) => node.id)).toEqual([
+      'p4-commit-01',
+      'edge-a',
+    ]);
+
+    // A grouped node in another group referencing the same id still never
+    // cross-wires: it stays a root instead of attaching under group A.
+    const foreignReplica = server('fwd-b', {
+      role: 'forwarding-replica',
+      parentId: 'edge-a',
+      commitGroup: 'p4-commit-02',
+    });
+    const rootsWithForeign = buildTopologyForest([...servers, foreignReplica]);
+    expect(rootsWithForeign.map((root) => root.node.id)).toEqual([
+      'p4-commit-01',
+      'fwd-b',
+    ]);
+    expect(rootsWithForeign[1]!.children).toHaveLength(0);
+  });
+
+  it('keys composite identities unambiguously for colon-containing ids', () => {
+    // Fallback `P4PORT`-derived ids like `ssl:host:1666` contain colons; a
+    // bare `:` delimiter would make these two distinct identities collide.
+    const first = server('node-a', {
+      role: 'edge-server',
+      parentId: null,
+      serverId: 'x:y',
+      commitGroup: 'g',
+    });
+    const second = server('node-b', {
+      role: 'edge-server',
+      parentId: null,
+      serverId: 'y',
+      commitGroup: 'g:x',
+    });
+    expect(serverKey(first)).not.toBe(serverKey(second));
+
+    const roots = buildTopologyForest([first, second]);
+    // Both nodes stay distinct roots instead of collapsing into one key.
+    expect(roots.map((root) => root.node.id)).toEqual(['node-a', 'node-b']);
   });
 });
 

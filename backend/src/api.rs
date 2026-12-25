@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
-    normalize_commit_server_filter, Changelist, Depot, P4Client, P4Error, Stream, TopologySnapshot,
+    normalize_commit_server_filters, Changelist, Depot, P4Client, P4Error, Stream,
+    TopologySnapshot,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -127,6 +128,11 @@ pub struct CommitServerQuery {
     /// comma-separated `?commitServer=commit-a,commit-b`.
     #[serde(rename = "commitServer")]
     pub commit_server: Option<String>,
+    /// Optional commit group filter, e.g. `?commitGroup=p4-commit-01`. Both
+    /// parameters match an entity's `commitGroup`, `serverId`, or
+    /// `commitServer`, and may be combined.
+    #[serde(rename = "commitGroup")]
+    pub commit_group: Option<String>,
     /// Bypasses the cache read and refreshes the entry (`?refresh=true`).
     pub refresh: Option<String>,
 }
@@ -139,6 +145,11 @@ pub struct StreamQuery {
     /// comma-separated `?commitServer=commit-a,commit-b`.
     #[serde(rename = "commitServer")]
     pub commit_server: Option<String>,
+    /// Optional commit group filter, e.g. `?commitGroup=p4-commit-01`. Both
+    /// parameters match an entity's `commitGroup`, `serverId`, or
+    /// `commitServer`, and may be combined.
+    #[serde(rename = "commitGroup")]
+    pub commit_group: Option<String>,
     /// Bypasses the cache read and refreshes the entry (`?refresh=true`).
     pub refresh: Option<String>,
 }
@@ -148,7 +159,10 @@ pub async fn depots(
     Query(query): Query<CommitServerQuery>,
 ) -> Result<([(HeaderName, &'static str); 2], Json<Vec<Depot>>), (StatusCode, String)> {
     let refresh = parse_refresh(query.refresh.as_ref());
-    let commit_servers = normalize_commit_server_filter(query.commit_server.as_deref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
     let (depots, outcome, backend) = state
         .p4
         .list_depots_cached(commit_servers.as_deref(), refresh)
@@ -162,7 +176,10 @@ pub async fn streams(
     Query(query): Query<StreamQuery>,
 ) -> Result<([(HeaderName, &'static str); 2], Json<Vec<Stream>>), (StatusCode, String)> {
     let refresh = parse_refresh(query.refresh.as_ref());
-    let commit_servers = normalize_commit_server_filter(query.commit_server.as_deref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
     let (streams, outcome, backend) = state
         .p4
         .list_streams_cached(query.depot.as_deref(), commit_servers.as_deref(), refresh)
@@ -181,6 +198,11 @@ pub struct ChangesQuery {
     /// comma-separated `?commitServer=commit-a,commit-b`.
     #[serde(rename = "commitServer")]
     pub commit_server: Option<String>,
+    /// Optional commit group filter, e.g. `?commitGroup=p4-commit-01`. Both
+    /// parameters match an entity's `commitGroup`, `serverId`, or
+    /// `commitServer`, and may be combined.
+    #[serde(rename = "commitGroup")]
+    pub commit_group: Option<String>,
     /// Bypasses the cache read and refreshes the entry (`?refresh=true`).
     pub refresh: Option<String>,
 }
@@ -202,7 +224,10 @@ pub async fn changes(
         Some(limit) => limit.min(MAX_CHANGES_LIMIT),
         None => DEFAULT_CHANGES_LIMIT,
     };
-    let commit_servers = normalize_commit_server_filter(query.commit_server.as_deref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
     let (changes, outcome, backend) = state
         .p4
         .list_changes_cached(
