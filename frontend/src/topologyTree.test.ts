@@ -7,6 +7,7 @@ import {
   nodeMatchesFilters,
   uniqueRegions,
   uniqueRoles,
+  effectiveRoleFilter,
 } from './topologyTree';
 import type { ServerNode, ServerRole } from './types';
 
@@ -221,5 +222,23 @@ describe('uniqueRoles', () => {
 
   it('returns an empty list for an empty server list', () => {
     expect(uniqueRoles([])).toEqual([]);
+  });
+});
+
+describe('effectiveRoleFilter', () => {
+  const roles: ServerRole[] = ['commit-server', 'edge-server', 'replica'];
+
+  it('keeps a selected role that is still present in the topology', () => {
+    expect(effectiveRoleFilter('replica', roles)).toBe('replica');
+  });
+
+  it('passes through the all filter unchanged', () => {
+    expect(effectiveRoleFilter('all', roles)).toBe('all');
+    expect(effectiveRoleFilter('all', [])).toBe('all');
+  });
+
+  it('falls back to all when the selected role disappears after a refresh', () => {
+    expect(effectiveRoleFilter('proxy', roles)).toBe('all');
+    expect(effectiveRoleFilter('broker', [])).toBe('all');
   });
 });

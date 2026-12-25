@@ -36,6 +36,7 @@ import {
   getParentChain,
   uniqueRegions,
   uniqueRoles,
+  effectiveRoleFilter,
   type TopologyTreeNode,
 } from './topologyTree';
 
@@ -456,12 +457,18 @@ function TopologyView() {
     () => (snapshot ? uniqueRoles(snapshot.servers) : []),
     [snapshot],
   );
+  // A selected role that no longer exists after a refresh falls back to 'all'
+  // so the topology never renders empty with no active pill visible.
+  const activeRoleFilter = effectiveRoleFilter(roleFilter, roles);
   const forest = useMemo(
     () =>
       snapshot
-        ? filterTopologyForest(snapshot.servers, { region: regionFilter, role: roleFilter })
+        ? filterTopologyForest(snapshot.servers, {
+            region: regionFilter,
+            role: activeRoleFilter,
+          })
         : [],
-    [snapshot, regionFilter, roleFilter],
+    [snapshot, regionFilter, activeRoleFilter],
   );
 
   return (
@@ -541,7 +548,7 @@ function TopologyView() {
             <FilterPills
               label="role"
               options={roles}
-              value={roleFilter}
+              value={activeRoleFilter}
               onChange={(value) => setRoleFilter(value as ServerRole | 'all')}
             />
           </div>

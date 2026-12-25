@@ -193,16 +193,27 @@ pub struct TopologySnapshot {
     pub groups: Vec<CommitServerGroup>,
 }
 
+/// True when a node can root its own commit group: a `standard`,
+/// `commit-server`, or `depot-master` server with **no** `parent_id`.
+///
+/// A root-capable role that reports a parent (e.g. a `standard` or
+/// `depot-master` server replicating from a commit server) is a downstream
+/// member of its parent's tree, never a root of its own group.
+fn is_primary_root(node: &ServerNode) -> bool {
+    node.parent_id.is_none() && node.role.is_commit_root()
+}
+
 /// Walks the `parent_id` chain from `start` toward its commit server root.
 ///
-/// Returns `None` when the chain hits a cycle, a dangling parent reference, or a
-/// root that is not a primary (commit/standard/depot-master) server, so callers
-/// can safely skip the node.
+/// Returns `None` when the chain hits a cycle, a dangling parent reference, or
+/// a node that is not a primary root (a parentless commit/standard/depot-master
+/// server), so callers can safely skip the node. Root-capable roles that still
+/// have a `parent_id` are walked through to the true parentless root.
 fn resolve_commit_root<'a>(servers: &'a [ServerNode], start: &'a ServerNode) -> Option<&'a str> {
     let mut current = start;
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     loop {
-        if current.role.is_commit_root() {
+        if is_primary_root(current) {
             return Some(&current.id);
         }
         if !seen.insert(current.id.as_str()) {
@@ -215,15 +226,17 @@ fn resolve_commit_root<'a>(servers: &'a [ServerNode], start: &'a ServerNode) -> 
 
 /// Groups every downstream server under the primary server that roots its parent chain.
 ///
-/// Roots are parentless `standard`, `commit-server`, and `depot-master` servers;
-/// in multi-commit environments there are several independent roots, and each
-/// edge/replica/proxy/broker/standby tree is attached to its own root. Servers
-/// with unresolvable roots (cycles, dangling parents) are omitted from groups
-/// but remain in `servers`.
+/// Roots are parentless (`parent_id` is `None`) `standard`, `commit-server`,
+/// and `depot-master` servers; in multi-commit environments there are several
+/// independent roots, and each edge/replica/proxy/broker/standby tree is
+/// attached to its own root. Root-capable roles that report a `parent_id`
+/// attach to their parent's tree instead of rooting a group of their own.
+/// Servers with unresolvable roots (cycles, dangling parents) are omitted from
+/// groups but remain in `servers`.
 pub fn group_by_commit_server(servers: &[ServerNode]) -> Vec<CommitServerGroup> {
     servers
         .iter()
-        .filter(|s| s.role.is_commit_root())
+        .filter(|s| is_primary_root(s))
         .map(|commit_server| {
             let members: Vec<ServerNode> = servers
                 .iter()
@@ -312,7 +325,7 @@ pub fn summarize_servers(provider: &str, servers: Vec<ServerNode>) -> TopologySn
         .map(|s| s.replication_lag_ms)
         .max()
         .unwrap_or(0);
-    let commit_server_count = servers.iter().filter(|s| s.role.is_commit_root()).count();
+    let commit_server_count = servers.iter().filter(|s| is_primary_root(s)).count();
     let groups = group_by_commit_server(&servers);
 
     TopologySnapshot {
@@ -436,6 +449,40 @@ mod tests {
         // Primary roots also count toward the commit server summary count.
         let snapshot = summarize_servers("mock", servers);
         assert_eq!(snapshot.summary.commit_server_count, 2);
+    }
+
+    #[test]
+    fn parented_standard_and_depot_master_nodes_do_not_root_their_own_groups() {
+        let servers = vec![
+            node("commit-1", ServerRole::CommitServer, None),
+            // Root-capable roles WITH a parent are downstream members, not roots.
+            node("standard-repl", ServerRole::Standard, Some("commit-1")),
+            node(
+                "depot-master-repl",
+                ServerRole::DepotMaster,
+                Some("standard-repl"),
+            ),
+            // Descendants resolve past a parented root-capable role to the
+            // true parentless root.
+            node("edge-a", ServerRole::EdgeServer, Some("depot-master-repl")),
+            // A standard server with a dangling parent stays ungrouped.
+            node("standard-dangling", ServerRole::Standard, Some("ghost")),
+        ];
+
+        let groups = group_by_commit_server(&servers);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].commit_server.id, "commit-1");
+        let member_ids: Vec<&str> = groups[0].members.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            member_ids,
+            vec!["standard-repl", "depot-master-repl", "edge-a"]
+        );
+
+        // Parented standard/depot-master servers do not inflate the summary
+        // commit server count.
+        let snapshot = summarize_servers("mock", servers);
+        assert_eq!(snapshot.summary.commit_server_count, 1);
+        assert_eq!(snapshot.groups.len(), 1);
     }
 
     #[test]

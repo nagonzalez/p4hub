@@ -261,16 +261,17 @@ pub fn depot_from_record(record: &HashMap<String, String>) -> Depot {
 /// [`ServerRole`], or `None` when the token is not a recognized service name.
 ///
 /// `p4` spells service names inconsistently across commands and versions
-/// (`commit`, `standalone`, `edge`, `forward`, `forwarding replica`, `replica`,
-/// `build replica`, `build-server`, `proxy`, `broker`, `P4AUTH`, ...), so
-/// matching is case-insensitive and tolerates spaces, underscores, and hyphens.
-/// Capability tokens such as `r=1` or `p=1` never match and return `None`.
+/// (`commit`, `standard`, `standalone`, `edge`, `forward`, `forwarding replica`,
+/// `replica`, `build replica`, `build-server`, `proxy`, `broker`, `P4AUTH`, ...),
+/// so matching is case-insensitive and tolerates spaces, underscores, and
+/// hyphens. Capability tokens such as `r=1` or `p=1` never match and return
+/// `None`.
 pub fn server_role_from_service_token(raw: &str) -> Option<ServerRole> {
     let normalized = raw.trim().to_ascii_lowercase();
     let normalized = normalized.replace([' ', '_'], "-");
     match normalized.as_str() {
-        "standard" => Some(ServerRole::Standard),
-        "commit" | "standalone" | "commit-server" => Some(ServerRole::CommitServer),
+        "standard" | "standalone" => Some(ServerRole::Standard),
+        "commit" | "commit-server" => Some(ServerRole::CommitServer),
         "edge" | "edge-server" => Some(ServerRole::EdgeServer),
         "forward"
         | "forwarding"
@@ -304,16 +305,39 @@ pub fn server_role_from_type(raw: &str) -> ServerRole {
 /// Derives a [`ServerRole`] from a `p4 -ztag servers` `Services` value.
 ///
 /// `Services` may enumerate service role names (e.g. `commit-server standard`)
-/// alongside capability flags (e.g. `r=1 p=1 c=1 l=1`); the whole value is
-/// first matched as a single (possibly multi-word) service name, then its
-/// space-separated tokens are scanned left to right and the first token that
-/// maps to a known role wins. Capability tokens are skipped. Returns `None`
-/// when no part of the value names a known service.
+/// alongside capability flags (e.g. `r=1 p=1 c=1 l=1`) and repeated whitespace.
+/// The whole value is first matched as a single (possibly multi-word) service
+/// name; capability `key=value` tokens are then stripped, and the remaining
+/// words are retried joined as one hyphenated multi-word name (so `r=1
+/// forwarding standby` and `forwarding  standby` both match
+/// `forwarding-standby`) before falling back to scanning single tokens left to
+/// right. Returns `None` when no part of the value names a known service.
 pub fn server_role_from_services(raw: &str) -> Option<ServerRole> {
-    server_role_from_service_token(raw).or_else(|| {
-        raw.split_whitespace()
-            .find_map(server_role_from_service_token)
-    })
+    if let Some(role) = server_role_from_service_token(raw) {
+        return Some(role);
+    }
+
+    // Drop capability flags and normalize each word so adjacent multi-word
+    // phrases survive collapsed/repeated whitespace.
+    let tokens: Vec<String> = raw
+        .split_whitespace()
+        .filter(|token| !token.contains('='))
+        .map(|token| token.trim().to_ascii_lowercase().replace('_', "-"))
+        .collect();
+
+    // Retry the remaining words as one multi-word service name
+    // (e.g. `depot master`, `forwarding standby`, `depot standby`).
+    if tokens.len() > 1 {
+        let joined = tokens.join("-");
+        if let Some(role) = server_role_from_service_token(&joined) {
+            return Some(role);
+        }
+    }
+
+    tokens
+        .iter()
+        .map(String::as_str)
+        .find_map(server_role_from_service_token)
 }
 
 /// Maps one `p4 -ztag servers` record onto a typed [`ServerNode`].
@@ -1099,7 +1123,7 @@ Reviewed-by: QA. Fixes #4812.
             ("Standard ", ServerRole::Standard),
             ("commit", ServerRole::CommitServer),
             ("Commit", ServerRole::CommitServer),
-            ("standalone", ServerRole::CommitServer),
+            ("standalone", ServerRole::Standard),
             ("commit-server", ServerRole::CommitServer),
             ("edge", ServerRole::EdgeServer),
             ("Edge ", ServerRole::EdgeServer),
@@ -1173,6 +1197,41 @@ Reviewed-by: QA. Fixes #4812.
             Some(ServerRole::ForwardingStandby)
         );
 
+        // Multi-word service names must not be split apart by capability
+        // flags or repeated whitespace: the joined phrase wins over any
+        // single-token prefix such as `forwarding` or `depot`.
+        assert_eq!(
+            server_role_from_services("r=1 forwarding standby"),
+            Some(ServerRole::ForwardingStandby)
+        );
+        assert_eq!(
+            server_role_from_services("forwarding  standby"),
+            Some(ServerRole::ForwardingStandby)
+        );
+        assert_eq!(
+            server_role_from_services("r=1 depot standby"),
+            Some(ServerRole::DepotStandby)
+        );
+        assert_eq!(
+            server_role_from_services("depot  standby"),
+            Some(ServerRole::DepotStandby)
+        );
+        assert_eq!(
+            server_role_from_services("r=1 depot master"),
+            Some(ServerRole::DepotMaster)
+        );
+        assert_eq!(
+            server_role_from_services("depot  master"),
+            Some(ServerRole::DepotMaster)
+        );
+
+        // A parentless multi-role enumeration still resolves its first
+        // recognized token (commit-server beats standard).
+        assert_eq!(
+            server_role_from_services("commit-server standard"),
+            Some(ServerRole::CommitServer)
+        );
+
         // Token-level lookup returns None for unrecognized names.
         assert_eq!(server_role_from_service_token("r=1"), None);
         assert_eq!(
@@ -1183,56 +1242,85 @@ Reviewed-by: QA. Fixes #4812.
 
     /// `p4 -ztag servers` output from a topology exercising every supported
     /// official service role: a standard server fronted by a proxy, a commit
-    /// server with a broker and a standby, a depot-master/depot-standby pair,
-    /// a replica tree, and dedicated P4AUTH/P4CHANGE/workspace services.
+    /// server with a broker, a standby/forwarding-standby pair, a
+    /// depot-master/depot-standby pair, a replica, a build server, and
+    /// dedicated P4AUTH/P4CHANGE/workspace services.
+    ///
+    /// Role records carry verbatim `Type server` output (as `p4d` reports)
+    /// so the role can only be recovered from `Services` — a regression in
+    /// `Services` parsing cannot hide behind a duplicated `Type` value. Two
+    /// extra records omit `Services` entirely and must fall back to their
+    /// `Type: proxy` / `Type: broker` values.
     const SERVERS_ROLES_FIXTURE: &str = "\
 ... ServerID standard-sjc
-... Type standalone
+... Type server
 ... Address 10.0.1.10:1666
 ... Services standard r=1 p=1 c=1 l=1
 ... State idle
 ... Description Standard server (San Jose)
 
 ... ServerID proxy-sjc
-... Type proxy
+... Type server
 ... Address 10.0.1.11:1666
 ... Services proxy r=1 p=1
 ... ReplicatingFrom standard-sjc
 ... State idle
 ... Description Proxy (p4p, San Jose)
 
+... ServerID proxy-lhr
+... Type proxy
+... Address 10.0.3.29:1666
+... ReplicatingFrom commit-fra
+... State idle
+... Description Proxy without a Services field (London)
+
 ... ServerID commit-fra
-... Type commit
+... Type server
 ... Address 10.0.2.20:1666
 ... Services commit-server standard
 ... State idle
 ... Description Commit server (Frankfurt)
 
 ... ServerID broker-fra
-... Type broker
+... Type server
 ... Address 10.0.2.21:1666
 ... Services broker
 ... ReplicatingFrom commit-fra
 ... State idle
 ... Description Broker (Frankfurt)
 
+... ServerID broker-sin
+... Type broker
+... Address 10.0.5.49:1666
+... ReplicatingFrom broker-fra
+... State idle
+... Description Broker without a Services field (Singapore)
+
 ... ServerID standby-fra
-... Type standby
+... Type server
 ... Address 10.0.2.22:1666
 ... Services standby
 ... ReplicatingFrom commit-fra
 ... State idle
 ... Description Standby (Frankfurt)
 
+... ServerID fwd-standby-fra
+... Type server
+... Address 10.0.2.23:1666
+... Services forwarding-standby
+... ReplicatingFrom standby-fra
+... State idle
+... Description Forwarding standby (Frankfurt)
+
 ... ServerID depot-master-iad
-... Type depot master
+... Type server
 ... Address 10.0.3.30:1666
 ... Services depot-master
 ... State idle
 ... Description Depot master (Ashburn)
 
 ... ServerID depot-standby-iad
-... Type depot standby
+... Type server
 ... Address 10.0.3.31:1666
 ... Services depot-standby
 ... ReplicatingFrom depot-master-iad
@@ -1240,7 +1328,7 @@ Reviewed-by: QA. Fixes #4812.
 ... Description Depot standby (Ashburn)
 
 ... ServerID replica-lhr
-... Type replica
+... Type server
 ... Address 10.0.4.40:1666
 ... Services replica
 ... ReplicatingFrom commit-fra
@@ -1248,7 +1336,7 @@ Reviewed-by: QA. Fixes #4812.
 ... Description Replica (London)
 
 ... ServerID build-pdx
-... Type build replica
+... Type server
 ... Address 10.0.4.41:1666
 ... Services build-server
 ... ReplicatingFrom commit-fra
@@ -1256,19 +1344,19 @@ Reviewed-by: QA. Fixes #4812.
 ... Description Build server (Portland)
 
 ... ServerID auth-sjc
-... Type P4AUTH
+... Type server
 ... Address 10.0.1.12:1666
 ... Services P4AUTH
 ... Description P4AUTH service (San Jose)
 
 ... ServerID change-sjc
-... Type P4CHANGE
+... Type server
 ... Address 10.0.1.13:1666
 ... Services P4CHANGE
 ... Description P4CHANGE service (San Jose)
 
 ... ServerID ws-nrt
-... Type workspace-server
+... Type server
 ... Address 10.0.5.50:1666
 ... Services workspace-server
 ... ReplicatingFrom standard-sjc
@@ -1279,11 +1367,13 @@ Reviewed-by: QA. Fixes #4812.
     #[test]
     fn maps_every_official_service_role_from_servers_records() {
         let records = parse_ztag(SERVERS_ROLES_FIXTURE);
-        assert_eq!(records.len(), 12);
+        assert_eq!(records.len(), 15);
 
         let nodes: Vec<_> = records.iter().filter_map(server_node_from_record).collect();
-        assert_eq!(nodes.len(), 12);
+        assert_eq!(nodes.len(), 15);
 
+        // Every role record carries `Type server`; only the `Services` field
+        // (or the `Type` fallback on records without `Services`) names the role.
         let roles: Vec<(&str, ServerRole)> = nodes
             .iter()
             .map(|node| (node.id.as_str(), node.role.clone()))
@@ -1293,9 +1383,14 @@ Reviewed-by: QA. Fixes #4812.
             vec![
                 ("standard-sjc", ServerRole::Standard),
                 ("proxy-sjc", ServerRole::Proxy),
+                // Falls back to `Type proxy` with no `Services` field.
+                ("proxy-lhr", ServerRole::Proxy),
                 ("commit-fra", ServerRole::CommitServer),
                 ("broker-fra", ServerRole::Broker),
+                // Falls back to `Type broker` with no `Services` field.
+                ("broker-sin", ServerRole::Broker),
                 ("standby-fra", ServerRole::Standby),
+                ("fwd-standby-fra", ServerRole::ForwardingStandby),
                 ("depot-master-iad", ServerRole::DepotMaster),
                 ("depot-standby-iad", ServerRole::DepotStandby),
                 ("replica-lhr", ServerRole::Replica),
@@ -1316,9 +1411,12 @@ Reviewed-by: QA. Fixes #4812.
             vec![
                 ("standard-sjc", None),
                 ("proxy-sjc", Some("standard-sjc")),
+                ("proxy-lhr", Some("commit-fra")),
                 ("commit-fra", None),
                 ("broker-fra", Some("commit-fra")),
+                ("broker-sin", Some("broker-fra")),
                 ("standby-fra", Some("commit-fra")),
+                ("fwd-standby-fra", Some("standby-fra")),
                 ("depot-master-iad", None),
                 ("depot-standby-iad", Some("depot-master-iad")),
                 ("replica-lhr", Some("commit-fra")),
@@ -1352,10 +1450,20 @@ Reviewed-by: QA. Fixes #4812.
             vec![
                 // Standard server roots proxy + workspace server members.
                 ("standard-sjc", vec!["proxy-sjc", "ws-nrt"]),
-                // Commit server roots broker, standby, replica, and build server.
+                // Commit server roots broker, standby, forwarding standby,
+                // replica, build server, and the Services-less proxy/broker
+                // fallback nodes.
                 (
                     "commit-fra",
-                    vec!["broker-fra", "standby-fra", "replica-lhr", "build-pdx"]
+                    vec![
+                        "proxy-lhr",
+                        "broker-fra",
+                        "broker-sin",
+                        "standby-fra",
+                        "fwd-standby-fra",
+                        "replica-lhr",
+                        "build-pdx"
+                    ]
                 ),
                 // Depot master roots its depot standby.
                 ("depot-master-iad", vec!["depot-standby-iad"]),
@@ -1365,10 +1473,10 @@ Reviewed-by: QA. Fixes #4812.
         // P4AUTH/P4CHANGE services have no parent and are not primary roots,
         // so they stay in `servers` but out of groups.
         let snapshot = summarize_servers("cli", servers);
-        assert_eq!(snapshot.summary.total_servers, 12);
+        assert_eq!(snapshot.summary.total_servers, 15);
         assert_eq!(snapshot.summary.commit_server_count, 3);
         let grouped: usize = groups.iter().map(|group| group.member_count).sum();
-        assert_eq!(grouped, 7);
+        assert_eq!(grouped, 10);
     }
 
     #[test]

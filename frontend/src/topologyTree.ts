@@ -177,3 +177,18 @@ export function uniqueRoles(servers: ServerNode[]): ServerRole[] {
   const present = new Set(servers.map((server) => server.role));
   return ROLE_ORDER.filter((role) => present.has(role));
 }
+
+/**
+ * Resolves the effective role filter for the current topology.
+ *
+ * A previously selected role may vanish after a refresh (e.g. a `proxy`
+ * filter selected against a snapshot that no longer contains a proxy). In
+ * that case the filter falls back to `'all'` so the topology never renders
+ * empty with no active pill visible.
+ */
+export function effectiveRoleFilter(
+  roleFilter: ServerRole | 'all',
+  roles: ServerRole[],
+): ServerRole | 'all' {
+  return roleFilter === 'all' || roles.includes(roleFilter) ? roleFilter : 'all';
+}
