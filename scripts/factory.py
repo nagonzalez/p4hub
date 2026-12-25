@@ -652,6 +652,70 @@ def set_labels(issue_num: int, add: list[str] | None = None, remove: list[str] |
     run(cmd, check=False)
 
 
+def arm_auto_merge(
+    pr_ref: str,
+    *,
+    label: str,
+    cwd: Path | None = None,
+    auto_ok_msg: str | None = None,
+    fail_prefix: str = "Could not arm auto-merge",
+) -> bool:
+    """Arm GitHub auto-merge (squash) on a PR, falling back to an immediate
+    squash-merge when GitHub rejects `--auto` because the PR is already in
+    clean status (e.g. approved with all CI checks green).
+
+    Returns True if auto-merge was armed or the PR was merged immediately.
+    """
+    am_res = run(
+        [
+            "gh",
+            "pr",
+            "merge",
+            pr_ref,
+            "--repo",
+            REPO,
+            "--auto",
+            "--squash",
+            "--delete-branch",
+        ],
+        cwd=cwd,
+        check=False,
+    )
+    if am_res.returncode == 0:
+        log(f"[{label}] {auto_ok_msg or f'Armed GitHub auto-merge (squash) on {pr_ref}.'}")
+        return True
+
+    err_text = f"{am_res.stderr or ''}\n{am_res.stdout or ''}".strip()
+    if "in clean status" in err_text.lower():
+        log(
+            f"[{label}] PR is already in clean status; "
+            f"performing immediate squash-merge on {pr_ref}."
+        )
+        merge_res = run(
+            [
+                "gh",
+                "pr",
+                "merge",
+                pr_ref,
+                "--repo",
+                REPO,
+                "--squash",
+                "--delete-branch",
+            ],
+            cwd=cwd,
+            check=False,
+        )
+        if merge_res.returncode == 0:
+            log(f"[{label}] Immediately squash-merged {pr_ref} (clean status fallback).")
+            return True
+        merge_err = f"{merge_res.stderr or ''}\n{merge_res.stdout or ''}".strip()
+        log(f"[{label}] Immediate squash-merge failed on {pr_ref}: {merge_err[:200]}")
+        return False
+
+    log(f"[{label}] {fail_prefix}: {err_text[:200]}")
+    return False
+
+
 def process_issue(issue: dict) -> bool:
     num = issue["number"]
     title = issue["title"]
@@ -863,25 +927,13 @@ def process_issue(issue: dict) -> bool:
                 "cloud reviewer approves this PR."
             )
         elif AUTO_MERGE:
-            am_res = run(
-                [
-                    "gh",
-                    "pr",
-                    "merge",
-                    pr_url,
-                    "--repo",
-                    REPO,
-                    "--auto",
-                    "--squash",
-                    "--delete-branch",
-                ],
+            arm_auto_merge(
+                pr_url,
+                label=f"#{num}",
                 cwd=worktree,
-                check=False,
+                auto_ok_msg=f"Enabled GitHub auto-merge (squash) on {pr_url}",
+                fail_prefix="Could not enable auto-merge",
             )
-            if am_res.returncode == 0:
-                log(f"[#{num}] Enabled GitHub auto-merge (squash) on {pr_url}")
-            else:
-                log(f"[#{num}] Could not enable auto-merge: {(am_res.stderr or am_res.stdout).strip()[:200]}")
         set_labels(num, remove=["in-progress", "ready"])
         return True
 
@@ -1277,27 +1329,12 @@ def recover_failed_prs() -> bool:
                         continue
                     log(f"[PR #{num}] Pushed CI fix to {branch}; GitHub Actions will re-run.")
                     if AUTO_MERGE:
-                        am_res = run(
-                            [
-                                "gh",
-                                "pr",
-                                "merge",
-                                url,
-                                "--repo",
-                                REPO,
-                                "--auto",
-                                "--squash",
-                                "--delete-branch",
-                            ],
-                            check=False,
+                        arm_auto_merge(
+                            url,
+                            label=f"PR #{num}",
+                            auto_ok_msg="Re-armed GitHub auto-merge (squash).",
+                            fail_prefix="Could not re-arm auto-merge",
                         )
-                        if am_res.returncode == 0:
-                            log(f"[PR #{num}] Re-armed GitHub auto-merge (squash).")
-                        else:
-                            log(
-                                f"[PR #{num}] Could not re-arm auto-merge: "
-                                f"{(am_res.stderr or am_res.stdout).strip()[:200]}"
-                            )
                     # Head SHA changed: clear stale attempt counters for this PR
                     stale = [k for k in state if k.startswith(f"{num}@")]
                     for k in stale:
@@ -1949,27 +1986,12 @@ def review_single_pr(pr: dict, state: dict, review_model: str) -> bool:
         )
         log(f"[PR #{num}] APPROVED by {review_model}.")
         if AUTO_MERGE:
-            am_res = run(
-                [
-                    "gh",
-                    "pr",
-                    "merge",
-                    url,
-                    "--repo",
-                    REPO,
-                    "--auto",
-                    "--squash",
-                    "--delete-branch",
-                ],
-                check=False,
+            arm_auto_merge(
+                url,
+                label=f"PR #{num}",
+                auto_ok_msg="Armed GitHub auto-merge (squash) after review approval.",
+                fail_prefix="Could not arm auto-merge",
             )
-            if am_res.returncode == 0:
-                log(f"[PR #{num}] Armed GitHub auto-merge (squash) after review approval.")
-            else:
-                log(
-                    f"[PR #{num}] Could not arm auto-merge: "
-                    f"{(am_res.stderr or am_res.stdout).strip()[:200]}"
-                )
         return True
 
     if decision != "REQUEST_CHANGES":
