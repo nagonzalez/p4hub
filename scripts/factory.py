@@ -337,12 +337,12 @@ def run_gemini_burst(issue: dict, worktree: Path, prompt: str) -> tuple[bool, st
     res = run(
         [
             AGY_BIN,
-            "-p",
             "--mode",
             "auto",
             "--sandbox",
             "--model",
             BURST_MODEL,
+            "-p",
             prompt,
         ],
         cwd=worktree,
