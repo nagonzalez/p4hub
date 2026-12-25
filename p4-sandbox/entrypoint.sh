@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# ---------------------------------------------------------------------------
+# p4d-entrypoint.sh — container entrypoint for the p4-sandbox Helix Core image.
+#
+# First boot (when /p4root/.p4hub-initialized does not exist):
+#   1. Restore the Sample Depot checkpoint into $P4ROOT (p4d -r ... -jr ...).
+#   2. Run the schema upgrade (p4d -r ... -xu).
+#   3. Start p4d temporarily and run trim-sample-depot.sh (license-free
+#      user/client trimming, bruno super access, ServerID registration).
+#   4. Stop the temporary p4d and mark the depot initialized.
+# Afterwards, p4d runs in the foreground on 0.0.0.0:1666.
+#
+# Environment (all optional):
+#   P4ROOT              depot root                (default: /p4root)
+#   P4_PORT             listen port               (default: 1666)
+#   P4_LISTEN           p4d listen address        (default: 0.0.0.0:1666)
+#   P4_SERVER_ID        commit ServerID           (default: p4-commit-01)
+#   P4_MAX_USERS        trim budget for users     (default: 5)
+#   P4_MAX_CLIENTS      trim budget for clients   (default: 20)
+#   P4_SAMPLE_DIR       staged Sample Depot dir   (default: /opt/p4/sampledepot)
+#   SAMPLE_DEPOT_URL    fallback download URL     (ftp.perforce.com sampledepot)
+# ---------------------------------------------------------------------------
+set -euo pipefail
+
+: "${P4ROOT:=/p4root}"
+: "${P4_PORT:=1666}"
+: "${P4_LISTEN:=0.0.0.0:${P4_PORT}}"
+: "${P4_SERVER_ID:=p4-commit-01}"
+: "${P4_MAX_USERS:=5}"
+: "${P4_MAX_CLIENTS:=20}"
+: "${P4_SAMPLE_DIR:=/opt/p4/sampledepot}"
+: "${SAMPLE_DEPOT_URL:=https://ftp.perforce.com/perforce/tools/sampledepot.tar.gz}"
+
+INIT_MARKER="${P4ROOT}/.p4hub-initialized"
+JOURNAL_DIR="${P4ROOT}/journals"
+CLIENT_PORT="localhost:${P4_PORT}"
+
+log() { echo "[p4d-entrypoint] $*"; }
+err() { echo "[p4d-entrypoint] ERROR: $*" >&2; }
+
+mkdir -p "$P4ROOT" "$JOURNAL_DIR"
+
+# Locate the Sample Depot checkpoint inside the staged depot directory.
+# The official tarball stages the depot under a `depot/` subdirectory; the
+# checkpoint may be plain or gzip-compressed (p4d -jr reads gzip natively).
+find_checkpoint() {
+  local ckpt=""
+  if [ -d "$P4_SAMPLE_DIR" ]; then
+    for candidate in \
+      "${P4_SAMPLE_DIR}/depot/checkpoint" \
+      "${P4_SAMPLE_DIR}/depot/depotCheckpoint" \
+      "${P4_SAMPLE_DIR}/checkpoint"; do
+      if [ -f "$candidate" ]; then
+        ckpt="$candidate"
+        break
+      fi
+    done
+    if [ -z "$ckpt" ]; then
+      ckpt="$(find "$P4_SAMPLE_DIR" -type f \( -iname '*checkpoint*' \) 2>/dev/null | head -n 1 || true)"
+    fi
+  fi
+  printf '%s' "$ckpt"
+}
+
+# Fetch + stage the Sample Depot on first boot if it was not baked in.
+stage_sample_depot() {
+  if [ -d "$P4_SAMPLE_DIR" ] && [ -n "$(find "$P4_SAMPLE_DIR" -type f 2>/dev/null | head -n 1)" ]; then
+    return 0
+  fi
+  log "Sample Depot not baked in; downloading from ${SAMPLE_DEPOT_URL}"
+  local tarball
+  tarball="$(mktemp --suffix=.tar.gz)"
+  curl -fsSL "$SAMPLE_DEPOT_URL" -o "$tarball"
+  mkdir -p "$P4_SAMPLE_DIR"
+  tar -xzf "$tarball" -C "$P4_SAMPLE_DIR" --strip-components=1
+  rm -f "$tarball"
+}
+
+# Wait until p4d accepts p4 CLI connections on the given address.
+wait_for_p4d() {
+  local addr="$1" attempts="${2:-60}" i
+  for ((i = 1; i <= attempts; i++)); do
+    if p4 -p "$addr" info >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+first_boot_init() {
+  log "first boot: initializing depot at ${P4ROOT}"
+  stage_sample_depot
+
+  # 1. Restore the Sample Depot checkpoint into $P4ROOT.
+  local ckpt
+  ckpt="$(find_checkpoint)"
+  if [ -n "$ckpt" ]; then
+    log "restoring Sample Depot checkpoint: ${ckpt}"
+    p4d -r "$P4ROOT" -jd "$JOURNAL_DIR" -jr "$ckpt"
+  else
+    err "no Sample Depot checkpoint found under ${P4_SAMPLE_DIR}; starting with an empty depot"
+  fi
+
+  # 2. Schema upgrade.
+  log "running schema upgrade (p4d -xu)"
+  p4d -r "$P4ROOT" -jd "$JOURNAL_DIR" -xu
+
+  # 3. Temporary p4d for trimming, then stop it.
+  log "starting temporary p4d on ${P4_LISTEN} for depot trimming"
+  p4d -r "$P4ROOT" -jd "$JOURNAL_DIR" -p "$P4_LISTEN" &
+  local p4d_pid=$!
+
+  if ! wait_for_p4d "$CLIENT_PORT"; then
+    err "temporary p4d (pid ${p4d_pid}) did not become reachable"
+    kill "$p4d_pid" 2>/dev/null || true
+    wait "$p4d_pid" 2>/dev/null || true
+    return 1
+  fi
+
+  log "trimming Sample Depot (users<=${P4_MAX_USERS}, clients<=${P4_MAX_CLIENTS}, super=bruno)"
+  local trim_status=0
+  P4PORT="$CLIENT_PORT" \
+  P4USER=bruno \
+  P4_SERVER_ID="$P4_SERVER_ID" \
+  P4_MAX_USERS="$P4_MAX_USERS" \
+  P4_MAX_CLIENTS="$P4_MAX_CLIENTS" \
+    /usr/local/bin/trim-sample-depot.sh || trim_status=$?
+
+  # 4. Stop the temporary p4d (graceful admin stop, then kill as fallback).
+  log "stopping temporary p4d"
+  p4 -p "$CLIENT_PORT" -u bruno admin stop >/dev/null 2>&1 || true
+  local i
+  for ((i = 1; i <= 30; i++)); do
+    kill -0 "$p4d_pid" 2>/dev/null || break
+    sleep 1
+  done
+  if kill -0 "$p4d_pid" 2>/dev/null; then
+    log "graceful stop timed out; sending SIGTERM"
+    kill "$p4d_pid" 2>/dev/null || true
+    sleep 2
+    kill -0 "$p4d_pid" 2>/dev/null && kill -9 "$p4d_pid" 2>/dev/null || true
+  fi
+  wait "$p4d_pid" 2>/dev/null || true
+
+  if [ "$trim_status" -ne 0 ]; then
+    err "trim-sample-depot.sh failed (exit ${trim_status}); continuing anyway"
+  fi
+
+  # 5. Mark the depot initialized so subsequent boots skip restoration.
+  touch "$INIT_MARKER"
+  log "depot initialized"
+}
+
+if [ ! -f "$INIT_MARKER" ]; then
+  first_boot_init
+fi
+
+# Foreground p4d on 0.0.0.0:1666 (or $P4_LISTEN).
+log "starting p4d: root=${P4ROOT} listen=${P4_LISTEN} ServerID=${P4_SERVER_ID}"
+exec p4d -r "$P4ROOT" -jd "$JOURNAL_DIR" -p "$P4_LISTEN"

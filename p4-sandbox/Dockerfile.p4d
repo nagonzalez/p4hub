@@ -1,0 +1,88 @@
+# syntax=docker/dockerfile:1
+
+# ---------------------------------------------------------------------------
+# p4-sandbox — self-contained Perforce Helix Core (p4d) sandbox image.
+#
+# Runs a license-free p4d pre-seeded with the official Perforce Sample Depot,
+# trimmed (via p4-sandbox/trim-sample-depot.sh on first boot) so the free-tier
+# user/client limits are never hit, with `bruno` retained as the `super` user.
+#
+# Build (from the repository root):
+#   docker build -f p4-sandbox/Dockerfile.p4d -t p4d-sandbox .
+#
+# Run:
+#   docker run --rm -p 1666:1666 -v p4root:/p4root p4d-sandbox
+#
+# Connect:
+#   p4 -p localhost:1666 -u bruno info
+# ---------------------------------------------------------------------------
+
+# Helix Core release to install. Set to "latest" to always take the newest
+# package published in the official Perforce APT repository; a specific
+# release (e.g. 2025.2) is pinned when available and falls back to the
+# latest package in the repo otherwise.
+ARG P4D_VERSION=2025.2
+
+FROM ubuntu:24.04
+
+ARG P4D_VERSION
+ARG DEBIAN_FRONTEND=noninteractive
+ARG SAMPLE_DEPOT_URL=https://ftp.perforce.com/perforce/tools/sampledepot.tar.gz
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    P4ROOT=/p4root \
+    P4_PORT=1666 \
+    P4_LISTEN=0.0.0.0:1666 \
+    P4_SERVER_ID=p4-commit-01 \
+    P4_MAX_USERS=5 \
+    P4_MAX_CLIENTS=20
+
+# --- Base tooling + official Perforce APT repository ------------------------
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    gnupg \
+  && install -m 0755 -d /etc/apt/keyrings \
+  && curl -fsSL https://package.perforce.com/perforce.pubkey \
+    | gpg --dearmor -o /etc/apt/keyrings/perforce.gpg \
+  && echo "deb [signed-by=/etc/apt/keyrings/perforce.gpg] https://package.perforce.com/apt/ubuntu noble release" \
+    > /etc/apt/sources.list.d/perforce.list \
+  && apt-get update
+
+# --- Helix Core server (p4d) + command-line client (p4) ---------------------
+# Pin ${P4D_VERSION} when the APT repository publishes that exact version;
+# otherwise fall back to the latest release available in the repository.
+RUN set -eux; \
+    if ! apt-get install -y --no-install-recommends \
+      "helix-p4d=${P4D_VERSION}" "helix-cli=${P4D_VERSION}"; then \
+      echo "p4d version ${P4D_VERSION} not published in the APT repo; installing latest"; \
+      apt-get install -y --no-install-recommends helix-p4d helix-cli; \
+    fi; \
+    rm -rf /var/lib/apt/lists/*
+
+# --- Official Perforce Sample Depot (baked in for fast, offline first boot) --
+# Staged under /opt/p4/sampledepot; the depot checkpoint is restored into
+# $P4ROOT on first boot by entrypoint.sh.
+RUN set -eux; \
+    mkdir -p /opt/p4; \
+    curl -fsSL "${SAMPLE_DEPOT_URL}" -o /opt/p4/sampledepot.tar.gz; \
+    mkdir -p /opt/p4/sampledepot; \
+    tar -xzf /opt/p4/sampledepot.tar.gz -C /opt/p4/sampledepot --strip-components=1; \
+    rm -f /opt/p4/sampledepot.tar.gz
+
+# --- Entrypoint + first-boot trim script ------------------------------------
+COPY p4-sandbox/entrypoint.sh /usr/local/bin/p4d-entrypoint.sh
+COPY p4-sandbox/trim-sample-depot.sh /usr/local/bin/trim-sample-depot.sh
+RUN chmod 0755 /usr/local/bin/p4d-entrypoint.sh /usr/local/bin/trim-sample-depot.sh
+
+RUN mkdir -p "${P4ROOT}"
+
+EXPOSE 1666
+
+VOLUME ["/p4root"]
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=5 \
+  CMD p4 -p "localhost:${P4_PORT}" -u bruno -ztag info >/dev/null 2>&1 || exit 1
+
+ENTRYPOINT ["/usr/local/bin/p4d-entrypoint.sh"]
