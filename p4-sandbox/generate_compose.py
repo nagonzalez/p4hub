@@ -488,7 +488,7 @@ def generate_compose(
         commit_versions[item["id"].strip()] = item["p4dVersion"].strip()
 
     default_p4d_version = (
-        next(iter(commit_versions.values())) if commit_versions else "2025.2"
+        next(iter(commit_versions.values())) if commit_versions else "2026.2"
     )
 
     lines: list[str] = [

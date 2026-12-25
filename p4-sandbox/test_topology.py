@@ -22,7 +22,7 @@ import generate_compose as gc  # noqa: E402
 def _make_commit(
     sid: str = "p4-commit-01",
     port: int = 1666,
-    version: str = "2025.2",
+    version: str = "2026.2",
     super_user: str = "bruno",
     max_users: int = 5,
     max_clients: int = 20,
@@ -115,7 +115,7 @@ class TestTopology(unittest.TestCase):
         commit = topology["commits"][0]
         self.assertEqual(commit["id"], "p4-commit-01")
         self.assertEqual(commit["port"], 1666)
-        self.assertEqual(commit["p4dVersion"], "2025.2")
+        self.assertEqual(commit["p4dVersion"], "2026.2")
         self.assertEqual(commit["superUser"], "bruno")
         self.assertEqual(commit["maxUsers"], 5)
         self.assertEqual(commit["maxClients"], 20)
@@ -128,7 +128,7 @@ class TestTopology(unittest.TestCase):
         self.assertIn("services:", yaml_out)
         self.assertIn("p4-commit-01:", yaml_out)
         self.assertIn('"${P4_COMMIT_01_PORT:-1666}:1666"', yaml_out)
-        self.assertIn("perforce/helix-p4d:2025.2", yaml_out)
+        self.assertIn("perforce/helix-p4d:2026.2", yaml_out)
         self.assertIn("networks:", yaml_out)
         self.assertIn("volumes:", yaml_out)
 
