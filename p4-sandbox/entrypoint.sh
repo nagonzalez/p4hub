@@ -43,11 +43,6 @@ set -euo pipefail
 : "${P4_SAMPLE_DIR:=/opt/p4/sampledepot}"
 : "${SAMPLE_DEPOT_URL:=https://ftp.perforce.com/perforce/tools/sampledepot.tar.gz}"
 
-if [ "$P4_SEED_MODE" != "sample-depot" ] && [ "$P4_SEED_MODE" != "studio" ]; then
-  err "invalid P4_SEED_MODE '${P4_SEED_MODE}' (expected: sample-depot or studio)"
-  exit 2
-fi
-
 INIT_MARKER="${P4ROOT}/.p4hub-initialized"
 JOURNAL_DIR="${P4ROOT}/journals"
 JOURNAL_FILE="${JOURNAL_DIR}/journal"
@@ -55,6 +50,13 @@ CLIENT_PORT="localhost:${P4_PORT}"
 
 log() { echo "[p4d-entrypoint] $*"; }
 err() { echo "[p4d-entrypoint] ERROR: $*" >&2; }
+
+# Validate P4_SEED_MODE only after log()/err() are defined, so an invalid mode
+# logs a proper error instead of aborting with `err: command not found`.
+if [ "$P4_SEED_MODE" != "sample-depot" ] && [ "$P4_SEED_MODE" != "studio" ]; then
+  err "invalid P4_SEED_MODE '${P4_SEED_MODE}' (expected: sample-depot or studio)"
+  exit 2
+fi
 
 mkdir -p "$P4ROOT" "$JOURNAL_DIR"
 
@@ -220,11 +222,15 @@ first_boot_init_studio() {
   # 4. Stop the temporary p4d (graceful admin stop, then kill as fallback).
   stop_temp_p4d "$p4d_pid"
 
+  # 5. Propagate seeding failures: without the init marker the container exits
+  #    non-zero and retries seeding on the next start, instead of permanently
+  #    starting a half-seeded server that passes the `p4 info` healthcheck.
   if [ "$seed_status" -ne 0 ]; then
-    err "seed-studio-depot.sh failed (exit ${seed_status}); continuing anyway"
+    err "seed-studio-depot.sh failed (exit ${seed_status}); depot NOT marked initialized"
+    return "$seed_status"
   fi
 
-  # 5. Mark the depot initialized so subsequent boots skip seeding.
+  # 6. Mark the depot initialized so subsequent boots skip seeding.
   touch "$INIT_MARKER"
   log "studio depot initialized"
 }

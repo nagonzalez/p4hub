@@ -66,9 +66,13 @@ services:
     volumes:
       - p4-commit-02-data:/p4root
     healthcheck:
-      # Same passwordless super-user probe as p4-commit-01; start_period covers
-      # the first-boot empty-depot init + studio seeding.
-      test: ["CMD", "p4", "-p", "localhost:1666", "info"]
+      # Gated on the entrypoint init marker: first_boot_init_studio() runs the
+      # seed against a temporary p4d that is later stopped and replaced, so a
+      # bare `p4 info` probe could pass mid-seed (Docker treats any probe
+      # passing during start_period as immediately healthy) and let p4hub start
+      # against a half-seeded or restarting server. The marker is touched only
+      # after seeding succeeds and just before the foreground p4d starts.
+      test: ["CMD-SHELL", "test -f /p4root/.p4hub-initialized && p4 -p localhost:1666 info"]
       interval: 10s
       timeout: 5s
       retries: 18
