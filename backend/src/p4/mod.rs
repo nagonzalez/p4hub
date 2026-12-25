@@ -227,6 +227,42 @@ pub struct Changelist {
     pub description: String,
 }
 
+/// A Perforce user as reported by `p4 -ztag users`, tagged with the commit
+/// server that reported it.
+///
+/// Mirrors the complete field set real `p4 -ztag users` output can report.
+/// `Option` fields are those real servers omit for some users (service
+/// accounts commonly have no `email` or `FullName`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct P4User {
+    /// Commit server that reported this user (`ServerID` / commit root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this user's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this user.
+    pub server_id: String,
+    /// User name reported by `p4 -ztag users` (`User`).
+    pub user: String,
+    /// Email address reported by `p4 -ztag users` (`email`); optional.
+    pub email: Option<String>,
+    /// Full name reported by `p4 -ztag users` (`FullName`); optional.
+    pub full_name: Option<String>,
+    /// Epoch seconds when the user object was last updated (`Update`).
+    pub update: Option<i64>,
+    /// Epoch seconds of the user's last server access (`Access`).
+    pub access: Option<i64>,
+    /// Number of times the user has accessed the server (`AccessCount`).
+    pub access_count: Option<u64>,
+    /// User type reported by `p4 -ztag users` (`Type`: `regular`, `service`,
+    /// `monitor`, ...); optional.
+    pub user_type: Option<String>,
+    /// Authentication method reported by `p4 -ztag users` (`AuthMethod`:
+    /// `perforce`, `ldap`, `winid`, `sso`, `none`, ...); optional.
+    pub auth_method: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -476,6 +512,12 @@ pub trait P4Client: Send + Sync {
         depot: Option<&str>,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<Changelist>, P4Error>;
+    /// Lists Perforce users across every configured commit server, each
+    /// attributed to the commit server that reported it.
+    ///
+    /// `commit_servers` optionally limits the fan-out to the given commit
+    /// server identifiers; `None` queries every configured server.
+    async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error>;
 }
 
 /// Normalizes and de-duplicates an optional commit server filter.

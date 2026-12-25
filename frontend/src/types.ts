@@ -143,3 +143,28 @@ export interface Changelist {
   /** Multiline-safe changelist description. */
   description: string;
 }
+
+export interface P4User {
+  /** Identifier of the commit server that reported this user (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this user's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server that reported this user. */
+  serverId: string;
+  /** User name reported by `p4 -ztag users`. */
+  user: string;
+  /** Email address; `null` when the server omits it (common for service accounts). */
+  email: string | null;
+  /** Full name; `null` when the server omits it. */
+  fullName: string | null;
+  /** Last update time (unix epoch seconds) reported by `p4 -ztag users`. */
+  update: number | null;
+  /** Last access time (unix epoch seconds) reported by `p4 -ztag users`. */
+  access: number | null;
+  /** Number of times the user has accessed the server. */
+  accessCount: number | null;
+  /** User type (`regular`, `service`, `monitor`, ...); `null` when not reported. */
+  userType: string | null;
+  /** Authentication method (`perforce`, `ldap`, `winid`, `sso`, `none`, ...); `null` when not reported. */
+  authMethod: string | null;
+}

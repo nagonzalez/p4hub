@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     summarize_servers, validate_depot_name, Changelist, Depot, HealthStatus, P4Client, P4Error,
-    ServerNode, ServerRole, Stream, TopologySnapshot,
+    P4User, ServerNode, ServerRole, Stream, TopologySnapshot,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -398,6 +398,145 @@ fn mock_changes() -> Vec<Changelist> {
     ]
 }
 
+/// Realistic Perforce users spanning both mock commit servers, mirroring the
+/// complete `p4 -ztag users` field set. Human users match the changelist
+/// authors above; service/monitor accounts omit the optional `email` and
+/// `FullName` fields the way real servers do.
+fn mock_users() -> Vec<P4User> {
+    vec![
+        P4User {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            user: "alice".into(),
+            email: Some("alice@example.com".into()),
+            full_name: Some("Alice Anderson".into()),
+            update: Some(1_738_150_000),
+            access: Some(1_740_086_400),
+            access_count: Some(4_521),
+            user_type: Some("regular".into()),
+            auth_method: Some("perforce".into()),
+        },
+        P4User {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            user: "bob".into(),
+            email: Some("bob@example.com".into()),
+            full_name: Some("Bob Martinez".into()),
+            update: Some(1_737_200_000),
+            access: Some(1_740_000_000),
+            access_count: Some(3_987),
+            user_type: Some("regular".into()),
+            auth_method: Some("ldap".into()),
+        },
+        P4User {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            user: "build-service".into(),
+            email: None,
+            full_name: None,
+            update: Some(1_736_480_000),
+            access: Some(1_740_172_800),
+            access_count: Some(128_402),
+            user_type: Some("service".into()),
+            auth_method: Some("none".into()),
+        },
+        P4User {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            user: "dave".into(),
+            email: Some("dave@example.com".into()),
+            full_name: Some("Dave Kim".into()),
+            update: Some(1_739_000_000),
+            access: Some(1_739_900_000),
+            access_count: Some(2_154),
+            user_type: Some("regular".into()),
+            auth_method: Some("perforce".into()),
+        },
+        P4User {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            user: "erin".into(),
+            email: Some("erin@example.com".into()),
+            full_name: Some("Erin O'Neill".into()),
+            update: Some(1_738_900_000),
+            access: Some(1_739_654_400),
+            access_count: Some(1_876),
+            user_type: Some("regular".into()),
+            auth_method: Some("winid".into()),
+        },
+        P4User {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            user: "p4monitor".into(),
+            email: None,
+            full_name: None,
+            update: Some(1_736_480_000),
+            access: Some(1_740_172_800),
+            access_count: Some(52_310),
+            user_type: Some("monitor".into()),
+            auth_method: Some("none".into()),
+        },
+        P4User {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            user: "carol".into(),
+            email: Some("carol@example.com".into()),
+            full_name: Some("Carol Novak".into()),
+            update: Some(1_738_300_000),
+            access: Some(1_739_913_600),
+            access_count: Some(3_412),
+            user_type: Some("regular".into()),
+            auth_method: Some("perforce".into()),
+        },
+        P4User {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            user: "ci-runner".into(),
+            email: None,
+            full_name: None,
+            update: Some(1_736_480_000),
+            access: Some(1_740_172_800),
+            access_count: Some(96_755),
+            user_type: Some("service".into()),
+            auth_method: Some("perforce".into()),
+        },
+        P4User {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            user: "franz".into(),
+            email: Some("franz@example.com".into()),
+            full_name: Some("Franz Huber".into()),
+            update: Some(1_737_900_000),
+            access: Some(1_740_172_800),
+            access_count: Some(2_905),
+            user_type: Some("regular".into()),
+            auth_method: Some("ldap".into()),
+        },
+        P4User {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            user: "lena".into(),
+            email: Some("lena@example.com".into()),
+            full_name: Some("Lena Fischer".into()),
+            update: Some(1_739_200_000),
+            access: Some(1_739_568_000),
+            access_count: Some(1_243),
+            user_type: Some("regular".into()),
+            auth_method: Some("ldap".into()),
+        },
+    ]
+}
+
 #[async_trait]
 impl P4Client for MockP4Client {
     fn provider_name(&self) -> &'static str {
@@ -460,6 +599,13 @@ impl P4Client for MockP4Client {
         sort_changelists_newest_first(&mut changes);
         changes.truncate(limit);
         Ok(changes)
+    }
+
+    async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error> {
+        Ok(mock_users()
+            .into_iter()
+            .filter(|user| mock_commit_server_matches(&user.commit_server, commit_servers))
+            .collect())
     }
 
     async fn get_topology(&self) -> Result<TopologySnapshot, P4Error> {
@@ -721,6 +867,62 @@ mod tests {
             assert_eq!(change.commit_group, change.commit_server);
             assert_eq!(change.server_id, change.commit_server);
         }
+    }
+
+    /// Every mock user is attributed to one of the two mock commit servers,
+    /// carries the full `p4 -ztag users` field set (including the optional
+    /// fields service accounts omit), and answers to `commitServer` filters
+    /// spelled either as the `ServerID` or the `p4` server name.
+    #[tokio::test]
+    async fn mock_users_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client;
+        let users = client.list_users(None).await.expect("users");
+        assert_eq!(users.len(), 10);
+        for user in &users {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == user.commit_server),
+                "unattributed user {}",
+                user.user
+            );
+            assert_eq!(user.commit_group, user.commit_server);
+            assert_eq!(user.server_id, user.commit_server);
+        }
+        let us_west: Vec<&str> = users
+            .iter()
+            .filter(|user| user.commit_server == COMMIT_US_WEST)
+            .map(|user| user.user.as_str())
+            .collect();
+        assert_eq!(
+            us_west,
+            vec!["alice", "bob", "build-service", "dave", "erin", "p4monitor"]
+        );
+
+        // Service/monitor accounts omit the optional email/full name fields.
+        let service = users
+            .iter()
+            .find(|user| user.user == "build-service")
+            .expect("build-service");
+        assert_eq!(service.email, None);
+        assert_eq!(service.full_name, None);
+        assert_eq!(service.user_type.as_deref(), Some("service"));
+        assert_eq!(service.auth_method.as_deref(), Some("none"));
+
+        // `commitServer` filters accept the ServerID or the p4 server name.
+        let eu = client
+            .list_users(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("filtered users");
+        let names: Vec<&str> = eu.iter().map(|user| user.user.as_str()).collect();
+        assert_eq!(names, vec!["carol", "ci-runner", "franz", "lena"]);
+
+        assert!(client.list_users(Some(&[])).await.unwrap().is_empty());
+        assert!(client
+            .list_users(filters(Some("commit-ap-south")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     /// The mock topology exposes the composite `(commitGroup, serverId)`

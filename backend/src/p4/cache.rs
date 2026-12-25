@@ -33,7 +33,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
-use super::{Changelist, Depot, P4Client, P4Error, Stream, TopologySnapshot};
+use super::{Changelist, Depot, P4Client, P4Error, P4User, Stream, TopologySnapshot};
 
 /// Whether a cached value was served, recomputed, or bypassed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +67,7 @@ pub struct CacheTtls {
     pub depots: Duration,
     pub streams: Duration,
     pub changes: Duration,
+    pub users: Duration,
 }
 
 impl Default for CacheTtls {
@@ -76,6 +77,9 @@ impl Default for CacheTtls {
             depots: Duration::from_secs(60),
             streams: Duration::from_secs(30),
             changes: Duration::from_secs(10),
+            // User accounts change far less frequently than changelists or
+            // streams, so they get the longest default TTL.
+            users: Duration::from_secs(300),
         }
     }
 }
@@ -89,6 +93,7 @@ impl CacheTtls {
             depots: env_duration("P4HUB_CACHE_TTL_DEPOTS_SECS", 60),
             streams: env_duration("P4HUB_CACHE_TTL_STREAMS_SECS", 30),
             changes: env_duration("P4HUB_CACHE_TTL_CHANGES_SECS", 10),
+            users: env_duration("P4HUB_CACHE_TTL_USERS_SECS", 300),
         }
     }
 }
@@ -1080,6 +1085,20 @@ impl CachedP4Client {
         })
         .await
     }
+
+    pub async fn list_users_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<P4User>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached("users", &params, self.ttls.users, refresh, move || {
+            let servers = servers.clone();
+            async move { self.inner.list_users(servers.as_deref()).await }
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -1117,6 +1136,12 @@ impl P4Client for CachedP4Client {
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<Changelist>, P4Error> {
         self.list_changes_cached(limit, depot, commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error> {
+        self.list_users_cached(commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1192,6 +1217,15 @@ mod tests {
             _depot: Option<&str>,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<Changelist>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_users(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<P4User>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
@@ -2082,7 +2116,15 @@ mod tests {
         // A different endpoint is a different cache key too.
         let (_, outcome, _) = client.list_streams_cached(None, None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
-        assert_eq!(inner.calls(), 3);
+        let (_, outcome, _) = client.list_users_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 4);
+
+        // Users are keyed by their own endpoint name: repeating the same
+        // filter set is a hit without touching the inner client.
+        let (_, outcome, _) = client.list_users_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 4);
     }
 
     #[tokio::test]
@@ -2201,5 +2243,6 @@ mod tests {
         assert_eq!(ttls.depots, Duration::from_secs(60));
         assert_eq!(ttls.streams, Duration::from_secs(30));
         assert_eq!(ttls.changes, Duration::from_secs(10));
+        assert_eq!(ttls.users, Duration::from_secs(300));
     }
 }

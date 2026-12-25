@@ -29,6 +29,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/depots", get(api::depots))
         .route("/api/v1/streams", get(api::streams))
         .route("/api/v1/changes", get(api::changes))
+        .route("/api/v1/users", get(api::users))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -146,6 +147,7 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["depotsSecs"], 60);
         assert_eq!(json["cache"]["ttls"]["streamsSecs"], 30);
         assert_eq!(json["cache"]["ttls"]["changesSecs"], 10);
+        assert_eq!(json["cache"]["ttls"]["usersSecs"], 300);
     }
 
     #[tokio::test]
@@ -190,6 +192,17 @@ mod tests {
         assert_eq!(res.headers()["x-cache"], "MISS");
         let res = get(app.clone(), "/api/v1/changes?limit=5").await;
         assert_eq!(res.headers()["x-cache"], "HIT");
+
+        // Users carry the same cache semantics, including ?refresh=true.
+        let res = get(app.clone(), "/api/v1/users").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/users").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/users?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        // Filtered and unfiltered user queries are distinct cache keys.
+        let res = get(app.clone(), "/api/v1/users?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
     }
 
     #[tokio::test]
@@ -364,6 +377,14 @@ mod tests {
 
         let unknown = get_json("/api/v1/depots?commitGroup=commit-nowhere").await;
         assert_eq!(unknown.as_array().unwrap().len(), 0);
+
+        // The users endpoint filters identically.
+        let users = get_json("/api/v1/users?commitGroup=p4-commit-01").await;
+        let users = users.as_array().unwrap();
+        assert!(!users.is_empty());
+        assert!(users
+            .iter()
+            .all(|user| user["commitGroup"] == "commit-us-west"));
     }
 
     #[tokio::test]
@@ -380,7 +401,7 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 6);
 
         let call_req = Request::builder()
             .method("POST")
@@ -1017,6 +1038,9 @@ mod tests {
                 "p4_list_changes",
                 json!({ "limit": 5, "commitGroup": true }),
             ),
+            ("p4_list_users", json!({ "commitServer": 123 })),
+            ("p4_list_users", json!({ "commitGroup": ["commit-a"] })),
+            ("p4_list_users", json!({ "commitServer": null })),
         ] {
             let req = Request::builder()
                 .method("POST")
@@ -1112,7 +1136,12 @@ mod tests {
         let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
         let body_json: Value = serde_json::from_slice(&body).unwrap();
         let tools = body_json["result"]["tools"].as_array().unwrap();
-        for name in ["p4_list_depots", "p4_list_streams", "p4_list_changes"] {
+        for name in [
+            "p4_list_depots",
+            "p4_list_streams",
+            "p4_list_changes",
+            "p4_list_users",
+        ] {
             let tool = tools
                 .iter()
                 .find(|tool| tool["name"] == name)
@@ -1126,5 +1155,146 @@ mod tests {
                 "{name} must advertise the commitGroup filter"
             );
         }
+    }
+
+    /// `GET /api/v1/users` exposes every mock user with the complete
+    /// `p4 -ztag users` field set and commit server attribution.
+    #[tokio::test]
+    async fn users_endpoint_returns_mock_users_with_full_field_set() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/users")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let users = json.as_array().unwrap();
+        // The mock dataset has 10 users across both commit servers.
+        assert_eq!(users.len(), 10);
+
+        let alice = users
+            .iter()
+            .find(|user| user["user"] == "alice")
+            .expect("alice");
+        assert_eq!(alice["email"], "alice@example.com");
+        assert_eq!(alice["fullName"], "Alice Anderson");
+        assert_eq!(alice["update"], 1_738_150_000);
+        assert_eq!(alice["access"], 1_740_086_400);
+        assert_eq!(alice["accessCount"], 4_521);
+        assert_eq!(alice["userType"], "regular");
+        assert_eq!(alice["authMethod"], "perforce");
+        assert_eq!(alice["commitServer"], "commit-us-west");
+        assert_eq!(alice["commitGroup"], "commit-us-west");
+        assert_eq!(alice["serverId"], "commit-us-west");
+
+        // Service accounts omit the optional email/full name fields without
+        // breaking the record.
+        let service = users
+            .iter()
+            .find(|user| user["user"] == "build-service")
+            .expect("build-service");
+        assert!(service["email"].is_null());
+        assert!(service["fullName"].is_null());
+        assert_eq!(service["userType"], "service");
+    }
+
+    /// `?commitServer=` / `?commitGroup=` narrow the user list to the
+    /// requested commit servers; unknown identifiers match nothing.
+    #[tokio::test]
+    async fn users_endpoint_supports_commit_server_filter() {
+        async fn get_json(uri: &str) -> Value {
+            let res = test_app()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        // Either spelling of the commit server identifier is accepted.
+        let by_id = get_json("/api/v1/users?commitServer=commit-eu-central").await;
+        let by_name = get_json("/api/v1/users?commitServer=p4-commit-02").await;
+        assert_eq!(by_id, by_name);
+        let names: Vec<&str> = by_id
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|user| user["user"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["carol", "ci-runner", "franz", "lena"]);
+
+        // Comma-separated filters aggregate both commit servers.
+        let combined =
+            get_json("/api/v1/users?commitServer=commit-us-west,commit-eu-central").await;
+        assert_eq!(combined.as_array().unwrap().len(), 10);
+
+        let unknown = get_json("/api/v1/users?commitServer=commit-nowhere").await;
+        assert_eq!(unknown.as_array().unwrap().len(), 0);
+    }
+
+    /// The `p4_list_users` MCP tool returns the full user field set and
+    /// honors the shared `commitServer` / `commitGroup` filters.
+    #[tokio::test]
+    async fn mcp_p4_list_users_tool_works() {
+        async fn call(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_list_users", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let all = call(json!({})).await;
+        assert!(all["error"].is_null(), "{all:?}");
+        let text = all["result"]["content"][0]["text"].as_str().unwrap();
+        let users: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(users.as_array().unwrap().len(), 10);
+        assert!(text.contains("alice"));
+        assert!(text.contains("build-service"));
+
+        let filtered = call(json!({ "commitServer": "commit-us-west" })).await;
+        assert!(filtered["error"].is_null(), "{filtered:?}");
+        let text = filtered["result"]["content"][0]["text"].as_str().unwrap();
+        let users: Value = serde_json::from_str(text).unwrap();
+        let names: Vec<&str> = users
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|user| user["user"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["alice", "bob", "build-service", "dave", "erin", "p4monitor"]
+        );
+
+        let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
+        let text = unknown["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
     }
 }
