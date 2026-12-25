@@ -1,0 +1,166 @@
+mod api;
+mod mcp;
+mod p4;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::{
+    routing::{get, post},
+    Router,
+};
+use tower_http::{cors::CorsLayer, services::ServeDir, trace::TraceLayer};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+use crate::{
+    api::AppState,
+    p4::{cli::CliP4Client, mock::MockP4Client, P4Client},
+};
+
+fn build_router(state: AppState, static_dir: Option<String>) -> Router {
+    let mut app = Router::new()
+        .route("/api/v1/health", get(api::health))
+        .route("/api/v1/topology", get(api::topology))
+        .route("/mcp", post(mcp::handle_mcp))
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state);
+
+    if let Some(dir) = static_dir {
+        app = app.fallback_service(ServeDir::new(dir));
+    }
+
+    app
+}
+
+fn build_p4_client() -> Arc<dyn P4Client> {
+    match std::env::var("P4HUB_PROVIDER").as_deref() {
+        Ok("cli") => Arc::new(CliP4Client::from_env()),
+        _ => Arc::new(MockP4Client),
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "p4hub_server=info,tower_http=info".into()),
+        )
+        .with(tracing_subscriber::fmt::layer())
+        .init();
+
+    let state = AppState {
+        p4: build_p4_client(),
+    };
+    let static_dir = std::env::var("P4HUB_STATIC_DIR").ok();
+    let app = build_router(state, static_dir);
+
+    let port: u16 = std::env::var("P4HUB_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3001);
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    tracing::info!("p4hub server listening on http://{addr}");
+
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("failed to bind TCP listener");
+    axum::serve(listener, app)
+        .await
+        .expect("server exited unexpectedly");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+    };
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    fn test_app() -> Router {
+        let state = AppState {
+            p4: Arc::new(MockP4Client),
+        };
+        build_router(state, None)
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_returns_ok() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["status"], "ok");
+        assert_eq!(json["provider"], "mock");
+    }
+
+    #[tokio::test]
+    async fn topology_endpoint_returns_mock_cluster() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/topology")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["summary"]["totalServers"], 5);
+        assert_eq!(json["summary"]["degradedServers"], 1);
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_list_and_call_work() {
+        let list_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string(),
+            ))
+            .unwrap();
+        let list_res = test_app().oneshot(list_req).await.unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
+        let list_json: Value = serde_json::from_slice(&list_body).unwrap();
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 2);
+
+        let call_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "p4_get_topology", "arguments": {} }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let call_res = test_app().oneshot(call_req).await.unwrap();
+        assert_eq!(call_res.status(), StatusCode::OK);
+        let call_body = to_bytes(call_res.into_body(), usize::MAX).await.unwrap();
+        let call_json: Value = serde_json::from_slice(&call_body).unwrap();
+        let text = call_json["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("p4-commit-01"));
+    }
+}

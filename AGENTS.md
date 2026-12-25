@@ -32,12 +32,18 @@ See [docs/SOFTWARE_FACTORY.md](docs/SOFTWARE_FACTORY.md) for the full software f
 
 ---
 
+## Tech Stack
+
+- **Backend (`backend/`):** Rust (`axum`, `tokio`, `serde`) exposing REST API (`/api/v1/*`), JSON-RPC 2.0 MCP (`/mcp`), and `P4Client` trait (`mock` + official `p4 -ztag` CLI runner).
+- **Frontend (`frontend/`):** TypeScript + React 19 + Vite + Tailwind CSS v4 (`pnpm`, `vitest`).
+- **Worker Container (`factory/Dockerfile`):** `node:22-slim` + Rust (`cargo`, `clippy`, `rustfmt`) + `pnpm` + `pi`.
+
 ## Verification Gate
 
 Before opening or updating a PR, every change must pass the repository's verification checks (and GitHub Actions CI on `ubuntu-latest`):
-1. No tracked `.env` / `.env.local` files; `.env.schema` present and valid.
-2. All Python scripts under `scripts/` compile cleanly (`python3 -m py_compile scripts/*.py`).
-3. Once the application stack is scaffolded: formatter, linter, typecheck, unit/integration tests, and production build must all pass with zero errors.
+1. **Hygiene:** No tracked `.env` / `.env.local` files; `.env.schema` present; `PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile scripts/*.py`.
+2. **Backend (`backend/`):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
+3. **Frontend (`frontend/`):** `pnpm run typecheck`, `pnpm run test`, `pnpm run build`.
 
 ---
 
