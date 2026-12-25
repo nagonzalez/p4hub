@@ -444,20 +444,30 @@ pub fn parse_ztag(input: &str) -> Vec<HashMap<String, String>> {
 /// `p4 -ztag property -l -n p4hub.commitGroup` records.
 ///
 /// Prefers an unscoped (global) record when multiple records are returned.
+/// The returned sequence is `None` unless the picked record is the unscoped
+/// (global) property: `p4 property -a ... -s <sequence>` updates the global
+/// sequence, so a user/group-scoped record's sequence must never be handed to
+/// the write path.
 /// Returns `None` when no record carries a non-empty `value`.
 pub fn commit_group_from_property_records(
     records: &[HashMap<String, String>],
 ) -> Option<(String, Option<String>)> {
+    let is_scoped = |record: &HashMap<String, String>| {
+        ztag_field(record, &["scope", "Scope", "scopeName", "ScopeName"]).is_some()
+    };
     let pick = |record: &HashMap<String, String>| {
         let value = ztag_field(record, &["value", "Value"])?;
-        let sequence = ztag_field(record, &["sequence", "Sequence"]).map(str::to_string);
+        let sequence = if is_scoped(record) {
+            None
+        } else {
+            ztag_field(record, &["sequence", "Sequence"]).map(str::to_string)
+        };
         Some((value.to_string(), sequence))
     };
 
     // Prefer a global (unscoped) property over user/group-scoped overrides.
     for record in records {
-        let is_scoped = ztag_field(record, &["scope", "Scope", "scopeName", "ScopeName"]).is_some();
-        if !is_scoped {
+        if !is_scoped(record) {
             if let Some(found) = pick(record) {
                 return Some(found);
             }
@@ -1160,30 +1170,7 @@ impl P4Client for CliP4Client {
     ) -> Result<SetCommitGroupResult, P4Error> {
         let new_label = validate_commit_group_label(new_commit_group)?;
         let targets = self.commit_server_targets().await?;
-        let needle = server_id.trim();
-        let current = current_commit_group
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-
-        let target = targets
-            .iter()
-            .find(|target| {
-                target.id.eq_ignore_ascii_case(needle)
-                    || target.commit_group.eq_ignore_ascii_case(needle)
-                    || target
-                        .server_name
-                        .as_deref()
-                        .is_some_and(|name| name.eq_ignore_ascii_case(needle))
-            })
-            .or_else(|| {
-                current.and_then(|label| {
-                    targets.iter().find(|target| {
-                        target.commit_group.eq_ignore_ascii_case(label)
-                            || target.id.eq_ignore_ascii_case(label)
-                    })
-                })
-            })
-            .ok_or_else(|| P4Error::InvalidInput(format!("unknown commit server {server_id:?}")))?;
+        let target = resolve_commit_group_target(&targets, server_id, current_commit_group)?;
 
         let existing = self
             .read_commit_group_property(target.port.as_deref())
@@ -1206,13 +1193,82 @@ impl P4Client for CliP4Client {
     }
 }
 
+/// Resolves the commit server a `p4hub.commitGroup` relabel targets.
+///
+/// When `current_commit_group` is provided, a target must match **both** the
+/// `server_id` needle and the current commit-group label first: multiple
+/// commit servers may share the same `ServerID` across ports (a case
+/// explicitly supported by [`CliP4Client::topology_for_port`]), so matching
+/// `server_id` alone could silently persist `p4hub.commitGroup` on the wrong
+/// Perforce server. Targets are then matched by `server_id` identifiers,
+/// falling back to the current commit-group label. If the lookup remains
+/// ambiguous across multiple commit servers it is rejected with
+/// [`P4Error::InvalidInput`] instead of silently picking the first match.
+fn resolve_commit_group_target<'a>(
+    targets: &'a [CommitServerTarget],
+    server_id: &str,
+    current_commit_group: Option<&str>,
+) -> Result<&'a CommitServerTarget, P4Error> {
+    let needle = server_id.trim();
+    let current = current_commit_group
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let matches_server_id = |target: &'a CommitServerTarget| {
+        target.id.eq_ignore_ascii_case(needle)
+            || target.commit_group.eq_ignore_ascii_case(needle)
+            || target
+                .server_name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(needle))
+    };
+    let matches_current = |target: &'a CommitServerTarget, current: &str| {
+        target.id.eq_ignore_ascii_case(current) || target.commit_group.eq_ignore_ascii_case(current)
+    };
+
+    let mut candidates: Vec<&'a CommitServerTarget> = Vec::new();
+    match current {
+        Some(current) => {
+            // Disambiguate with both identifiers before consulting either alone.
+            candidates.extend(
+                targets
+                    .iter()
+                    .filter(|target| matches_server_id(target) && matches_current(target, current)),
+            );
+            if candidates.is_empty() {
+                candidates.extend(targets.iter().filter(|target| matches_server_id(target)));
+            }
+            if candidates.is_empty() {
+                candidates.extend(
+                    targets
+                        .iter()
+                        .filter(|target| matches_current(target, current)),
+                );
+            }
+        }
+        None => candidates.extend(targets.iter().filter(|target| matches_server_id(target))),
+    }
+
+    match candidates.len() {
+        1 => Ok(candidates[0]),
+        0 => Err(P4Error::InvalidInput(format!(
+            "unknown commit server {server_id:?}"
+        ))),
+        _ => Err(P4Error::InvalidInput(format!(
+            "ambiguous commit server {server_id:?}: {} commit servers match{}; pass a distinguishing currentCommitGroup",
+            candidates.len(),
+            current.map(|label| format!(" within commit group {label:?}")).unwrap_or_default(),
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         changelist_from_record, commit_group_from_property_records, depot_from_record,
-        is_property_permission_error, node_from_info, parse_ztag, server_node_from_record,
-        server_role_from_service_token, server_role_from_services, server_role_from_type,
-        stream_from_record, user_from_record, HealthStatus, ServerRole,
+        is_property_permission_error, node_from_info, parse_ztag, resolve_commit_group_target,
+        server_node_from_record, server_role_from_service_token, server_role_from_services,
+        server_role_from_type, stream_from_record, user_from_record, CommitServerTarget,
+        HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -1245,6 +1301,103 @@ mod tests {
         let empty = parse_ztag("... name p4hub.commitGroup\n... sequence 1\n");
         assert_eq!(commit_group_from_property_records(&empty), None);
         assert_eq!(commit_group_from_property_records(&[]), None);
+    }
+
+    #[test]
+    fn drops_scoped_sequence_so_writes_only_use_global_sequences() {
+        // A user/group-scoped record must supply the value but never its
+        // sequence: `p4 property -a ... -s <seq>` updates the global sequence,
+        // so a scoped sequence must not leak into the write path.
+        let scoped_only = parse_ztag(
+            "\
+... name p4hub.commitGroup
+... sequence 7
+... value team-override
+... scope user
+... scopeName alice
+",
+        );
+        assert_eq!(
+            commit_group_from_property_records(&scoped_only),
+            Some(("team-override".into(), None))
+        );
+
+        // When a global record exists alongside scoped records, the global
+        // record's own sequence is returned.
+        let mixed = parse_ztag(
+            "\
+... name p4hub.commitGroup
+... sequence 3
+... value team-override
+... scope group
+... scopeName artists
+
+... name p4hub.commitGroup
+... sequence 9
+... value studio-us-west
+",
+        );
+        assert_eq!(
+            commit_group_from_property_records(&mixed),
+            Some(("studio-us-west".into(), Some("9".into())))
+        );
+    }
+
+    #[test]
+    fn resolves_commit_group_target_across_duplicate_server_ids() {
+        // Two commit servers share the same ServerID on different ports —
+        // a case explicitly supported by `topology_for_port`. Relabeling
+        // must target the server whose commit group matches
+        // `currentCommitGroup`, never the first match by ServerID.
+        let targets = vec![
+            CommitServerTarget {
+                port: Some("ssl:commit-a.internal:1666".into()),
+                id: "commit-shared".into(),
+                commit_group: "group-us-west".into(),
+                server_name: Some("p4-commit-01".into()),
+            },
+            CommitServerTarget {
+                port: Some("ssl:commit-b.internal:1666".into()),
+                id: "commit-shared".into(),
+                commit_group: "group-eu-central".into(),
+                server_name: Some("p4-commit-02".into()),
+            },
+        ];
+
+        // Both identifiers supplied: the pair disambiguates the second server.
+        let resolved =
+            resolve_commit_group_target(&targets, "commit-shared", Some("group-eu-central"))
+                .expect("unambiguous target");
+        assert_eq!(resolved.port.as_deref(), Some("ssl:commit-b.internal:1666"));
+
+        let resolved =
+            resolve_commit_group_target(&targets, "commit-shared", Some("group-us-west"))
+                .expect("unambiguous target");
+        assert_eq!(resolved.port.as_deref(), Some("ssl:commit-a.internal:1666"));
+
+        // Current group matches nothing: falls back to the ServerID match,
+        // which remains ambiguous across two servers and must be rejected.
+        let err = resolve_commit_group_target(&targets, "commit-shared", Some("group-nowhere"))
+            .expect_err("ambiguous lookup must be rejected");
+        assert!(
+            matches!(err, P4Error::InvalidInput(ref message) if message.contains("ambiguous")),
+            "expected InvalidInput, got {err:?}"
+        );
+
+        // Without a current group the ServerID match is likewise ambiguous.
+        let err = resolve_commit_group_target(&targets, "commit-shared", None)
+            .expect_err("ambiguous lookup must be rejected");
+        assert!(matches!(err, P4Error::InvalidInput(_)));
+
+        // A server name resolves exactly one target.
+        let resolved =
+            resolve_commit_group_target(&targets, "p4-commit-02", None).expect("unique target");
+        assert_eq!(resolved.commit_group, "group-eu-central");
+
+        // Unknown identifiers are reported, not guessed.
+        let err = resolve_commit_group_target(&targets, "commit-missing", None)
+            .expect_err("unknown server must be rejected");
+        assert!(matches!(err, P4Error::InvalidInput(_)));
     }
 
     #[test]

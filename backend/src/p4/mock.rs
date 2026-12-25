@@ -67,33 +67,54 @@ impl MockP4Client {
         commit_server_matches(&[label.as_str()], filters)
     }
 
+    /// Resolves a relabel target, mirroring the disambiguation order of
+    /// `CliP4Client::set_commit_group`: when `current_commit_group` is
+    /// provided, a server matching **both** the `server_id` needle and the
+    /// current commit-group label is preferred, so a stale or wrong label can
+    /// never silently relabel a different commit server. The `server_id`
+    /// match is consulted next, falling back to the current commit-group
+    /// label last.
     fn resolve_server_id(
         &self,
         server_id: &str,
         current_commit_group: Option<&str>,
     ) -> Option<String> {
         let needle = server_id.trim();
-        for (id, name) in MOCK_COMMIT_SERVERS {
-            let label = self.commit_group_for(id);
-            if id.eq_ignore_ascii_case(needle)
+        let current = current_commit_group
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let matches_needle = |id: &str, name: &str| {
+            id.eq_ignore_ascii_case(needle)
                 || name.eq_ignore_ascii_case(needle)
-                || label.eq_ignore_ascii_case(needle)
+                || self.commit_group_for(id).eq_ignore_ascii_case(needle)
+        };
+        let matches_current = |id: &str, name: &str, current: &str| {
+            id.eq_ignore_ascii_case(current)
+                || name.eq_ignore_ascii_case(current)
+                || self.commit_group_for(id).eq_ignore_ascii_case(current)
+        };
+
+        if let Some(current) = current {
+            // Prefer a server matching both identifiers.
+            if let Some((id, _)) = MOCK_COMMIT_SERVERS
+                .iter()
+                .find(|(id, name)| matches_needle(id, name) && matches_current(id, name, current))
             {
-                return Some(id.to_string());
+                return Some((*id).to_string());
             }
         }
-        if let Some(current) = current_commit_group
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        if let Some((id, _)) = MOCK_COMMIT_SERVERS
+            .iter()
+            .find(|(id, name)| matches_needle(id, name))
         {
-            for (id, name) in MOCK_COMMIT_SERVERS {
-                let label = self.commit_group_for(id);
-                if id.eq_ignore_ascii_case(current)
-                    || name.eq_ignore_ascii_case(current)
-                    || label.eq_ignore_ascii_case(current)
-                {
-                    return Some(id.to_string());
-                }
+            return Some((*id).to_string());
+        }
+        if let Some(current) = current {
+            if let Some((id, _)) = MOCK_COMMIT_SERVERS
+                .iter()
+                .find(|(id, name)| matches_current(id, name, current))
+            {
+                return Some((*id).to_string());
             }
         }
         None
@@ -1202,5 +1223,29 @@ mod tests {
                 .await,
             Err(P4Error::InvalidInput(_))
         ));
+    }
+
+    /// `resolve_server_id` follows the same disambiguation order as
+    /// `CliP4Client::set_commit_group`: an explicit `server_id` needle wins
+    /// over `currentCommitGroup`, and the current label is only a fallback.
+    #[tokio::test]
+    async fn set_commit_group_prefers_server_id_over_current_commit_group() {
+        let client = MockP4Client::default();
+
+        // A `currentCommitGroup` describing a different server never
+        // overrides the explicit `server_id` needle.
+        let result = client
+            .set_commit_group(COMMIT_US_WEST, Some(COMMIT_EU_CENTRAL), "studio-us-west")
+            .await
+            .expect("relabel");
+        assert_eq!(result.server_id, COMMIT_US_WEST);
+
+        // A `server_id` matching no commit server falls back to the current
+        // commit-group label.
+        let result = client
+            .set_commit_group("p4-commit-99", Some(COMMIT_EU_CENTRAL), "studio-eu")
+            .await
+            .expect("fallback relabel");
+        assert_eq!(result.server_id, COMMIT_EU_CENTRAL);
     }
 }

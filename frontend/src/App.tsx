@@ -308,8 +308,10 @@ function CommitGroupTree({
         return;
       }
       const result: SetCommitGroupResult = await res.json();
-      setEditing(false);
+      // Keep the edit form open (showing the new label) until the topology
+      // refresh has landed, so the old label never flashes while reloading.
       await onRelabeled(currentGroup, result.commitGroup);
+      setEditing(false);
     } catch (err) {
       setSaveError({
         message: err instanceof Error ? err.message : 'Failed to update commitGroup label',
@@ -692,6 +694,14 @@ function TopologyView() {
     async (previousGroup: string, nextGroup: string) => {
       setSelectedGroups((current) =>
         current.map((group) => (group === previousGroup ? nextGroup : group)),
+      );
+      // Refresh the selected node's commit group too, so an open detail
+      // drawer (or tree selection) never displays a stale label while the
+      // topology reload is in flight.
+      setSelectedNode((node) =>
+        node && commitGroupOf(node) === previousGroup
+          ? { ...node, commitGroup: nextGroup }
+          : node,
       );
       await loadTopology();
     },
