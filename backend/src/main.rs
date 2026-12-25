@@ -122,8 +122,41 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
         let json: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["summary"]["totalServers"], 5);
+        assert_eq!(json["summary"]["totalServers"], 8);
+        assert_eq!(json["summary"]["commitServerCount"], 2);
         assert_eq!(json["summary"]["degradedServers"], 1);
+        assert_eq!(json["groups"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn topology_groups_servers_under_multiple_commit_roots() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/topology")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+
+        let groups = json["groups"].as_array().unwrap();
+        let eu_group = groups
+            .iter()
+            .find(|g| g["commitServer"]["id"] == "commit-eu-central")
+            .expect("second commit server group");
+        let member_ids: Vec<&str> = eu_group["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        // Includes a forwarding replica two hops below the edge (multi-hop parent chain).
+        assert_eq!(member_ids, vec!["edge-ap-southeast", "forwarding-ap-south"]);
+        assert_eq!(eu_group["memberCount"], 2);
     }
 
     #[tokio::test]

@@ -7,25 +7,44 @@ use super::{
 use async_trait::async_trait;
 
 /// Official `p4` CLI adapter using `-ztag` structured output.
+///
+/// Multi-commit environments are supported by supplying several ports (comma
+/// separated in `P4PORT`); one `p4 info` probe is run per port and every result
+/// is reported as a commit server node.
 #[derive(Debug, Clone)]
 pub struct CliP4Client {
     pub p4_binary: String,
-    pub p4_port: Option<String>,
+    pub p4_ports: Vec<String>,
     pub p4_user: Option<String>,
 }
 
 impl CliP4Client {
     pub fn from_env() -> Self {
+        let p4_ports = std::env::var("P4PORT")
+            .ok()
+            .map(|ports| {
+                ports
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|port| !port.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             p4_binary: std::env::var("P4_BIN").unwrap_or_else(|_| "p4".into()),
-            p4_port: std::env::var("P4PORT").ok(),
+            p4_ports,
             p4_user: std::env::var("P4USER").ok(),
         }
     }
 
-    async fn run_ztag(&self, args: &[&str]) -> Result<Vec<HashMap<String, String>>, P4Error> {
+    async fn run_ztag(
+        &self,
+        port: Option<&str>,
+        args: &[&str],
+    ) -> Result<Vec<HashMap<String, String>>, P4Error> {
         let mut cmd = Command::new(&self.p4_binary);
-        if let Some(port) = &self.p4_port {
+        if let Some(port) = port {
             cmd.args(["-p", port]);
         }
         if let Some(user) = &self.p4_user {
@@ -83,43 +102,55 @@ impl P4Client for CliP4Client {
     }
 
     async fn get_topology(&self) -> Result<TopologySnapshot, P4Error> {
-        let info_records = self.run_ztag(&["info"]).await?;
-        let info = info_records
-            .first()
-            .ok_or_else(|| P4Error::ParseError("empty p4 info output".into()))?;
-
-        let server_id = info
-            .get("serverID")
-            .cloned()
-            .unwrap_or_else(|| "primary".into());
-        let address = info
-            .get("serverAddress")
-            .cloned()
-            .or_else(|| self.p4_port.clone())
-            .unwrap_or_else(|| "unknown".into());
-        let version = info
-            .get("serverVersion")
-            .cloned()
-            .unwrap_or_else(|| "unknown".into());
-
-        let node = ServerNode {
-            id: server_id.clone(),
-            name: server_id,
-            role: ServerRole::CommitServer,
-            region: "local".into(),
-            address,
-            version,
-            status: HealthStatus::Healthy,
-            parent_id: None,
-            replication_lag_ms: 0,
-            active_users: 0,
-            active_commands: 0,
-            uptime_seconds: 0,
-            cpu_percent: 0.0,
-            memory_percent: 0.0,
+        let ports: Vec<Option<&str>> = if self.p4_ports.is_empty() {
+            vec![None]
+        } else {
+            self.p4_ports
+                .iter()
+                .map(|port| Some(port.as_str()))
+                .collect()
         };
 
-        Ok(summarize_servers(self.provider_name(), vec![node]))
+        let mut servers = Vec::new();
+        for port in ports {
+            let info_records = self.run_ztag(port, &["info"]).await?;
+            let info = info_records
+                .first()
+                .ok_or_else(|| P4Error::ParseError("empty p4 info output".into()))?;
+
+            let server_id = info
+                .get("serverID")
+                .cloned()
+                .unwrap_or_else(|| "primary".into());
+            let address = info
+                .get("serverAddress")
+                .cloned()
+                .or_else(|| port.map(String::from))
+                .unwrap_or_else(|| "unknown".into());
+            let version = info
+                .get("serverVersion")
+                .cloned()
+                .unwrap_or_else(|| "unknown".into());
+
+            servers.push(ServerNode {
+                id: server_id.clone(),
+                name: server_id,
+                role: ServerRole::CommitServer,
+                region: "local".into(),
+                address,
+                version,
+                status: HealthStatus::Healthy,
+                parent_id: None,
+                replication_lag_ms: 0,
+                active_users: 0,
+                active_commands: 0,
+                uptime_seconds: 0,
+                cpu_percent: 0.0,
+                memory_percent: 0.0,
+            });
+        }
+
+        Ok(summarize_servers(self.provider_name(), servers))
     }
 }
 

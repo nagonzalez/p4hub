@@ -75,7 +75,7 @@ pub async fn handle_mcp(
                     },
                     {
                         "name": "p4_get_topology",
-                        "description": "Return the Perforce commit/edge/replica topology snapshot with replication lag, load, and health metrics.",
+                        "description": "Return the Perforce commit/edge/replica topology snapshot with replication lag, load, and health metrics, grouped by commit server for multi-commit environments.",
                         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
                     }
                 ]

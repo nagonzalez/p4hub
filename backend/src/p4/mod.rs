@@ -53,6 +53,7 @@ pub struct ServerNode {
 #[serde(rename_all = "camelCase")]
 pub struct TopologySummary {
     pub total_servers: usize,
+    pub commit_server_count: usize,
     pub healthy_servers: usize,
     pub degraded_servers: usize,
     pub offline_servers: usize,
@@ -63,10 +64,67 @@ pub struct TopologySummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct CommitServerGroup {
+    pub commit_server: ServerNode,
+    pub members: Vec<ServerNode>,
+    pub member_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
     pub provider: String,
     pub summary: TopologySummary,
     pub servers: Vec<ServerNode>,
+    /// Servers grouped under each commit server, supporting multi-commit environments.
+    pub groups: Vec<CommitServerGroup>,
+}
+
+/// Walks the `parent_id` chain from `start` toward its commit server root.
+///
+/// Returns `None` when the chain hits a cycle, a dangling parent reference, or a
+/// root that is not a commit server, so callers can safely skip the node.
+fn resolve_commit_root<'a>(servers: &'a [ServerNode], start: &'a ServerNode) -> Option<&'a str> {
+    let mut current = start;
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    loop {
+        if current.role == ServerRole::CommitServer {
+            return Some(&current.id);
+        }
+        if !seen.insert(current.id.as_str()) {
+            return None;
+        }
+        let parent_id = current.parent_id.as_deref()?;
+        current = servers.iter().find(|s| s.id == parent_id)?;
+    }
+}
+
+/// Groups every non-commit server under the commit server that roots its parent chain.
+///
+/// In multi-commit environments there are several independent commit servers; each
+/// edge/replica tree is attached to its own commit root. Servers with unresolvable
+/// roots (cycles, dangling parents) are omitted from groups but remain in `servers`.
+pub fn group_by_commit_server(servers: &[ServerNode]) -> Vec<CommitServerGroup> {
+    servers
+        .iter()
+        .filter(|s| s.role == ServerRole::CommitServer)
+        .map(|commit_server| {
+            let members: Vec<ServerNode> = servers
+                .iter()
+                .filter(|s| {
+                    s.id != commit_server.id
+                        && resolve_commit_root(servers, s) == Some(commit_server.id.as_str())
+                })
+                .cloned()
+                .collect();
+            let member_count = members.len();
+            CommitServerGroup {
+                commit_server: commit_server.clone(),
+                members,
+                member_count,
+            }
+        })
+        .collect()
 }
 
 #[async_trait]
@@ -96,11 +154,17 @@ pub fn summarize_servers(provider: &str, servers: Vec<ServerNode>) -> TopologySn
         .map(|s| s.replication_lag_ms)
         .max()
         .unwrap_or(0);
+    let commit_server_count = servers
+        .iter()
+        .filter(|s| s.role == ServerRole::CommitServer)
+        .count();
+    let groups = group_by_commit_server(&servers);
 
     TopologySnapshot {
         provider: provider.to_string(),
         summary: TopologySummary {
             total_servers,
+            commit_server_count,
             healthy_servers,
             degraded_servers,
             offline_servers,
@@ -109,5 +173,87 @@ pub fn summarize_servers(provider: &str, servers: Vec<ServerNode>) -> TopologySn
             max_replication_lag_ms,
         },
         servers,
+        groups,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: &str, role: ServerRole, parent_id: Option<&str>) -> ServerNode {
+        ServerNode {
+            id: id.into(),
+            name: id.into(),
+            role,
+            region: "test".into(),
+            address: "ssl:test:1666".into(),
+            version: "P4D/test".into(),
+            status: HealthStatus::Healthy,
+            parent_id: parent_id.map(Into::into),
+            replication_lag_ms: 0,
+            active_users: 0,
+            active_commands: 0,
+            uptime_seconds: 0,
+            cpu_percent: 0.0,
+            memory_percent: 0.0,
+        }
+    }
+
+    #[test]
+    fn groups_servers_under_their_commit_root() {
+        let servers = vec![
+            node("commit-1", ServerRole::CommitServer, None),
+            node("commit-2", ServerRole::CommitServer, None),
+            node("edge-a", ServerRole::EdgeServer, Some("commit-1")),
+            node("fwd-a", ServerRole::ForwardingReplica, Some("edge-a")),
+            node("edge-b", ServerRole::EdgeServer, Some("commit-2")),
+        ];
+
+        let groups = group_by_commit_server(&servers);
+        assert_eq!(groups.len(), 2);
+
+        let group1 = groups
+            .iter()
+            .find(|g| g.commit_server.id == "commit-1")
+            .unwrap();
+        let member_ids: Vec<&str> = group1.members.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(member_ids, vec!["edge-a", "fwd-a"]);
+        assert_eq!(group1.member_count, 2);
+
+        let group2 = groups
+            .iter()
+            .find(|g| g.commit_server.id == "commit-2")
+            .unwrap();
+        let member_ids: Vec<&str> = group2.members.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(member_ids, vec!["edge-b"]);
+    }
+
+    #[test]
+    fn skips_nodes_with_cycles_or_dangling_parents() {
+        let servers = vec![
+            node("commit-1", ServerRole::CommitServer, None),
+            node("edge-cycle-a", ServerRole::EdgeServer, Some("edge-cycle-b")),
+            node("edge-cycle-b", ServerRole::EdgeServer, Some("edge-cycle-a")),
+            node("edge-dangling", ServerRole::EdgeServer, Some("ghost")),
+            node("edge-orphan", ServerRole::EdgeServer, None),
+        ];
+
+        let groups = group_by_commit_server(&servers);
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].members.is_empty());
+    }
+
+    #[test]
+    fn summary_counts_commit_servers_and_groups() {
+        let servers = vec![
+            node("commit-1", ServerRole::CommitServer, None),
+            node("commit-2", ServerRole::CommitServer, None),
+            node("edge-a", ServerRole::EdgeServer, Some("commit-1")),
+        ];
+
+        let snapshot = summarize_servers("mock", servers);
+        assert_eq!(snapshot.summary.commit_server_count, 2);
+        assert_eq!(snapshot.groups.len(), 2);
     }
 }
