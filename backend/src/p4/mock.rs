@@ -2,8 +2,8 @@ use async_trait::async_trait;
 
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
-    summarize_servers, validate_depot_name, Changelist, Depot, HealthStatus, P4Client, P4Error,
-    ServerNode, ServerRole, Stream, TopologySnapshot,
+    summarize_servers, validate_depot_name, validate_sizes_path, Changelist, Depot, HealthStatus,
+    P4Client, P4Error, PathSize, ServerNode, ServerRole, Stream, TopologySnapshot,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -398,6 +398,51 @@ fn mock_changes() -> Vec<Changelist> {
     ]
 }
 
+fn mock_sizes() -> Vec<PathSize> {
+    vec![
+        PathSize {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            path: "//game/...".into(),
+            file_count: 142_830,
+            file_size: 418_759_311_360,
+            block_count: Some(817_889_280),
+            error: None,
+        },
+        PathSize {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            path: "//engine/...".into(),
+            file_count: 38_412,
+            file_size: 64_424_509_440,
+            block_count: Some(125_829_120),
+            error: None,
+        },
+        PathSize {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            path: "//tools/...".into(),
+            file_count: 9_145,
+            file_size: 4_831_838_208,
+            block_count: None,
+            error: None,
+        },
+        PathSize {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            path: "//spec/...".into(),
+            file_count: 1_204,
+            file_size: 48_234_496,
+            block_count: None,
+            error: None,
+        },
+    ]
+}
+
 #[async_trait]
 impl P4Client for MockP4Client {
     fn provider_name(&self) -> &'static str {
@@ -460,6 +505,20 @@ impl P4Client for MockP4Client {
         sort_changelists_newest_first(&mut changes);
         changes.truncate(limit);
         Ok(changes)
+    }
+
+    async fn list_sizes(
+        &self,
+        path: Option<&str>,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<PathSize>, P4Error> {
+        let spec = validate_sizes_path(path.unwrap_or("//..."))?;
+        let prefix = spec.trim_end_matches("...");
+        Ok(mock_sizes()
+            .into_iter()
+            .filter(|entry| mock_commit_server_matches(&entry.commit_server, commit_servers))
+            .filter(|entry| spec == "//..." || entry.path.starts_with(prefix))
+            .collect())
     }
 
     async fn get_topology(&self) -> Result<TopologySnapshot, P4Error> {
@@ -832,5 +891,38 @@ mod tests {
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].change, 48_231);
         assert_eq!(limited[0].commit_server, COMMIT_US_WEST);
+    }
+
+    #[tokio::test]
+    async fn sizes_filter_by_path_and_commit_server() {
+        let client = MockP4Client;
+
+        let all = client.list_sizes(None, None).await.expect("sizes");
+        assert_eq!(all.len(), 4);
+        for entry in &all {
+            assert_eq!(entry.commit_group, entry.commit_server);
+            assert_eq!(entry.server_id, entry.commit_server);
+            assert!(entry.error.is_none());
+        }
+
+        let game = client
+            .list_sizes(Some("game"), None)
+            .await
+            .expect("game size");
+        assert_eq!(game.len(), 1);
+        assert_eq!(game[0].path, "//game/...");
+        assert_eq!(game[0].commit_server, COMMIT_US_WEST);
+
+        let eu = client
+            .list_sizes(Some("//..."), filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("eu sizes");
+        assert_eq!(eu.len(), 2);
+        assert!(eu
+            .iter()
+            .all(|entry| entry.commit_server == COMMIT_EU_CENTRAL));
+
+        let invalid = client.list_sizes(Some("//game#have"), None).await;
+        assert!(matches!(invalid, Err(P4Error::InvalidInput(_))));
     }
 }

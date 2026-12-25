@@ -1,4 +1,4 @@
-import type { Changelist, ServerRole, Stream } from './types';
+import type { Changelist, PathSize, ServerRole, Stream } from './types';
 
 export function formatUptime(seconds: number): string {
   if (seconds <= 0) return '0m';
@@ -33,6 +33,32 @@ export function formatTimestamp(seconds: number): string {
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+/** Formats a byte count into a compact human-readable size (B, KiB, MiB, GiB, TiB). */
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return unit === 0 ? `${Math.round(value)} B` : `${value.toFixed(1)} ${units[unit]}`;
+}
+
+/** Case-insensitive search across path size rows (path, commit server, error). */
+export function sizeMatchesQuery(entry: PathSize, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    entry.path.toLowerCase().includes(needle) ||
+    entry.commitServer.toLowerCase().includes(needle) ||
+    entry.commitGroup.toLowerCase().includes(needle) ||
+    (entry.error?.toLowerCase().includes(needle) ?? false)
+  );
 }
 
 /** Case-insensitive changelist search across CL number, user, client, path, and description. */

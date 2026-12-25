@@ -24,6 +24,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/depots", get(api::depots))
         .route("/api/v1/streams", get(api::streams))
         .route("/api/v1/changes", get(api::changes))
+        .route("/api/v1/sizes", get(api::sizes))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -285,6 +286,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sizes_endpoint_returns_mock_sizes_and_filters() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/sizes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let rows = json.as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|row| row["commitServer"].is_string()));
+        assert!(rows.iter().all(|row| row["commitGroup"].is_string()));
+        assert!(rows.iter().all(|row| row["serverId"].is_string()));
+
+        let filtered = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/sizes?path=//game/...&commitServer=commit-us-west")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered.status(), StatusCode::OK);
+        let body = to_bytes(filtered.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let rows = json.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["path"], "//game/...");
+        assert_eq!(rows[0]["commitServer"], "commit-us-west");
+
+        let invalid = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/sizes?path=-a")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn mcp_p4_get_sizes_tool_works_and_validates_args() {
+        let call_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_get_sizes",
+                        "arguments": { "path": "//tools/...", "commitServer": "commit-eu-central" }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let call_res = test_app().oneshot(call_req).await.unwrap();
+        assert_eq!(call_res.status(), StatusCode::OK);
+        let call_body = to_bytes(call_res.into_body(), usize::MAX).await.unwrap();
+        let call_json: Value = serde_json::from_slice(&call_body).unwrap();
+        let text = call_json["result"]["content"][0]["text"].as_str().unwrap();
+        let rows: Value = serde_json::from_str(text).unwrap();
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["path"], "//tools/...");
+
+        let bad_path_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_get_sizes",
+                        "arguments": { "path": "//game#have" }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let bad_res = test_app().oneshot(bad_path_req).await.unwrap();
+        let bad_body = to_bytes(bad_res.into_body(), usize::MAX).await.unwrap();
+        let bad_json: Value = serde_json::from_slice(&bad_body).unwrap();
+        assert_eq!(bad_json["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
     async fn mcp_tools_list_and_call_work() {
         let list_req = Request::builder()
             .method("POST")
@@ -298,7 +400,7 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 6);
 
         let call_req = Request::builder()
             .method("POST")

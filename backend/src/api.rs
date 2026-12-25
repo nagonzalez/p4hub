@@ -8,7 +8,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::p4::{
-    normalize_commit_server_filters, Changelist, Depot, P4Client, P4Error, Stream, TopologySnapshot,
+    normalize_commit_server_filters, Changelist, Depot, P4Client, P4Error, PathSize, Stream,
+    TopologySnapshot,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -156,6 +157,40 @@ pub async fn changes(
         .map(Json)
         .map_err(|err| match err {
             // Invalid depot filters / limits are client errors, not p4 faults.
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SizesQuery {
+    /// Optional depot/path spec (defaults to `//...`).
+    pub path: Option<String>,
+    /// Optional commit server filter, e.g. `?commitServer=commit-a` or the
+    /// comma-separated `?commitServer=commit-a,commit-b`.
+    #[serde(rename = "commitServer")]
+    pub commit_server: Option<String>,
+    /// Optional commit group filter, e.g. `?commitGroup=p4-commit-01`. Both
+    /// parameters match an entity's `commitGroup`, `serverId`, or
+    /// `commitServer`, and may be combined.
+    #[serde(rename = "commitGroup")]
+    pub commit_group: Option<String>,
+}
+
+pub async fn sizes(
+    State(state): State<AppState>,
+    Query(query): Query<SizesQuery>,
+) -> Result<Json<Vec<PathSize>>, (StatusCode, String)> {
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    state
+        .p4
+        .list_sizes(query.path.as_deref(), commit_servers.as_deref())
+        .await
+        .map(Json)
+        .map_err(|err| match err {
             P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })

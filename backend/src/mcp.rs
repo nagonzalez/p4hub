@@ -170,6 +170,22 @@ pub async fn handle_mcp(
                             },
                             "additionalProperties": false
                         }
+                    },
+                    {
+                        "name": "p4_get_sizes",
+                        "description": "Return read-only depot/path file counts and total sizes (`p4 -ztag sizes -s <path>`, defaulting to `//...`) across every configured commit server, with commit server attribution and per-server error isolation.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": {
+                                    "type": "string",
+                                    "description": "Optional Perforce depot/path spec (e.g. \"//...\" or \"//game/...\" or \"game\"). Defaults to \"//...\"."
+                                },
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
                     }
                 ]
             }),
@@ -326,6 +342,47 @@ pub async fn handle_mcp(
                             id,
                             match err {
                                 // Invalid arguments are client errors, not p4 faults.
+                                P4Error::InvalidInput(_) => -32602,
+                                _ => -32000,
+                            },
+                            err.to_string(),
+                        )),
+                    }
+                }
+                "p4_get_sizes" => {
+                    let args = req.params.get("arguments");
+                    let path = match string_argument(args, "path") {
+                        Ok(path) => path,
+                        Err(()) => {
+                            return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'path' must be a string",
+                            ))
+                        }
+                    };
+                    let commit_servers =
+                        match commit_server_argument(args) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state.p4.list_sizes(path, commit_servers.as_deref()).await {
+                        Ok(sizes) => {
+                            let text = serde_json::to_string_pretty(&sizes).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(
+                            id,
+                            match err {
                                 P4Error::InvalidInput(_) => -32602,
                                 _ => -32000,
                             },

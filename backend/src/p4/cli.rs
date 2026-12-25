@@ -3,8 +3,9 @@ use tokio::process::Command;
 
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
-    stamp_commit_groups, summarize_servers, validate_depot_name, Changelist, Depot, HealthStatus,
-    P4Client, P4Error, ServerNode, ServerRole, Stream, TopologySnapshot,
+    stamp_commit_groups, summarize_servers, validate_depot_name, validate_sizes_path, Changelist,
+    Depot, HealthStatus, P4Client, P4Error, PathSize, ServerNode, ServerRole, Stream,
+    TopologySnapshot,
 };
 use async_trait::async_trait;
 
@@ -717,6 +718,37 @@ pub fn changelist_from_record(record: &HashMap<String, String>) -> Option<Change
     })
 }
 
+/// Maps one `p4 -ztag sizes -s <path>` record onto a typed [`PathSize`].
+///
+/// Mirrors all fields reported by `p4 -ztag sizes -s` (`path`, `fileCount`,
+/// `fileSize`, and optional `blockCount`). Falls back to `default_path` when
+/// `p4` omits the `path` field. Commit server attribution is stamped by the
+/// concurrent fan-out in [`P4Client::list_sizes`](super::P4Client::list_sizes).
+pub fn path_size_from_record(record: &HashMap<String, String>, default_path: &str) -> PathSize {
+    let path = ztag_field(record, &["path", "Path", "depotFile"])
+        .unwrap_or(default_path)
+        .to_string();
+    let file_count = ztag_field(record, &["fileCount", "FileCount"])
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let file_size = ztag_field(record, &["fileSize", "FileSize"])
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let block_count =
+        ztag_field(record, &["blockCount", "BlockCount"]).and_then(|v| v.parse::<u64>().ok());
+
+    PathSize {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        path,
+        file_count,
+        file_size,
+        block_count,
+        error: None,
+    }
+}
+
 /// True when `version` carries a real server version rather than the
 /// `"unknown"` placeholder (or an empty value) reported before a
 /// `p4 -ztag info` enrichment ran.
@@ -908,14 +940,87 @@ impl P4Client for CliP4Client {
         changes.truncate(limit);
         Ok(changes)
     }
+
+    async fn list_sizes(
+        &self,
+        path: Option<&str>,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<PathSize>, P4Error> {
+        let spec = validate_sizes_path(path.unwrap_or("//..."))?;
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: run read-only `p4 -ztag sizes -s <spec>` across
+        // every selected commit server concurrently. A failure on one commit
+        // server (e.g. insufficient permissions or missing path) is captured
+        // on that server's entry instead of failing the other servers.
+        let mut tasks = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            let spec = spec.clone();
+            tasks.spawn(async move {
+                let result = client
+                    .run_ztag(target.port.as_deref(), &["sizes", "-s", spec.as_str()])
+                    .await;
+                (index, target, spec, result)
+            });
+        }
+
+        let mut ordered: Vec<(usize, Vec<PathSize>)> = Vec::with_capacity(tasks.len());
+        while let Some(joined) = tasks.join_next().await {
+            let (index, target, spec, result) = joined
+                .map_err(|err| P4Error::CommandFailed(format!("p4 sizes task failed: {err}")))?;
+            let entries = match result {
+                Ok(records) => records
+                    .iter()
+                    .map(|record| {
+                        let mut entry = path_size_from_record(record, &spec);
+                        entry.commit_server.clone_from(&target.id);
+                        entry.commit_group.clone_from(&target.commit_group);
+                        entry.server_id.clone_from(&target.id);
+                        entry
+                    })
+                    .collect(),
+                Err(err) => {
+                    tracing::warn!(
+                        commit_server = %target.id,
+                        path = %spec,
+                        %err,
+                        "p4 -ztag sizes -s failed for commit server; returning per-server error"
+                    );
+                    vec![PathSize {
+                        commit_server: target.id.clone(),
+                        commit_group: target.commit_group.clone(),
+                        server_id: target.id,
+                        path: spec,
+                        file_count: 0,
+                        file_size: 0,
+                        block_count: None,
+                        error: Some(err.to_string()),
+                    }]
+                }
+            };
+            ordered.push((index, entries));
+        }
+
+        ordered.sort_by_key(|(index, _)| *index);
+        Ok(ordered
+            .into_iter()
+            .flat_map(|(_, entries)| entries)
+            .collect())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         changelist_from_record, depot_from_record, node_from_info, parse_ztag,
-        server_node_from_record, server_role_from_service_token, server_role_from_services,
-        server_role_from_type, stream_from_record, HealthStatus, ServerRole,
+        path_size_from_record, server_node_from_record, server_role_from_service_token,
+        server_role_from_services, server_role_from_type, stream_from_record, HealthStatus,
+        ServerRole,
     };
     use crate::p4::{group_by_commit_server, summarize_servers};
     use std::collections::HashMap;
@@ -977,6 +1082,44 @@ mod tests {
         assert_eq!(spec.description, "");
         assert_eq!(spec.stream_depth, None);
         assert_eq!(spec.spec_map.as_deref(), Some("//spec/forms/..."));
+    }
+
+    #[test]
+    fn parses_ztag_sizes_records() {
+        let sample = "\
+... path //game/...
+... fileCount 18420
+... fileSize 98412056789
+... blockCount 192211048
+
+... path //engine/...
+... fileCount 5402
+... fileSize 4123456789
+";
+        let records = parse_ztag(sample);
+        assert_eq!(records.len(), 2);
+
+        let game = path_size_from_record(&records[0], "//...");
+        assert_eq!(game.path, "//game/...");
+        assert_eq!(game.file_count, 18_420);
+        assert_eq!(game.file_size, 98_412_056_789);
+        assert_eq!(game.block_count, Some(192_211_048));
+        assert_eq!(game.error, None);
+
+        let engine = path_size_from_record(&records[1], "//...");
+        assert_eq!(engine.path, "//engine/...");
+        assert_eq!(engine.file_count, 5_402);
+        assert_eq!(engine.file_size, 4_123_456_789);
+        assert_eq!(engine.block_count, None);
+        assert_eq!(engine.error, None);
+
+        // Missing optional / defaulted fields fall back cleanly.
+        let minimal = HashMap::new();
+        let fallback = path_size_from_record(&minimal, "//tools/...");
+        assert_eq!(fallback.path, "//tools/...");
+        assert_eq!(fallback.file_count, 0);
+        assert_eq!(fallback.file_size, 0);
+        assert_eq!(fallback.block_count, None);
     }
 
     #[test]
