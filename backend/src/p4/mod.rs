@@ -86,6 +86,18 @@ pub enum HealthStatus {
 pub struct ServerNode {
     pub id: String,
     pub name: String,
+    /// Commit group this server belongs to: the commit root's `ServerID`
+    /// (e.g. `p4-commit-01`). For a commit root itself this equals its own
+    /// [`ServerNode::server_id`].
+    ///
+    /// Together with [`ServerNode::server_id`] this forms the composite
+    /// `(commitGroup, serverId)` identity used to de-duplicate servers and to
+    /// group parent/child topology: two independent commit groups may reuse
+    /// the same `ServerID` values without colliding.
+    pub commit_group: String,
+    /// The server's own `ServerID` as reported by `p4 -ztag info` /
+    /// `p4 -ztag servers`.
+    pub server_id: String,
     pub role: ServerRole,
     pub region: String,
     pub address: String,
@@ -116,6 +128,10 @@ pub struct TopologySummary {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitServerGroup {
+    /// Commit group identifier (the commit root's `ServerID`).
+    pub commit_group: String,
+    /// The commit root's own `ServerID`.
+    pub server_id: String,
     pub commit_server: ServerNode,
     pub members: Vec<ServerNode>,
     pub member_count: usize,
@@ -129,6 +145,11 @@ pub struct Depot {
     /// p4hub is multi-commit-server first: every Perforce entity carries the
     /// originating commit server so list views can show and filter by it.
     pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this depot's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server this depot lives on.
+    pub server_id: String,
     pub name: String,
     /// Last modification time reported by `p4 -ztag depots` (`time`).
     pub time: Option<i64>,
@@ -148,6 +169,11 @@ pub struct Depot {
 pub struct Stream {
     /// Identifier of the commit server this stream lives on (`ServerID`).
     pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this stream's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server this stream lives on.
+    pub server_id: String,
     pub stream: String,
     /// Last update time reported by `p4 -ztag streams` (`update`).
     pub update: Option<i64>,
@@ -175,6 +201,11 @@ pub struct Changelist {
     /// Identifier of the commit server this changelist was submitted to
     /// (`ServerID`).
     pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this changelist's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server this changelist was submitted to.
+    pub server_id: String,
     /// Changelist number reported by `p4 -ztag changes` (`change`).
     pub change: u64,
     /// Submit/create time reported by `p4 -ztag changes` (`time`); numbered
@@ -215,18 +246,34 @@ fn is_primary_root(node: &ServerNode) -> bool {
     node.parent_id.is_none() && node.role.is_commit_root()
 }
 
+/// Returns the effective commit group identifier of `node`.
+///
+/// Falls back to the node's own `id` when no explicit `commit_group` has been
+/// stamped yet, so grouping and de-duplication work on raw provider output.
+pub fn commit_group_of(node: &ServerNode) -> &str {
+    if node.commit_group.is_empty() {
+        &node.id
+    } else {
+        &node.commit_group
+    }
+}
+
 /// Walks the `parent_id` chain from `start` toward its commit server root.
 ///
-/// Returns `None` when the chain hits a cycle, a dangling parent reference, or
-/// a node that is not a primary root (a parentless commit/standard/depot-master
-/// server), so callers can safely skip the node. Root-capable roles that still
-/// have a `parent_id` are walked through to the true parentless root.
-fn resolve_commit_root<'a>(servers: &'a [ServerNode], start: &'a ServerNode) -> Option<&'a str> {
+/// Returns the root [`ServerNode`] itself, or `None` when the chain hits a
+/// cycle, a dangling parent reference, or a node that is not a primary root (a
+/// parentless commit/standard/depot-master server), so callers can safely skip
+/// the node. Root-capable roles that still have a `parent_id` are walked
+/// through to the true parentless root.
+fn resolve_commit_root_node<'a>(
+    servers: &'a [ServerNode],
+    start: &'a ServerNode,
+) -> Option<&'a ServerNode> {
     let mut current = start;
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     loop {
         if is_primary_root(current) {
-            return Some(&current.id);
+            return Some(current);
         }
         if !seen.insert(current.id.as_str()) {
             return None;
@@ -234,6 +281,50 @@ fn resolve_commit_root<'a>(servers: &'a [ServerNode], start: &'a ServerNode) -> 
         let parent_id = current.parent_id.as_deref()?;
         current = servers.iter().find(|s| s.id == parent_id)?;
     }
+}
+
+/// Stamps the composite `(commitGroup, serverId)` identity onto every node.
+///
+/// `commit_group` defaults to the commit root's `ServerID` (the node's own
+/// `id` for a commit root, and the resolved root's `id` for downstream
+/// servers); nodes whose root cannot be resolved (cycles, dangling parents,
+/// non-root-capable orphans such as P4AUTH services) default to their own
+/// `id`. Existing non-empty values are preserved, and `server_id` defaults to
+/// the node's `id` when the provider did not report one separately.
+pub fn stamp_commit_groups(servers: &mut [ServerNode]) {
+    for node in servers.iter_mut() {
+        if node.server_id.is_empty() {
+            node.server_id.clone_from(&node.id);
+        }
+    }
+
+    // Resolve every group against the immutable slice first (resolution only
+    // reads `id`/`parent_id`, which stamping never rewrites), then apply the
+    // results — this avoids borrowing the slice mutably while reading it.
+    let resolved: Vec<Option<String>> = servers
+        .iter()
+        .map(|node| {
+            if node.commit_group.is_empty() {
+                Some(match resolve_commit_root_node(servers, node) {
+                    Some(root) => root.id.clone(),
+                    None => node.id.clone(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (node, group) in servers.iter_mut().zip(resolved) {
+        if let Some(group) = group {
+            node.commit_group = group;
+        }
+    }
+}
+
+/// True when `node` **is** the server identified by the composite
+/// `(commit_group, server_id)` key (as opposed to merely resolving to it).
+fn is_composite_key_of(node: &ServerNode, commit_group: &str, server_id: &str) -> bool {
+    commit_group_of(node) == commit_group && node.id == server_id
 }
 
 /// Groups every downstream server under the primary server that roots its parent chain.
@@ -245,21 +336,32 @@ fn resolve_commit_root<'a>(servers: &'a [ServerNode], start: &'a ServerNode) -> 
 /// attach to their parent's tree instead of rooting a group of their own.
 /// Servers with unresolvable roots (cycles, dangling parents) are omitted from
 /// groups but remain in `servers`.
+///
+/// Grouping is keyed by the composite `(commitGroup, serverId)` identity, so
+/// two commit groups that reuse the same `ServerID` values never collide: a
+/// member belongs to a root only when it resolves to that root's composite
+/// key, and duplicate copies of the root itself are never listed as members.
 pub fn group_by_commit_server(servers: &[ServerNode]) -> Vec<CommitServerGroup> {
     servers
         .iter()
         .filter(|s| is_primary_root(s))
         .map(|commit_server| {
+            let root_group = commit_group_of(commit_server).to_string();
+            let root_id = commit_server.id.clone();
             let members: Vec<ServerNode> = servers
                 .iter()
                 .filter(|s| {
-                    s.id != commit_server.id
-                        && resolve_commit_root(servers, s) == Some(commit_server.id.as_str())
+                    !is_composite_key_of(s, &root_group, &root_id)
+                        && resolve_commit_root_node(servers, s).is_some_and(|root| {
+                            commit_group_of(root) == root_group.as_str() && root.id == root_id
+                        })
                 })
                 .cloned()
                 .collect();
             let member_count = members.len();
             CommitServerGroup {
+                commit_group: root_group,
+                server_id: root_id,
                 commit_server: commit_server.clone(),
                 members,
                 member_count,
@@ -355,6 +457,34 @@ pub fn normalize_commit_server_filter(raw: Option<&str>) -> Option<Vec<String>> 
     }
 }
 
+/// Normalizes and merges the optional `commitServer` and `commitGroup` filter
+/// parameters into a single identifier list.
+///
+/// Both parameters accept one or comma-separated identifiers; the merged list
+/// preserves the caller's order (commitServer entries first), de-duplicates
+/// case-insensitively, and returns `None` when nothing usable remains ("no
+/// filter"). Entity matching then accepts any identifier equal to the
+/// entity's `commitGroup`, `serverId`, or `commitServer`.
+pub fn normalize_commit_server_filters(
+    commit_server: Option<&str>,
+    commit_group: Option<&str>,
+) -> Option<Vec<String>> {
+    let mut filters = normalize_commit_server_filter(commit_server).unwrap_or_default();
+    for extra in normalize_commit_server_filter(commit_group).unwrap_or_default() {
+        if !filters
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&extra))
+        {
+            filters.push(extra);
+        }
+    }
+    if filters.is_empty() {
+        None
+    } else {
+        Some(filters)
+    }
+}
+
 /// True when no commit server filter is set, or when one of the requested
 /// identifiers matches any of the entity's accepted `commitServer`
 /// identifiers (case-insensitive).
@@ -391,7 +521,10 @@ pub fn sort_changelists_newest_first(changes: &mut [Changelist]) {
     });
 }
 
-pub fn summarize_servers(provider: &str, servers: Vec<ServerNode>) -> TopologySnapshot {
+pub fn summarize_servers(provider: &str, mut servers: Vec<ServerNode>) -> TopologySnapshot {
+    // Ensure every node carries the composite `(commitGroup, serverId)`
+    // identity before grouping and counting.
+    stamp_commit_groups(&mut servers);
     let total_servers = servers.len();
     let healthy_servers = servers
         .iter()
@@ -440,6 +573,8 @@ mod tests {
         ServerNode {
             id: id.into(),
             name: id.into(),
+            commit_group: String::new(),
+            server_id: id.into(),
             role,
             region: "test".into(),
             address: "ssl:test:1666".into(),
@@ -573,6 +708,141 @@ mod tests {
     }
 
     #[test]
+    fn stamps_composite_identity_defaulting_to_the_commit_root_server_id() {
+        let mut servers = vec![
+            node("p4-commit-01", ServerRole::CommitServer, None),
+            node("edge-a", ServerRole::EdgeServer, Some("p4-commit-01")),
+            // Two hops below the root: the group is still the root's ServerID.
+            node("fwd-a", ServerRole::ForwardingReplica, Some("edge-a")),
+            // A root-capable role WITH a parent joins its parent's group.
+            node("standard-repl", ServerRole::Standard, Some("p4-commit-01")),
+            // Unresolvable nodes default to their own serverId.
+            node("auth-svc", ServerRole::P4Auth, None),
+            node("edge-dangling", ServerRole::EdgeServer, Some("ghost")),
+        ];
+        // A provider-reported serverId distinct from `id` is preserved.
+        servers[1].server_id = "edge-a-id".into();
+
+        stamp_commit_groups(&mut servers);
+
+        let groups: Vec<(&str, &str, &str)> = servers
+            .iter()
+            .map(|s| (s.id.as_str(), s.commit_group.as_str(), s.server_id.as_str()))
+            .collect();
+        assert_eq!(
+            groups,
+            vec![
+                ("p4-commit-01", "p4-commit-01", "p4-commit-01"),
+                ("edge-a", "p4-commit-01", "edge-a-id"),
+                ("fwd-a", "p4-commit-01", "fwd-a"),
+                ("standard-repl", "p4-commit-01", "standard-repl"),
+                ("auth-svc", "auth-svc", "auth-svc"),
+                ("edge-dangling", "edge-dangling", "edge-dangling"),
+            ]
+        );
+
+        // Stamping is idempotent and never overwrites explicit values.
+        stamp_commit_groups(&mut servers);
+        assert_eq!(servers[1].server_id, "edge-a-id");
+        assert_eq!(servers[1].commit_group, "p4-commit-01");
+    }
+
+    #[test]
+    fn duplicate_server_ids_across_commit_groups_never_collide() {
+        // Two independent commit groups that reuse the same `ServerID` values
+        // for their edge servers: the composite `(commitGroup, serverId)`
+        // identity must keep all four servers distinct.
+        let servers = vec![
+            node("p4-commit-01", ServerRole::CommitServer, None),
+            node("shared-edge", ServerRole::EdgeServer, Some("p4-commit-01")),
+            node("p4-commit-02", ServerRole::CommitServer, None),
+            node("shared-edge", ServerRole::EdgeServer, Some("p4-commit-02")),
+        ];
+
+        let groups = group_by_commit_server(&servers);
+        assert_eq!(groups.len(), 2);
+
+        let group1 = groups
+            .iter()
+            .find(|g| g.commit_group == "p4-commit-01")
+            .expect("p4-commit-01 group");
+        assert_eq!(group1.server_id, "p4-commit-01");
+        let member_ids: Vec<&str> = group1.members.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(member_ids, vec!["shared-edge"]);
+        assert_eq!(group1.member_count, 1);
+
+        let group2 = groups
+            .iter()
+            .find(|g| g.commit_group == "p4-commit-02")
+            .expect("p4-commit-02 group");
+        assert_eq!(group2.server_id, "p4-commit-02");
+        let member_ids: Vec<&str> = group2.members.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(member_ids, vec!["shared-edge"]);
+        assert_eq!(group2.member_count, 1);
+
+        // The composite identity survives summarization: both duplicate
+        // servers are counted and grouped, never collapsed.
+        let snapshot = summarize_servers("mock", servers);
+        assert_eq!(snapshot.summary.total_servers, 4);
+        assert_eq!(snapshot.summary.commit_server_count, 2);
+        assert_eq!(snapshot.groups.len(), 2);
+        let grouped: Vec<(&str, &str)> = snapshot
+            .servers
+            .iter()
+            .map(|s| (s.commit_group.as_str(), s.server_id.as_str()))
+            .collect();
+        assert_eq!(
+            grouped,
+            vec![
+                ("p4-commit-01", "p4-commit-01"),
+                ("p4-commit-01", "shared-edge"),
+                ("p4-commit-02", "p4-commit-02"),
+                ("p4-commit-02", "shared-edge"),
+            ]
+        );
+    }
+
+    #[test]
+    fn groups_report_their_composite_identity() {
+        let servers = vec![
+            node("p4-commit-01", ServerRole::CommitServer, None),
+            node("edge-a", ServerRole::EdgeServer, Some("p4-commit-01")),
+        ];
+        let groups = group_by_commit_server(&servers);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].commit_group, "p4-commit-01");
+        assert_eq!(groups[0].server_id, "p4-commit-01");
+        assert_eq!(groups[0].commit_server.id, "p4-commit-01");
+    }
+
+    #[test]
+    fn merges_commit_server_and_commit_group_filter_parameters() {
+        assert_eq!(normalize_commit_server_filters(None, None), None);
+        assert_eq!(normalize_commit_server_filters(Some("  "), None), None);
+        assert_eq!(
+            normalize_commit_server_filters(Some("commit-a"), Some("commit-b")),
+            Some(vec!["commit-a".to_string(), "commit-b".to_string()])
+        );
+        // Case-insensitive de-duplication across both parameters, with the
+        // commitServer entries first and caller order preserved.
+        assert_eq!(
+            normalize_commit_server_filters(
+                Some(" commit-b , commit-a "),
+                Some("commit-a, COMMIT-C")
+            ),
+            Some(vec![
+                "commit-b".to_string(),
+                "commit-a".to_string(),
+                "COMMIT-C".to_string(),
+            ])
+        );
+        assert_eq!(
+            normalize_commit_server_filters(None, Some("p4-commit-02")),
+            Some(vec!["p4-commit-02".to_string()])
+        );
+    }
+
+    #[test]
     fn server_role_serializes_as_kebab_case_with_legacy_alias() {
         use serde_json::json;
 
@@ -675,6 +945,8 @@ mod tests {
     fn sorts_merged_changelists_newest_first_with_stable_ties() {
         let change = |server: &str, number: u64, time: Option<i64>| Changelist {
             commit_server: server.to_string(),
+            commit_group: server.to_string(),
+            server_id: server.to_string(),
             change: number,
             time,
             user: "alice".into(),

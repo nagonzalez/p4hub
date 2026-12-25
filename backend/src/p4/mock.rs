@@ -44,6 +44,8 @@ fn mock_depots() -> Vec<Depot> {
     vec![
         Depot {
             commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
             name: "//game".into(),
             time: Some(1_740_000_000),
             depot_type: "stream".into(),
@@ -55,6 +57,8 @@ fn mock_depots() -> Vec<Depot> {
         },
         Depot {
             commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
             name: "//engine".into(),
             time: Some(1_736_480_000),
             depot_type: "stream".into(),
@@ -66,6 +70,8 @@ fn mock_depots() -> Vec<Depot> {
         },
         Depot {
             commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
             name: "//tools".into(),
             time: Some(1_733_888_000),
             depot_type: "stream".into(),
@@ -77,6 +83,8 @@ fn mock_depots() -> Vec<Depot> {
         },
         Depot {
             commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
             name: "//spec".into(),
             time: Some(1_730_000_000),
             depot_type: "spec".into(),
@@ -88,6 +96,8 @@ fn mock_depots() -> Vec<Depot> {
         },
         Depot {
             commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
             name: "//partner".into(),
             time: Some(1_728_777_600),
             depot_type: "remote".into(),
@@ -104,6 +114,8 @@ fn mock_streams() -> Vec<Stream> {
     vec![
         Stream {
             commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
             stream: "//game/main".into(),
             update: Some(1_740_000_000),
             access: Some(1_740_086_400),
@@ -122,6 +134,8 @@ fn mock_streams() -> Vec<Stream> {
         },
         Stream {
             commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
             stream: "//game/dev".into(),
             update: Some(1_739_913_600),
             access: Some(1_740_086_400),
@@ -140,6 +154,8 @@ fn mock_streams() -> Vec<Stream> {
         },
         Stream {
             commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
             stream: "//game/rel/r2025.2".into(),
             update: Some(1_737_168_000),
             access: Some(1_739_827_200),
@@ -158,6 +174,8 @@ fn mock_streams() -> Vec<Stream> {
         },
         Stream {
             commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
             stream: "//engine/main".into(),
             update: Some(1_736_480_000),
             access: Some(1_740_000_000),
@@ -176,6 +194,8 @@ fn mock_streams() -> Vec<Stream> {
         },
         Stream {
             commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
             stream: "//engine/dev".into(),
             update: Some(1_736_393_600),
             access: Some(1_739_913_600),
@@ -194,6 +214,8 @@ fn mock_streams() -> Vec<Stream> {
         },
         Stream {
             commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
             stream: "//tools/main".into(),
             update: Some(1_733_888_000),
             access: Some(1_739_827_200),
@@ -212,6 +234,8 @@ fn mock_streams() -> Vec<Stream> {
         },
         Stream {
             commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
             stream: "//tools/integration".into(),
             update: Some(1_740_172_800),
             access: Some(1_740_259_200),
@@ -242,6 +266,8 @@ fn mock_changes() -> Vec<Changelist> {
     vec![
         Changelist {
             commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
             change: 48_232,
             time: Some(1_740_172_800),
             user: "franz".into(),
@@ -253,6 +279,8 @@ fn mock_changes() -> Vec<Changelist> {
         },
         Changelist {
             commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
             change: 48_231,
             time: Some(1_740_086_400),
             user: "alice".into(),
@@ -265,6 +293,8 @@ fn mock_changes() -> Vec<Changelist> {
         },
         Changelist {
             commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
             change: 48_230,
             time: Some(1_740_000_000),
             user: "bob".into(),
@@ -276,6 +306,8 @@ fn mock_changes() -> Vec<Changelist> {
         },
         Changelist {
             commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
             change: 48_229,
             time: Some(1_739_913_600),
             user: "carol".into(),
@@ -287,6 +319,8 @@ fn mock_changes() -> Vec<Changelist> {
         },
         Changelist {
             commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
             change: 48_228,
             time: Some(1_739_900_000),
             user: "alice".into(),
@@ -298,6 +332,8 @@ fn mock_changes() -> Vec<Changelist> {
         },
         Changelist {
             commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
             change: 48_227,
             time: Some(1_739_827_200),
             user: "dave".into(),
@@ -309,6 +345,8 @@ fn mock_changes() -> Vec<Changelist> {
         },
         Changelist {
             commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
             change: 48_226,
             time: Some(1_739_740_800),
             user: "carol".into(),
@@ -320,6 +358,8 @@ fn mock_changes() -> Vec<Changelist> {
         },
         Changelist {
             commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
             change: 48_225,
             time: Some(1_739_800_000),
             user: "bob".into(),
@@ -331,6 +371,8 @@ fn mock_changes() -> Vec<Changelist> {
         },
         Changelist {
             commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
             change: 48_224,
             time: Some(1_739_654_400),
             user: "erin".into(),
@@ -342,6 +384,8 @@ fn mock_changes() -> Vec<Changelist> {
         },
         Changelist {
             commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
             change: 48_223,
             time: Some(1_739_568_000),
             user: "lena".into(),
@@ -422,6 +466,8 @@ impl P4Client for MockP4Client {
         let servers = vec![
             ServerNode {
                 id: "commit-us-west".into(),
+                commit_group: COMMIT_US_WEST.into(),
+                server_id: "commit-us-west".into(),
                 name: "p4-commit-01".into(),
                 role: ServerRole::CommitServer,
                 region: "us-west-2".into(),
@@ -438,6 +484,8 @@ impl P4Client for MockP4Client {
             },
             ServerNode {
                 id: "edge-us-east".into(),
+                commit_group: COMMIT_US_WEST.into(),
+                server_id: "edge-us-east".into(),
                 name: "p4-edge-iad-01".into(),
                 role: ServerRole::EdgeServer,
                 region: "us-east-1".into(),
@@ -454,6 +502,8 @@ impl P4Client for MockP4Client {
             },
             ServerNode {
                 id: "edge-eu-central".into(),
+                commit_group: COMMIT_US_WEST.into(),
+                server_id: "edge-eu-central".into(),
                 name: "p4-edge-fra-01".into(),
                 role: ServerRole::EdgeServer,
                 region: "eu-central-1".into(),
@@ -470,6 +520,8 @@ impl P4Client for MockP4Client {
             },
             ServerNode {
                 id: "edge-ap-northeast".into(),
+                commit_group: COMMIT_US_WEST.into(),
+                server_id: "edge-ap-northeast".into(),
                 name: "p4-edge-nrt-01".into(),
                 role: ServerRole::EdgeServer,
                 region: "ap-northeast-1".into(),
@@ -486,6 +538,8 @@ impl P4Client for MockP4Client {
             },
             ServerNode {
                 id: "proxy-us-west".into(),
+                commit_group: COMMIT_US_WEST.into(),
+                server_id: "proxy-us-west".into(),
                 name: "p4proxy-sfo-01".into(),
                 role: ServerRole::Proxy,
                 region: "us-west-2".into(),
@@ -502,6 +556,8 @@ impl P4Client for MockP4Client {
             },
             ServerNode {
                 id: "standby-us-west".into(),
+                commit_group: COMMIT_US_WEST.into(),
+                server_id: "standby-us-west".into(),
                 name: "p4-standby-sjc-01".into(),
                 role: ServerRole::Standby,
                 region: "us-west-2".into(),
@@ -518,6 +574,8 @@ impl P4Client for MockP4Client {
             },
             ServerNode {
                 id: "build-farm-us-west".into(),
+                commit_group: COMMIT_US_WEST.into(),
+                server_id: "build-farm-us-west".into(),
                 name: "p4-build-pdx-01".into(),
                 role: ServerRole::BuildServer,
                 region: "us-west-2".into(),
@@ -534,6 +592,8 @@ impl P4Client for MockP4Client {
             },
             ServerNode {
                 id: "commit-eu-central".into(),
+                commit_group: COMMIT_EU_CENTRAL.into(),
+                server_id: "commit-eu-central".into(),
                 name: "p4-commit-02".into(),
                 role: ServerRole::CommitServer,
                 region: "eu-central-1".into(),
@@ -550,6 +610,8 @@ impl P4Client for MockP4Client {
             },
             ServerNode {
                 id: "edge-ap-southeast".into(),
+                commit_group: COMMIT_EU_CENTRAL.into(),
+                server_id: "edge-ap-southeast".into(),
                 name: "p4-edge-sin-01".into(),
                 role: ServerRole::EdgeServer,
                 region: "ap-southeast-1".into(),
@@ -566,6 +628,8 @@ impl P4Client for MockP4Client {
             },
             ServerNode {
                 id: "broker-eu-central".into(),
+                commit_group: COMMIT_EU_CENTRAL.into(),
+                server_id: "broker-eu-central".into(),
                 name: "p4-broker-fra-01".into(),
                 role: ServerRole::Broker,
                 region: "eu-central-1".into(),
@@ -582,6 +646,8 @@ impl P4Client for MockP4Client {
             },
             ServerNode {
                 id: "forwarding-ap-south".into(),
+                commit_group: COMMIT_EU_CENTRAL.into(),
+                server_id: "forwarding-ap-south".into(),
                 name: "p4-forward-bom-01".into(),
                 role: ServerRole::ForwardingReplica,
                 region: "ap-south-1".into(),
@@ -624,6 +690,13 @@ mod tests {
             .map(|depot| depot.name.as_str())
             .collect();
         assert_eq!(us_west, vec!["//game", "//engine"]);
+        // Every mock entity carries the composite `(commitGroup, serverId)`
+        // identity of its commit server alongside the back-compatible
+        // `commitServer` field.
+        for depot in &depots {
+            assert_eq!(depot.commit_group, depot.commit_server);
+            assert_eq!(depot.server_id, depot.commit_server);
+        }
 
         let streams = client.list_streams(None, None).await.expect("streams");
         assert_eq!(streams.len(), 7);
@@ -645,7 +718,59 @@ mod tests {
                 change.change,
                 change.commit_server
             );
+            assert_eq!(change.commit_group, change.commit_server);
+            assert_eq!(change.server_id, change.commit_server);
         }
+    }
+
+    /// The mock topology exposes the composite `(commitGroup, serverId)`
+    /// identity: each commit server roots its own group, every downstream
+    /// node resolves to the `ServerID` of its group's commit root, and a
+    /// multi-hop member still belongs to the root's group.
+    #[tokio::test]
+    async fn mock_topology_exposes_composite_identity() {
+        let snapshot = MockP4Client.get_topology().await.expect("topology");
+
+        assert_eq!(snapshot.groups.len(), 2);
+        for group in &snapshot.groups {
+            assert_eq!(group.commit_group, group.commit_server.id);
+            assert_eq!(group.server_id, group.commit_server.server_id);
+            for member in &group.members {
+                assert_eq!(member.commit_group, group.commit_group);
+                assert_eq!(member.server_id, member.id);
+            }
+        }
+
+        let group_of = |id: &str| {
+            snapshot
+                .servers
+                .iter()
+                .find(|node| node.id == id)
+                .unwrap_or_else(|| panic!("missing server {id}"))
+                .commit_group
+                .clone()
+        };
+        assert_eq!(group_of("commit-us-west"), COMMIT_US_WEST);
+        assert_eq!(group_of("edge-us-east"), COMMIT_US_WEST);
+        assert_eq!(group_of("build-farm-us-west"), COMMIT_US_WEST);
+        assert_eq!(group_of("commit-eu-central"), COMMIT_EU_CENTRAL);
+        assert_eq!(group_of("broker-eu-central"), COMMIT_EU_CENTRAL);
+        // A forwarding replica two hops below an edge still belongs to the
+        // commit root's group.
+        assert_eq!(group_of("forwarding-ap-south"), COMMIT_EU_CENTRAL);
+
+        let us_west_group = snapshot
+            .groups
+            .iter()
+            .find(|group| group.commit_group == COMMIT_US_WEST)
+            .expect("us-west group");
+        assert_eq!(us_west_group.member_count, 6);
+        let eu_group = snapshot
+            .groups
+            .iter()
+            .find(|group| group.commit_group == COMMIT_EU_CENTRAL)
+            .expect("eu group");
+        assert_eq!(eu_group.member_count, 3);
     }
 
     /// `commitServer` filters accept either the server `ServerID` or its `p4`

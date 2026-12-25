@@ -8,7 +8,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::p4::{
-    normalize_commit_server_filter, Changelist, Depot, P4Client, P4Error, Stream, TopologySnapshot,
+    normalize_commit_server_filters, Changelist, Depot, P4Client, P4Error, Stream, TopologySnapshot,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -54,6 +54,11 @@ pub struct CommitServerQuery {
     /// comma-separated `?commitServer=commit-a,commit-b`.
     #[serde(rename = "commitServer")]
     pub commit_server: Option<String>,
+    /// Optional commit group filter, e.g. `?commitGroup=p4-commit-01`. Both
+    /// parameters match an entity's `commitGroup`, `serverId`, or
+    /// `commitServer`, and may be combined.
+    #[serde(rename = "commitGroup")]
+    pub commit_group: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,13 +69,21 @@ pub struct StreamQuery {
     /// comma-separated `?commitServer=commit-a,commit-b`.
     #[serde(rename = "commitServer")]
     pub commit_server: Option<String>,
+    /// Optional commit group filter, e.g. `?commitGroup=p4-commit-01`. Both
+    /// parameters match an entity's `commitGroup`, `serverId`, or
+    /// `commitServer`, and may be combined.
+    #[serde(rename = "commitGroup")]
+    pub commit_group: Option<String>,
 }
 
 pub async fn depots(
     State(state): State<AppState>,
     Query(query): Query<CommitServerQuery>,
 ) -> Result<Json<Vec<Depot>>, (StatusCode, String)> {
-    let commit_servers = normalize_commit_server_filter(query.commit_server.as_deref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
     state
         .p4
         .list_depots(commit_servers.as_deref())
@@ -83,7 +96,10 @@ pub async fn streams(
     State(state): State<AppState>,
     Query(query): Query<StreamQuery>,
 ) -> Result<Json<Vec<Stream>>, (StatusCode, String)> {
-    let commit_servers = normalize_commit_server_filter(query.commit_server.as_deref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
     state
         .p4
         .list_streams(query.depot.as_deref(), commit_servers.as_deref())
@@ -102,6 +118,11 @@ pub struct ChangesQuery {
     /// comma-separated `?commitServer=commit-a,commit-b`.
     #[serde(rename = "commitServer")]
     pub commit_server: Option<String>,
+    /// Optional commit group filter, e.g. `?commitGroup=p4-commit-01`. Both
+    /// parameters match an entity's `commitGroup`, `serverId`, or
+    /// `commitServer`, and may be combined.
+    #[serde(rename = "commitGroup")]
+    pub commit_group: Option<String>,
 }
 
 pub async fn changes(
@@ -125,7 +146,11 @@ pub async fn changes(
         .list_changes(
             limit,
             query.depot.as_deref(),
-            normalize_commit_server_filter(query.commit_server.as_deref()).as_deref(),
+            normalize_commit_server_filters(
+                query.commit_server.as_deref(),
+                query.commit_group.as_deref(),
+            )
+            .as_deref(),
         )
         .await
         .map(Json)

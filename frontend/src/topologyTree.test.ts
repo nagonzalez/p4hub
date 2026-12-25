@@ -18,6 +18,10 @@ function server(
   return {
     id,
     name: id,
+    // Default the composite identity to the node's own id / parent group so
+    // existing tests keep working; overrides win for identity-specific cases.
+    commitGroup: overrides.parentId ?? id,
+    serverId: id,
     region: 'us-west',
     address: `${id}:1666`,
     version: 'P4D 2025.1',
@@ -94,6 +98,83 @@ describe('buildTopologyForest', () => {
 
   it('returns an empty forest for an empty server list', () => {
     expect(buildTopologyForest([])).toEqual([]);
+  });
+});
+
+describe('composite (commitGroup, serverId) identity', () => {
+  it('keeps duplicate serverIds in different commit groups as distinct trees', () => {
+    const commitA = server('p4-commit-01', { role: 'commit-server', parentId: null });
+    const commitB = server('p4-commit-02', { role: 'commit-server', parentId: null });
+    const edgeA = server('shared-edge', {
+      role: 'edge-server',
+      parentId: 'p4-commit-01',
+      commitGroup: 'p4-commit-01',
+    });
+    const edgeB = server('shared-edge', {
+      role: 'edge-server',
+      parentId: 'p4-commit-02',
+      commitGroup: 'p4-commit-02',
+    });
+
+    const roots = buildTopologyForest([commitA, edgeA, commitB, edgeB]);
+    expect(roots.map((root) => root.node.id)).toEqual(['p4-commit-01', 'p4-commit-02']);
+    // Both roots keep their own `shared-edge` child; neither tree bleeds into
+    // the other even though the server IDs are identical.
+    expect(roots[0]!.children.map((child) => child.node.id)).toEqual(['shared-edge']);
+    expect(roots[1]!.children.map((child) => child.node.id)).toEqual(['shared-edge']);
+    expect(roots[0]!.children[0]!.node.commitGroup).toBe('p4-commit-01');
+    expect(roots[1]!.children[0]!.node.commitGroup).toBe('p4-commit-02');
+  });
+
+  it('resolves parents within the node commit group and falls back to ids', () => {
+    const commitA = server('p4-commit-01', { role: 'commit-server', parentId: null });
+    const edgeA = server('shared-edge', {
+      role: 'edge-server',
+      parentId: 'p4-commit-01',
+      commitGroup: 'p4-commit-01',
+    });
+    // Legacy payload without commit-group context: resolves via the id fallback.
+    const legacy = server('legacy-edge', {
+      role: 'edge-server',
+      parentId: 'p4-commit-01',
+      commitGroup: '',
+    });
+
+    const roots = buildTopologyForest([commitA, edgeA, legacy]);
+    expect(roots.map((root) => root.node.id)).toEqual(['p4-commit-01']);
+    expect(roots[0]!.children.map((child) => child.node.id)).toEqual([
+      'shared-edge',
+      'legacy-edge',
+    ]);
+  });
+
+  it('walks parent chains within the node commit group', () => {
+    const commitA = server('p4-commit-01', { role: 'commit-server', parentId: null });
+    const commitB = server('p4-commit-02', { role: 'commit-server', parentId: null });
+    const edgeA = server('shared-edge', {
+      role: 'edge-server',
+      parentId: 'p4-commit-01',
+      commitGroup: 'p4-commit-01',
+    });
+    const edgeB = server('shared-edge', {
+      role: 'edge-server',
+      parentId: 'p4-commit-02',
+      commitGroup: 'p4-commit-02',
+    });
+    const replica = server('replica-x', {
+      role: 'forwarding-replica',
+      parentId: 'shared-edge',
+      commitGroup: 'p4-commit-02',
+    });
+
+    // The replica under group B must walk up to group B's edge/commit server,
+    // never to the identically named node in group A.
+    const servers = [commitA, edgeA, commitB, edgeB, replica];
+    expect(getParentChain(servers, replica).map((node) => node.id)).toEqual([
+      'p4-commit-02',
+      'shared-edge',
+    ]);
+    expect(getParentChain(servers, edgeA).map((node) => node.id)).toEqual(['p4-commit-01']);
   });
 });
 

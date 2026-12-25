@@ -197,7 +197,9 @@ export default function DepotsStreamsView() {
     void load();
   }, [load]);
 
-  // Commit server pills discovered across both depots and streams.
+  // Commit server pills discovered across both depots and streams. Pills use
+  // the unified primary identifier (commit group = commit root `ServerID`),
+  // falling back to the server ID / commit server when no group is reported.
   const commitServerOptions = useMemo(
     () => uniqueCommitServers([...depots, ...streams]),
     [depots, streams],
@@ -217,7 +219,7 @@ export default function DepotsStreamsView() {
     () =>
       depots.filter(
         (depot) =>
-          commitServerMatches(depot.commitServer, selectedServers) &&
+          commitServerMatches(depot, selectedServers) &&
           (!query ||
             depot.name.toLowerCase().includes(query) ||
             depot.map.toLowerCase().includes(query) ||
@@ -229,7 +231,7 @@ export default function DepotsStreamsView() {
   const filteredStreams = useMemo(() => {
     const filterDepot = depotFilter === 'all' ? null : depotFilter.replace(/^\/\//, '');
     return streams.filter((stream) => {
-      if (!commitServerMatches(stream.commitServer, selectedServers)) return false;
+      if (!commitServerMatches(stream, selectedServers)) return false;
       if (filterDepot !== null && stream.depot !== filterDepot) return false;
       if (!query) return true;
       return (

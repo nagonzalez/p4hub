@@ -41,63 +41,113 @@ export function nodeMatchesFilters(node: ServerNode, filters: TopologyFilters): 
 }
 
 /**
+ * Effective commit group of a node: the reported `commitGroup`, falling back
+ * to the node's own `id` for payloads that omit it.
+ */
+export function commitGroupOf(node: ServerNode): string {
+  return node.commitGroup?.trim() || node.id;
+}
+
+/**
+ * Composite `(commitGroup, serverId)` identity key of a node. Identical
+ * `serverId`s in different commit groups produce distinct keys, so duplicate
+ * server IDs never collide in maps, React keys, or selections.
+ */
+export function serverKey(node: ServerNode): string {
+  const serverId = node.serverId?.trim() || node.id;
+  return `${commitGroupOf(node)}:${serverId}`;
+}
+
+/**
+ * Builds lookup maps keyed by the composite `(commitGroup, serverId)` identity
+ * plus a global id map used only as a fallback for parents referenced without
+ * commit-group context.
+ */
+function indexServers(servers: ServerNode[]): {
+  byKey: Map<string, ServerNode>;
+  byId: Map<string, ServerNode>;
+  find: (commitGroup: string, serverId: string) => ServerNode | undefined;
+} {
+  const byKey = new Map<string, ServerNode>();
+  const byId = new Map<string, ServerNode>();
+  for (const server of servers) {
+    byKey.set(serverKey(server), server);
+    if (!byId.has(server.id)) byId.set(server.id, server);
+  }
+  const find = (commitGroup: string, serverId: string): ServerNode | undefined => {
+    const scoped = byKey.get(`${commitGroup}:${serverId}`);
+    if (scoped) return scoped;
+    // Fallback for payloads without `commitGroup` context: resolve the parent
+    // by id globally (first occurrence wins).
+    const fallback = byId.get(serverId);
+    return fallback ? byKey.get(serverKey(fallback)) : undefined;
+  };
+  return { byKey, byId, find };
+}
+
+/**
  * Builds a Commit -> Edge -> Replica forest from a flat server list linked via
  * `parentId`.
  *
  * Roots are commit servers (nodes whose parent is absent from the list, e.g.
  * `parentId === null` or pointing at an unknown server). Children keep their
- * input order. Cycles and self-references are broken defensively so a malformed
+ * input order. Nodes are keyed by their composite `(commitGroup, serverId)`
+ * identity, so identical `serverId`s under different commit groups stay
+ * distinct. Cycles and self-references are broken defensively so a malformed
  * API payload can never hang or crash the view.
  */
 export function buildTopologyForest(servers: ServerNode[]): TopologyTreeNode[] {
-  const byId = new Map<string, ServerNode>();
-  for (const server of servers) byId.set(server.id, server);
+  const { find } = indexServers(servers);
 
   const childrenOf = new Map<string, TopologyTreeNode[]>();
-  const nodesById = new Map<string, TopologyTreeNode>();
+  const nodesByKey = new Map<string, TopologyTreeNode>();
   for (const server of servers) {
-    nodesById.set(server.id, { node: server, children: [] });
+    nodesByKey.set(serverKey(server), { node: server, children: [] });
   }
 
   const roots: TopologyTreeNode[] = [];
   for (const server of servers) {
-    const treeNode = nodesById.get(server.id)!;
-    const parent =
-      server.parentId !== null ? nodesById.get(server.parentId) : undefined;
+    const treeNode = nodesByKey.get(serverKey(server))!;
+    const parent = server.parentId !== null ? find(commitGroupOf(server), server.parentId) : undefined;
     // Root the node when it has no parent in this list, or when the parent is
     // itself (self-reference). Real cycles are broken in the second pass below.
-    if (!parent || parent.node.id === server.id) {
+    if (!parent || parent.id === server.id) {
       roots.push(treeNode);
     } else {
-      const siblings = childrenOf.get(parent.node.id) ?? [];
+      const parentKey = serverKey(parent);
+      const siblings = childrenOf.get(parentKey) ?? [];
       siblings.push(treeNode);
-      childrenOf.set(parent.node.id, siblings);
+      childrenOf.set(parentKey, siblings);
     }
   }
 
   // Second pass: wire children depth-first. Any child that is already on the
   // current path (a back-edge) or already visited is dropped, breaking parent
   // cycles; unvisited cycle members are promoted to roots so they stay visible
-  // instead of vanishing.
+  // instead of vanishing. Both the path and the visited set are keyed by the
+  // composite identity, so duplicate server IDs in different commit groups
+  // never break each other's traversal.
   const visited = new Set<string>();
   const attach = (treeNode: TopologyTreeNode, path: Set<string>): void => {
-    path.add(treeNode.node.id);
-    treeNode.children = (childrenOf.get(treeNode.node.id) ?? []).filter(
-      (child) => !path.has(child.node.id),
+    const key = serverKey(treeNode.node);
+    path.add(key);
+    treeNode.children = (childrenOf.get(key) ?? []).filter(
+      (child) => !path.has(serverKey(child.node)),
     );
     for (const child of treeNode.children) {
       attach(child, path);
     }
-    path.delete(treeNode.node.id);
-    visited.add(treeNode.node.id);
+    path.delete(key);
+    visited.add(key);
   };
   for (const root of roots) {
     attach(root, new Set());
   }
 
   for (const server of servers) {
-    if (visited.has(server.id)) continue;
-    const treeNode = nodesById.get(server.id)!;
+    const key = serverKey(server);
+    if (visited.has(key)) continue;
+    const treeNode = nodesByKey.get(key)!;
     roots.push(treeNode);
     attach(treeNode, new Set());
   }
@@ -124,23 +174,34 @@ export function countDescendants(root: TopologyTreeNode): number {
  * Walks `parentId` links upward and returns ancestors ordered from the top of
  * the chain (e.g. the commit server) down to the node's immediate parent.
  *
- * Stops safely at missing parents and at cycles.
+ * Parent lookups are resolved within the node's commit group first (composite
+ * `(commitGroup, serverId)` identity), falling back to a global id lookup for
+ * payloads without commit-group context. Stops safely at missing parents and
+ * at cycles.
  */
 export function getParentChain(
   servers: ServerNode[],
   node: ServerNode,
 ): ServerNode[] {
-  const byId = new Map<string, ServerNode>();
-  for (const server of servers) byId.set(server.id, server);
+  const { find } = indexServers(servers);
 
   const chain: ServerNode[] = [];
-  const seen = new Set<string>([node.id]);
+  const seen = new Set<string>([serverKey(node)]);
+  let currentGroup = commitGroupOf(node);
   let currentId = node.parentId;
-  while (currentId !== null && !seen.has(currentId)) {
-    const parent = byId.get(currentId);
+  while (currentId !== null) {
+    const parent = find(currentGroup, currentId);
     if (!parent) break;
+    // Guard against cycles with the resolved parent's composite
+    // `(commitGroup, serverId)` identity: the raw lookup key
+    // (`currentGroup:currentId`) never matches a stored node key when a
+    // cycle alternates commit-group-scoped identities, so checking the
+    // lookup key up front would spin forever.
+    const parentKey = serverKey(parent);
+    if (seen.has(parentKey)) break;
     chain.unshift(parent);
-    seen.add(parent.id);
+    seen.add(parentKey);
+    currentGroup = commitGroupOf(parent);
     currentId = parent.parentId;
   }
   return chain;

@@ -51,36 +51,83 @@ export function changeMatchesQuery(change: Changelist, query: string): boolean {
 }
 
 /**
- * Collects the unique, sorted commit server IDs present in a list of entities
- * (depots, streams, changelists, ...), used to build dynamic commit-server
- * filter options from loaded data. Empty and whitespace-only IDs are ignored
- * so the selector never renders a blank, unlabeled pill.
+ * A p4 entity or server that carries commit-server identity fields. All
+ * fields are optional so topology `ServerNode`s (which identify themselves via
+ * `id`/`commitGroup`/`serverId`) and API entities (which carry `commitServer`)
+ * can share the same filter helpers.
  */
-export function uniqueCommitServers<T extends { commitServer: string }>(
+export interface CommitServerIdentity {
+  /** `ServerID` of the commit server the entity lives on. */
+  commitServer?: string;
+  /** Commit group (commit root `ServerID`) the entity belongs to. */
+  commitGroup?: string;
+  /** `ServerID` of the commit server the entity belongs to. */
+  serverId?: string;
+  /** Node identifier used by topology `ServerNode`s as a last-resort identity. */
+  id?: string;
+}
+
+/**
+ * Every distinct commit-server identity of an entity (commit group, server
+ * ID, commit server), trimmed and de-duplicated. Empty and whitespace-only
+ * values are ignored.
+ */
+export function commitServerIdentities(item: CommitServerIdentity): string[] {
+  const seen = new Set<string>();
+  for (const value of [item.commitGroup, item.serverId, item.commitServer, item.id]) {
+    const trimmed = (value ?? '').trim();
+    if (trimmed !== '') seen.add(trimmed);
+  }
+  return [...seen];
+}
+
+/**
+ * Primary display identifier for commit-server filter pills: the commit group
+ * (commit root `ServerID`, e.g. `p4-commit-01`), falling back to the server
+ * ID and then the commit server. Using one identifier everywhere keeps the
+ * Topology, Depots & Streams, and Changelists filter pills unified.
+ */
+export function primaryCommitServerId(item: CommitServerIdentity): string {
+  for (const value of [item.commitGroup, item.serverId, item.commitServer, item.id]) {
+    const trimmed = (value ?? '').trim();
+    if (trimmed !== '') return trimmed;
+  }
+  return '';
+}
+
+/**
+ * Collects the unique, sorted primary commit-server identifiers present in a
+ * list of entities (depots, streams, changelists, ...), used to build dynamic
+ * commit-server filter options from loaded data. Empty and whitespace-only
+ * IDs are ignored so the selector never renders a blank, unlabeled pill.
+ */
+export function uniqueCommitServers<T extends CommitServerIdentity>(
   items: readonly T[],
 ): string[] {
   return [
     ...new Set(
       items
-        .map((item) => item.commitServer.trim())
+        .map(primaryCommitServerId)
         .filter((commitServer) => commitServer !== ''),
     ),
   ].sort((a, b) => a.localeCompare(b));
 }
 
 /**
- * Whether `commitServer` passes a multi-commit-server selection.
+ * Whether an entity passes a multi-commit-server selection.
  *
- * An empty selection is the `All` pill and matches every commit server;
- * otherwise the entity must belong to one of the selected servers. The
- * entity ID is trimmed so it matches the normalized pills produced by
- * `uniqueCommitServers` even when it carries stray whitespace.
+ * An empty selection is the `All` pill and matches every entity; otherwise
+ * the entity must belong to one of the selected servers. Matching considers
+ * every identity of the entity (commit group, server ID, commit server) and
+ * trims values on both sides, so pills built from commit groups also match
+ * rows keyed by server ID even with stray whitespace.
  */
 export function commitServerMatches(
-  commitServer: string,
+  item: CommitServerIdentity,
   selected: readonly string[],
 ): boolean {
-  return selected.length === 0 || selected.includes(commitServer.trim());
+  if (selected.length === 0) return true;
+  return commitServerIdentities(item).some((identity) => selected.includes(identity));
 }
 
 /** Human-readable label for every official Helix Core server/service role. */

@@ -170,6 +170,120 @@ mod tests {
         assert_eq!(eu_group["memberCount"], 3);
     }
 
+    /// Every topology server and group exposes the composite
+    /// `(commitGroup, serverId)` identity next to the back-compatible
+    /// `commitServer`/`id` fields.
+    #[tokio::test]
+    async fn topology_endpoint_exposes_composite_commit_group_identity() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/topology")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+
+        let groups = json["groups"].as_array().unwrap();
+        let mut group_ids: Vec<(String, String)> = groups
+            .iter()
+            .map(|group| {
+                (
+                    group["commitGroup"].as_str().unwrap().to_string(),
+                    group["serverId"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        group_ids.sort();
+        assert_eq!(
+            group_ids,
+            vec![
+                (
+                    "commit-eu-central".to_string(),
+                    "commit-eu-central".to_string()
+                ),
+                ("commit-us-west".to_string(), "commit-us-west".to_string()),
+            ]
+        );
+
+        // Every server carries commitGroup + serverId; downstream members of
+        // each group resolve to their commit root's ServerID.
+        let servers = json["servers"].as_array().unwrap();
+        assert_eq!(servers.len(), 11);
+        for server in servers {
+            let id = server["id"].as_str().unwrap();
+            assert_eq!(server["serverId"].as_str().unwrap(), id);
+            assert!(
+                !server["commitGroup"].as_str().unwrap().is_empty(),
+                "server {id} missing commitGroup"
+            );
+        }
+        let group_of = |id: &str| {
+            servers
+                .iter()
+                .find(|server| server["id"].as_str().unwrap() == id)
+                .unwrap_or_else(|| panic!("missing server {id}"))["commitGroup"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(group_of("edge-us-east"), "commit-us-west");
+        assert_eq!(group_of("forwarding-ap-south"), "commit-eu-central");
+    }
+
+    /// `?commitGroup=` filters list endpoints exactly like `?commitServer=`,
+    /// and the two parameters combine.
+    #[tokio::test]
+    async fn list_endpoints_support_commit_group_filter() {
+        async fn get_json(uri: &str) -> Value {
+            let res = test_app()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        let depots = get_json("/api/v1/depots?commitGroup=commit-eu-central").await;
+        let names: Vec<&str> = depots
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|depot| depot["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["//tools", "//spec", "//partner"]);
+        assert!(depots
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|depot| depot["commitGroup"] == "commit-eu-central"
+                && depot["serverId"] == "commit-eu-central"));
+
+        let streams = get_json("/api/v1/streams?commitGroup=p4-commit-02").await;
+        assert_eq!(streams.as_array().unwrap().len(), 2);
+
+        let changes = get_json("/api/v1/changes?commitGroup=commit-us-west&limit=100").await;
+        let changes = changes.as_array().unwrap();
+        assert!(!changes.is_empty());
+        assert!(changes
+            .iter()
+            .all(|change| change["commitGroup"] == "commit-us-west"));
+
+        // Combining commitServer and commitGroup keeps the union semantics.
+        let combined =
+            get_json("/api/v1/depots?commitServer=commit-eu-central&commitGroup=commit-us-west")
+                .await;
+        assert_eq!(combined.as_array().unwrap().len(), 5);
+
+        let unknown = get_json("/api/v1/depots?commitGroup=commit-nowhere").await;
+        assert_eq!(unknown.as_array().unwrap().len(), 0);
+    }
+
     #[tokio::test]
     async fn mcp_tools_list_and_call_work() {
         let list_req = Request::builder()
@@ -772,6 +886,29 @@ mod tests {
                 .len(),
             0
         );
+
+        // The `commitGroup` argument filters exactly like `commitServer`, and
+        // the two arguments combine.
+        let by_group = call(json!({ "commitGroup": "commit-eu-central" })).await;
+        assert!(by_group["error"].is_null(), "{by_group:?}");
+        let text = by_group["result"]["content"][0]["text"].as_str().unwrap();
+        let depots: Value = serde_json::from_str(text).unwrap();
+        let names: Vec<&str> = depots
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|depot| depot["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["//tools", "//spec", "//partner"]);
+
+        let combined = call(json!({
+            "commitServer": "commit-eu-central",
+            "commitGroup": "commit-us-west"
+        }))
+        .await;
+        let text = combined["result"]["content"][0]["text"].as_str().unwrap();
+        let depots: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(depots.as_array().unwrap().len(), 5);
     }
 
     #[tokio::test]
@@ -788,6 +925,15 @@ mod tests {
             (
                 "p4_list_changes",
                 json!({ "depot": "game", "commitServer": null }),
+            ),
+            ("p4_list_depots", json!({ "commitGroup": 123 })),
+            (
+                "p4_list_streams",
+                json!({ "depot": "game", "commitGroup": ["commit-a"] }),
+            ),
+            (
+                "p4_list_changes",
+                json!({ "limit": 5, "commitGroup": true }),
             ),
         ] {
             let req = Request::builder()
@@ -892,6 +1038,10 @@ mod tests {
             assert!(
                 tool["inputSchema"]["properties"]["commitServer"].is_object(),
                 "{name} must advertise the commitServer filter"
+            );
+            assert!(
+                tool["inputSchema"]["properties"]["commitGroup"].is_object(),
+                "{name} must advertise the commitGroup filter"
             );
         }
     }
