@@ -138,8 +138,10 @@ mod tests {
         let json: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["status"], "ok");
         assert_eq!(json["provider"], "mock");
-        // Health exposes the active cache backend and per-endpoint TTLs.
+        // Health exposes the active cache backend, degraded state, and
+        // per-endpoint TTLs.
         assert_eq!(json["cache"]["backend"], "moka");
+        assert_eq!(json["cache"]["degraded"], false);
         assert_eq!(json["cache"]["ttls"]["topologySecs"], 30);
         assert_eq!(json["cache"]["ttls"]["depotsSecs"], 60);
         assert_eq!(json["cache"]["ttls"]["streamsSecs"], 30);

@@ -48,8 +48,12 @@ fn parse_refresh(raw: Option<&String>) -> bool {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CacheStatusResponse {
-    /// Active cache backend: `valkey` or `moka`.
+    /// Backend that is actually serving requests: `valkey` or `moka`.
+    /// While the Valkey backend is degraded this reports `moka`.
     pub backend: &'static str,
+    /// `true` while the configured backend is failing and the in-process
+    /// moka fallback serves requests.
+    pub degraded: bool,
     /// Per-endpoint TTLs in seconds (0 disables caching for that endpoint).
     pub ttls: CacheTtlResponse,
 }
@@ -76,6 +80,7 @@ fn cache_status(client: &CachedP4Client) -> CacheStatusResponse {
     let ttls = client.cache_ttls();
     CacheStatusResponse {
         backend: client.cache_backend_name(),
+        degraded: client.cache_degraded(),
         ttls: CacheTtlResponse {
             topology_secs: ttls.topology.as_secs(),
             depots_secs: ttls.depots.as_secs(),

@@ -8,9 +8,10 @@
 //!   ([`MokaStore`]) with request coalescing: concurrent identical requests
 //!   trigger only one `p4` command (thundering-herd protection).
 //! - **`valkey`** — async Valkey/Redis backend ([`ValkeyStore`], `redis` crate
-//!   with `tokio-comp`) reading `VALKEY_URL`. When Valkey is unreachable at
-//!   startup or fails at runtime, p4hub logs a clear warning and gracefully
-//!   degrades to the in-process `moka` fallback instead of crashing.
+//!   with `tokio-comp` + `connection-manager`) reading `VALKEY_URL`. When
+//!   Valkey is unreachable at startup or fails at runtime, p4hub logs a clear
+//!   warning and gracefully degrades to the in-process `moka` fallback
+//!   instead of crashing.
 //!
 //! Per-endpoint TTLs are configurable via `P4HUB_CACHE_TTL_*_SECS` env vars
 //! (see [`CacheTtls`]). A TTL of `0` disables caching for that endpoint.
@@ -27,9 +28,9 @@ use std::{
 };
 
 use async_trait::async_trait;
-use redis::aio::MultiplexedConnection;
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use serde::{de::DeserializeOwned, Serialize};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::Mutex;
 use tracing::warn;
 
 use super::{Changelist, Depot, P4Client, P4Error, Stream, TopologySnapshot};
@@ -100,6 +101,45 @@ fn env_duration(var: &str, default_secs: u64) -> Duration {
         .unwrap_or_else(|| Duration::from_secs(default_secs))
 }
 
+/// Treats empty or whitespace-only URLs as unset (e.g. `VALKEY_URL=` in
+/// `.env.schema` must not select the Valkey backend).
+fn normalized_url(url: Option<&str>) -> Option<&str> {
+    url.map(str::trim).filter(|url| !url.is_empty())
+}
+
+/// Redacts any userinfo (credentials) from a Redis URL before it reaches logs
+/// or error messages, e.g. `redis://:password@host:6379` becomes
+/// `redis://<redacted>@host:6379`. Never log raw `VALKEY_URL` values.
+fn redact_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let authority_start = scheme_end + 3;
+    let authority_end = url[authority_start..]
+        .find(['/', '?', '#'])
+        .map(|offset| authority_start + offset)
+        .unwrap_or(url.len());
+    let authority = &url[authority_start..authority_end];
+    match authority.rfind('@') {
+        Some(at) => format!(
+            "{}://<redacted>@{}{}",
+            &url[..scheme_end],
+            &authority[at + 1..],
+            &url[authority_end..]
+        ),
+        None => url.to_string(),
+    }
+}
+
+/// Replaces every occurrence of `url` inside `text` with its redacted form,
+/// so error strings echoing the connection URL never leak credentials.
+fn redact_urls_in(text: &str, url: &str) -> String {
+    if url.is_empty() {
+        return text.to_string();
+    }
+    text.replace(url, &redact_url(url))
+}
+
 /// Cache backend selection, resolved from `P4HUB_CACHE_BACKEND` + `VALKEY_URL`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheBackend {
@@ -127,7 +167,10 @@ impl CacheBackend {
     ///   (with a warning) when `VALKEY_URL` is not configured.
     /// - Unset or unrecognized values auto-select: Valkey when `VALKEY_URL` is
     ///   configured, otherwise moka.
+    ///
+    /// Empty or whitespace-only `VALKEY_URL` values count as unset.
     pub fn resolve(explicit: Option<&str>, valkey_url: Option<&str>) -> Self {
+        let valkey_url = normalized_url(valkey_url);
         match explicit
             .map(str::trim)
             .map(str::to_ascii_lowercase)
@@ -174,8 +217,16 @@ pub type CacheLoadFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, P4Err
 /// A cache backend keyed by string with per-entry TTLs.
 #[async_trait]
 pub trait CacheStore: Send + Sync {
-    /// Stable backend identifier (`valkey` | `moka`).
+    /// Stable backend identifier (`valkey` | `moka`). Implementations behind
+    /// a graceful degradation fallback report the backend that is *actually
+    /// serving* requests (see [`CacheStore::degraded`]).
     fn backend_name(&self) -> &'static str;
+
+    /// `true` while the configured backend is failing and the in-process
+    /// fallback is serving requests.
+    fn degraded(&self) -> bool {
+        false
+    }
 
     /// Returns the cached payload for `key`, or computes it with `load` on a
     /// miss (storing the result under `key` with TTL `ttl`). Implementations
@@ -192,6 +243,16 @@ pub trait CacheStore: Send + Sync {
     async fn set(&self, key: String, value: Vec<u8>, ttl: Duration);
 }
 
+/// One moka cache instance per distinct TTL (moka applies its expiry policy
+/// per cache). Keyed by the [`Duration`] itself so distinct TTLs never
+/// collapse onto one another through integer truncation.
+type MokaCaches = Mutex<HashMap<Duration, Arc<moka::future::Cache<String, Vec<u8>>>>>;
+
+/// Upper bound on entries kept per TTL bucket. Query parameters are embedded
+/// in cache keys, so this bound keeps in-process memory from growing without
+/// limit over the TTL window (moka evicts least-recently-used entries first).
+const MOKA_MAX_ENTRIES: u64 = 10_000;
+
 /// In-process async TTL cache backed by [`moka`](https://docs.rs/moka).
 ///
 /// Entries expire after the per-endpoint TTL. Concurrent `get_or_load` calls
@@ -199,10 +260,6 @@ pub trait CacheStore: Send + Sync {
 /// `try_get_with`, protecting expensive `p4 -ztag` fan-outs from thundering
 /// herds. Each distinct TTL gets its own moka cache instance (moka applies
 /// its expiry policy per cache).
-/// One moka cache instance per distinct TTL (moka applies its expiry policy
-/// per cache), keyed by TTL in milliseconds.
-type MokaCaches = Mutex<HashMap<u64, Arc<moka::future::Cache<String, Vec<u8>>>>>;
-
 #[derive(Debug)]
 pub struct MokaStore {
     caches: MokaCaches,
@@ -216,16 +273,19 @@ impl MokaStore {
     }
 
     async fn cache_for(&self, ttl: Duration) -> Arc<moka::future::Cache<String, Vec<u8>>> {
-        let millis = ttl.as_millis() as u64;
         let mut caches = self.caches.lock().await;
-        Arc::clone(
-            caches.entry(millis).or_insert_with(|| {
-                Arc::new(moka::future::Cache::builder().time_to_live(ttl).build())
-            }),
-        )
+        Arc::clone(caches.entry(ttl).or_insert_with(|| {
+            Arc::new(
+                moka::future::Cache::builder()
+                    .time_to_live(ttl)
+                    .max_capacity(MOKA_MAX_ENTRIES)
+                    .build(),
+            )
+        }))
     }
 
     /// Reads a previously stored payload without invoking any loader.
+    #[cfg(test)]
     pub async fn get(&self, key: &str, ttl: Duration) -> Option<Vec<u8>> {
         self.cache_for(ttl).await.get(key).await
     }
@@ -250,16 +310,27 @@ impl CacheStore for MokaStore {
         mut load: CacheLoadFuture<'_>,
     ) -> Result<(CacheOutcome, Vec<u8>), P4Error> {
         let cache = self.cache_for(ttl).await;
-        if let Some(value) = cache.get(&key).await {
-            return Ok((CacheOutcome::Hit, value));
-        }
         // `try_get_with` coalesces concurrent initializations for the same
-        // key: only one loader future runs, waiters reuse its value.
+        // key: only one loader future runs, waiters reuse its value — and an
+        // already-cached key never invokes the loader at all. Tracking
+        // whether the loader actually ran lets coalesced waiters report
+        // `Hit` instead of misreporting `Miss`.
+        let mut loaded = false;
         let value = cache
-            .try_get_with(key, async { load.as_mut().await })
+            .try_get_with(key, async {
+                loaded = true;
+                load.as_mut().await
+            })
             .await
             .map_err(|err| (*err).clone())?;
-        Ok((CacheOutcome::Miss, value))
+        Ok((
+            if loaded {
+                CacheOutcome::Miss
+            } else {
+                CacheOutcome::Hit
+            },
+            value,
+        ))
     }
 
     async fn set(&self, key: String, value: Vec<u8>, ttl: Duration) {
@@ -275,19 +346,28 @@ enum ValkeyStatus<T> {
     Down,
 }
 
-/// Connection timeout applied when establishing the Valkey connection at
-/// startup, so an unreachable Valkey never blocks p4hub boot.
+/// Timeout applied when establishing the Valkey connection at startup, so an
+/// unreachable Valkey never blocks p4hub boot.
 const VALKEY_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Bound on a single runtime Valkey `GET`/`SET` round-trip, so a
+/// blackholed/unresponsive server degrades to the moka fallback instead of
+/// stalling requests indefinitely.
+const VALKEY_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Shared Valkey/Redis cache backend with graceful in-process degradation.
 ///
 /// If Valkey is unreachable at startup, [`ValkeyStore::try_connect`] fails and
-/// [`build_cache_store`] falls back to [`MokaStore`]. If Valkey fails at
-/// runtime (connection drop, command error), p4hub logs a warning once per
-/// degradation transition and serves from an internal `moka` fallback instead
-/// of crashing; healthy Valkey responses clear the degraded state again.
+/// [`build_cache_store`] falls back to [`MokaStore`]. The connection uses
+/// `redis::aio::ConnectionManager`, which is `Clone` (concurrent commands are
+/// never serialized), lock-free, and reconnects automatically after TCP drops
+/// or Valkey restarts — so [`ValkeyStore::degraded`] recovers by itself once
+/// Valkey is reachable again. While commands fail, p4hub logs a warning once
+/// per degradation transition and serves from an internal `moka` fallback
+/// instead of crashing; [`ValkeyStore::backend_name`] then honestly reports
+/// `moka` as the serving backend.
 pub struct ValkeyStore {
-    conn: OnceCell<Mutex<MultiplexedConnection>>,
+    conn: ConnectionManager,
     fallback: MokaStore,
     /// True while Valkey commands are failing and the moka fallback serves.
     degraded: AtomicBool,
@@ -296,23 +376,39 @@ pub struct ValkeyStore {
 impl ValkeyStore {
     /// Establishes the Valkey connection, failing (with a clear warning at the
     /// call site) when the server is unreachable within
-    /// [`VALKEY_CONNECT_TIMEOUT`].
+    /// [`VALKEY_CONNECT_TIMEOUT`]. Runtime commands are bounded by
+    /// [`VALKEY_COMMAND_TIMEOUT`]; errors never embed raw credentials from
+    /// `url`.
     pub async fn try_connect(url: &str) -> Result<Self, String> {
-        let client = redis::Client::open(url).map_err(|err| err.to_string())?;
+        let redacted = redact_url(url);
+        let client = redis::Client::open(url).map_err(|err| {
+            format!(
+                "invalid VALKEY_URL ({redacted}): {}",
+                redact_urls_in(&err.to_string(), url)
+            )
+        })?;
+        let config = ConnectionManagerConfig::new()
+            .set_connection_timeout(Some(VALKEY_CONNECT_TIMEOUT))
+            .set_response_timeout(Some(VALKEY_COMMAND_TIMEOUT));
         let conn = tokio::time::timeout(
-            VALKEY_CONNECT_TIMEOUT,
-            client.get_multiplexed_async_connection(),
+            VALKEY_CONNECT_TIMEOUT + Duration::from_secs(1),
+            ConnectionManager::new_with_config(client, config),
         )
         .await
         .map_err(|_| {
             format!(
-                "connection to {url} timed out after {}s",
-                VALKEY_CONNECT_TIMEOUT.as_secs()
+                "connection to {redacted} timed out after {}s",
+                (VALKEY_CONNECT_TIMEOUT + Duration::from_secs(1)).as_secs()
             )
         })?
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| {
+            format!(
+                "connection to {redacted} failed: {}",
+                redact_urls_in(&err.to_string(), url)
+            )
+        })?;
         Ok(Self {
-            conn: OnceCell::from(Mutex::new(conn)),
+            conn,
             fallback: MokaStore::new(),
             degraded: AtomicBool::new(false),
         })
@@ -335,53 +431,78 @@ impl ValkeyStore {
     }
 
     async fn valkey_get(&self, key: &str) -> ValkeyStatus<Vec<u8>> {
-        let Some(conn) = self.conn.get() else {
-            self.mark_degraded("valkey connection unavailable");
-            return ValkeyStatus::Down;
-        };
-        let mut conn = conn.lock().await;
-        match redis::cmd("GET")
-            .arg(key)
-            .query_async::<Option<Vec<u8>>>(&mut *conn)
-            .await
+        // ConnectionManager is Clone and lock-free: clone it per command so
+        // concurrent GETs/SETs never serialize (AGENTS.md Parallelize-First).
+        let mut conn = self.conn.clone();
+        match tokio::time::timeout(
+            VALKEY_COMMAND_TIMEOUT,
+            redis::cmd("GET")
+                .arg(key)
+                .query_async::<Option<Vec<u8>>>(&mut conn),
+        )
+        .await
         {
-            Ok(value) => ValkeyStatus::Ok(value),
-            Err(err) => {
+            Ok(Ok(value)) => ValkeyStatus::Ok(value),
+            Ok(Err(err)) => {
                 self.mark_degraded(&format!("valkey GET {key:?} failed: {err}"));
+                ValkeyStatus::Down
+            }
+            Err(_) => {
+                self.mark_degraded(&format!(
+                    "valkey GET {key:?} timed out after {}s",
+                    VALKEY_COMMAND_TIMEOUT.as_secs()
+                ));
                 ValkeyStatus::Down
             }
         }
     }
 
     async fn valkey_set(&self, key: &str, value: &[u8], ttl: Duration) -> Result<(), String> {
-        let Some(conn) = self.conn.get() else {
-            return Err("valkey connection unavailable".to_string());
-        };
-        let mut conn = conn.lock().await;
+        let mut conn = self.conn.clone();
         // Valkey requires EX >= 1; sub-second TTLs round up to one second.
         let expire_secs = ttl.as_secs().max(1);
-        redis::cmd("SET")
-            .arg(key)
-            .arg(value)
-            .arg("EX")
-            .arg(expire_secs)
-            .query_async::<()>(&mut *conn)
-            .await
-            .map_err(|err| err.to_string())
+        match tokio::time::timeout(
+            VALKEY_COMMAND_TIMEOUT,
+            redis::cmd("SET")
+                .arg(key)
+                .arg(value)
+                .arg("EX")
+                .arg(expire_secs)
+                .query_async::<()>(&mut conn),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(_) => Err(format!(
+                "valkey SET {key:?} timed out after {}s",
+                VALKEY_COMMAND_TIMEOUT.as_secs()
+            )),
+        }
     }
 }
 
 #[async_trait]
 impl CacheStore for ValkeyStore {
+    /// Reports the backend that is *actually serving*: `valkey` while healthy,
+    /// `moka` while degraded so `X-Cache-Backend` never misreports.
     fn backend_name(&self) -> &'static str {
-        CacheBackend::Valkey.as_str()
+        if self.degraded.load(Ordering::SeqCst) {
+            CacheBackend::Moka.as_str()
+        } else {
+            CacheBackend::Valkey.as_str()
+        }
+    }
+
+    fn degraded(&self) -> bool {
+        self.degraded.load(Ordering::SeqCst)
     }
 
     async fn get_or_load(
         &self,
         key: String,
         ttl: Duration,
-        mut load: CacheLoadFuture<'_>,
+        load: CacheLoadFuture<'_>,
     ) -> Result<(CacheOutcome, Vec<u8>), P4Error> {
         match self.valkey_get(&key).await {
             ValkeyStatus::Ok(Some(value)) => {
@@ -390,21 +511,24 @@ impl CacheStore for ValkeyStore {
             }
             ValkeyStatus::Ok(None) => {
                 self.mark_healthy();
-                let value = load.as_mut().await?;
-                if let Err(err) = self.valkey_set(&key, &value, ttl).await {
-                    warn!(error = %err, "failed to store {key:?} in valkey");
+                // Coalesce concurrent misses through the in-process fallback
+                // (thundering-herd protection on the default backend), then
+                // persist the recomputed payload into Valkey.
+                let (outcome, value) = self.fallback.get_or_load(key.clone(), ttl, load).await?;
+                if outcome == CacheOutcome::Miss {
+                    if let Err(err) = self.valkey_set(&key, &value, ttl).await {
+                        // The value already lives in the moka fallback; just
+                        // flag the degradation so health/headers reflect it.
+                        self.mark_degraded(&err);
+                    }
                 }
-                return Ok((CacheOutcome::Miss, value));
+                return Ok((outcome, value));
             }
             ValkeyStatus::Down => {
-                // Graceful degradation: serve from the in-process moka
-                // fallback so p4hub keeps caching without Valkey.
-                if let Some(value) = self.fallback.get(&key, ttl).await {
-                    return Ok((CacheOutcome::Hit, value));
-                }
-                let value = load.as_mut().await?;
-                self.fallback.set(key, value.clone(), ttl).await;
-                return Ok((CacheOutcome::Miss, value));
+                // Graceful degradation: delegate to the moka fallback so
+                // request coalescing is preserved while ConnectionManager
+                // reconnects in the background.
+                self.fallback.get_or_load(key, ttl, load).await
             }
         }
     }
@@ -424,16 +548,19 @@ impl CacheStore for ValkeyStore {
 ///    [`MokaStore`].
 /// 2. Valkey selected → attempt [`ValkeyStore::try_connect`]; on failure log a
 ///    clear warning and fall back to [`MokaStore`] (never crash p4hub).
+///
+/// An empty or whitespace-only `VALKEY_URL` counts as unset and falls back to
+/// [`MokaStore`] without panicking.
 pub async fn build_cache_store(
     backend: CacheBackend,
     valkey_url: Option<&str>,
 ) -> Arc<dyn CacheStore> {
+    let url = normalized_url(valkey_url);
     match backend {
-        CacheBackend::Valkey => {
-            let url = valkey_url.expect("valkey backend requires VALKEY_URL");
-            match ValkeyStore::try_connect(url).await {
+        CacheBackend::Valkey => match url {
+            Some(url) => match ValkeyStore::try_connect(url).await {
                 Ok(store) => {
-                    tracing::info!("cache backend: valkey ({url})");
+                    tracing::info!("cache backend: valkey ({})", redact_url(url));
                     Arc::new(store)
                 }
                 Err(err) => {
@@ -444,8 +571,15 @@ pub async fn build_cache_store(
                     );
                     Arc::new(MokaStore::new())
                 }
+            },
+            None => {
+                warn!(
+                    "P4HUB_CACHE_BACKEND=valkey but VALKEY_URL is unset or empty; \
+                     falling back to the in-process moka cache"
+                );
+                Arc::new(MokaStore::new())
             }
-        }
+        },
         CacheBackend::Moka => {
             tracing::info!("cache backend: moka (in-process)");
             Arc::new(MokaStore::new())
@@ -455,10 +589,13 @@ pub async fn build_cache_store(
 
 /// Caching decorator around any [`P4Client`].
 ///
-/// Every read is keyed by endpoint + normalized filters so different commit
-/// server / depot / limit combinations never collide. `?refresh=true` bypass
-/// reads (outcome [`CacheOutcome::Bypass`]) while still refreshing the stored
-/// entry, and a zero TTL disables caching for that endpoint.
+/// Every read is keyed by endpoint + JSON-encoded normalized filters (so no
+/// parameter value — including `None` vs `Some("")` and values containing
+/// delimiters — can collide) so different commit server / depot / limit
+/// combinations never collide. `?refresh=true` bypass reads
+/// (outcome [`CacheOutcome::Bypass`]) while still refreshing the stored
+/// entry, and a zero TTL disables caching for that endpoint (reads *and*
+/// writes).
 pub struct CachedP4Client {
     inner: Arc<dyn P4Client>,
     store: Arc<dyn CacheStore>,
@@ -471,8 +608,16 @@ impl CachedP4Client {
     }
 
     /// Stable backend identifier (`valkey` | `moka`) for headers and health.
+    /// While a Valkey store is degraded this reports `moka`, the backend
+    /// actually serving requests.
     pub fn cache_backend_name(&self) -> &'static str {
         self.store.backend_name()
+    }
+
+    /// `true` while the configured backend is degraded and the in-process
+    /// fallback serves requests (surfaced via `/api/v1/health`).
+    pub fn cache_degraded(&self) -> bool {
+        self.store.degraded()
     }
 
     /// Configured per-endpoint TTLs.
@@ -482,6 +627,13 @@ impl CachedP4Client {
 
     fn cache_key(&self, endpoint: &str, params: &str) -> String {
         format!("p4hub:{}:{endpoint}:{params}", self.inner.provider_name())
+    }
+
+    /// JSON-encodes filter parameters into a cache-key fragment. JSON
+    /// escaping guarantees distinct parameter tuples (including `None` vs
+    /// `Some("")` and values containing `|` or `:`) never collide.
+    fn json_params<T: Serialize>(params: &T) -> String {
+        serde_json::to_string(params).unwrap_or_default()
     }
 
     /// Runs `load` through the cache, deserializing the typed result.
@@ -495,9 +647,20 @@ impl CachedP4Client {
     ) -> Result<(T, CacheOutcome), P4Error>
     where
         T: Serialize + DeserializeOwned + Send,
-        F: FnOnce() -> Fut + Send,
+        F: Fn() -> Fut + Clone + Send,
         Fut: Future<Output = Result<T, P4Error>> + Send,
     {
+        if ttl.is_zero() {
+            // Caching disabled for this endpoint: never read or write the
+            // cache, not even for `?refresh=true`.
+            let outcome = if refresh {
+                CacheOutcome::Bypass
+            } else {
+                CacheOutcome::Miss
+            };
+            return Ok((load().await?, outcome));
+        }
+
         let key = self.cache_key(endpoint, params);
 
         if refresh {
@@ -510,23 +673,32 @@ impl CachedP4Client {
             return Ok((value, CacheOutcome::Bypass));
         }
 
-        if ttl.is_zero() {
-            // Caching disabled for this endpoint.
-            return Ok((load().await?, CacheOutcome::Miss));
+        let load_boxed: CacheLoadFuture<'_> = {
+            let load = load.clone();
+            Box::pin(async move {
+                let value = load().await?;
+                serde_json::to_vec(&value).map_err(|err| P4Error::ParseError(err.to_string()))
+            })
+        };
+        let (outcome, bytes) = self.store.get_or_load(key.clone(), ttl, load_boxed).await?;
+        match serde_json::from_slice::<T>(&bytes) {
+            Ok(value) => Ok((value, outcome)),
+            Err(err) => {
+                // A cached payload written by an older p4hub version (schema
+                // drift) must not 502 for the whole TTL: treat the corrupt
+                // bytes as a cache miss, recompute, and overwrite the entry.
+                tracing::warn!(
+                    endpoint,
+                    error = %err,
+                    "cached payload failed to deserialize; recomputing and refreshing the entry"
+                );
+                let value = load().await?;
+                let bytes = serde_json::to_vec(&value)
+                    .map_err(|err| P4Error::ParseError(err.to_string()))?;
+                self.store.set(key, bytes, ttl).await;
+                Ok((value, CacheOutcome::Miss))
+            }
         }
-
-        let load_boxed: CacheLoadFuture<'_> = Box::pin(async move {
-            let value = load().await?;
-            serde_json::to_vec(&value).map_err(|err| P4Error::ParseError(err.to_string()))
-        });
-        let (outcome, bytes) = self.store.get_or_load(key, ttl, load_boxed).await?;
-        let value: T =
-            serde_json::from_slice(&bytes).map_err(|err| P4Error::ParseError(err.to_string()))?;
-        Ok((value, outcome))
-    }
-
-    fn join_servers(servers: Option<&[String]>) -> String {
-        servers.map(|servers| servers.join(",")).unwrap_or_default()
     }
 
     pub async fn get_topology_cached(
@@ -544,8 +716,8 @@ impl CachedP4Client {
         commit_servers: Option<&[String]>,
         refresh: bool,
     ) -> Result<(Vec<Depot>, CacheOutcome), P4Error> {
-        let params = Self::join_servers(commit_servers);
-        let servers = commit_servers.map(<[String]>::to_vec);
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
         self.cached("depots", &params, self.ttls.depots, refresh, move || {
             let servers = servers.clone();
             async move { self.inner.list_depots(servers.as_deref()).await }
@@ -559,13 +731,9 @@ impl CachedP4Client {
         commit_servers: Option<&[String]>,
         refresh: bool,
     ) -> Result<(Vec<Stream>, CacheOutcome), P4Error> {
-        let params = format!(
-            "{}|{}",
-            depot.unwrap_or(""),
-            Self::join_servers(commit_servers)
-        );
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&(depot, servers.as_deref()));
         let depot_owned = depot.map(str::to_owned);
-        let servers = commit_servers.map(<[String]>::to_vec);
         self.cached("streams", &params, self.ttls.streams, refresh, move || {
             let depot = depot_owned.clone();
             let servers = servers.clone();
@@ -585,13 +753,9 @@ impl CachedP4Client {
         commit_servers: Option<&[String]>,
         refresh: bool,
     ) -> Result<(Vec<Changelist>, CacheOutcome), P4Error> {
-        let params = format!(
-            "{limit}|{}|{}",
-            depot.unwrap_or(""),
-            Self::join_servers(commit_servers)
-        );
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&(limit, depot, servers.as_deref()));
         let depot_owned = depot.map(str::to_owned);
-        let servers = commit_servers.map(<[String]>::to_vec);
         self.cached("changes", &params, self.ttls.changes, refresh, move || {
             let depot = depot_owned.clone();
             let servers = servers.clone();
@@ -725,6 +889,21 @@ mod tests {
         Box::pin(async move { Ok(value) })
     }
 
+    /// Builds a [`ValkeyStore`] whose connection points at a dead port, so
+    /// every runtime command fails and the moka fallback must serve.
+    async fn dead_valkey_store() -> ValkeyStore {
+        let client = redis::Client::open("redis://127.0.0.1:1").unwrap();
+        let config = ConnectionManagerConfig::new()
+            .set_connection_timeout(Some(Duration::from_millis(200)))
+            .set_response_timeout(Some(Duration::from_millis(500)));
+        let conn = ConnectionManager::new_lazy_with_config(client, config).unwrap();
+        ValkeyStore {
+            conn,
+            fallback: MokaStore::new(),
+            degraded: AtomicBool::new(false),
+        }
+    }
+
     #[tokio::test]
     async fn moka_store_serves_hits_after_miss() {
         let store = MokaStore::new();
@@ -781,7 +960,9 @@ mod tests {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ttl = Duration::from_secs(30);
 
-        // Ten concurrent identical requests must trigger exactly one load.
+        // Ten concurrent identical requests must trigger exactly one load,
+        // with exactly one request reporting MISS and the coalesced waiters
+        // reporting HIT.
         let tasks: Vec<_> = (0..10)
             .map(|_| {
                 let store = Arc::clone(&store);
@@ -799,12 +980,16 @@ mod tests {
             .collect();
 
         let mut values = Vec::new();
+        let mut misses = 0;
         for task in tasks {
             let (outcome, value) = task.await.unwrap().unwrap();
-            assert!(matches!(outcome, CacheOutcome::Hit | CacheOutcome::Miss));
+            if outcome == CacheOutcome::Miss {
+                misses += 1;
+            }
             values.push(value);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(misses, 1, "only the loader reports MISS");
         assert!(values.iter().all(|value| value == b"coalesced"));
 
         // Subsequent requests are served from the cache.
@@ -837,6 +1022,13 @@ mod tests {
             CacheBackend::resolve(Some("valkey"), None),
             CacheBackend::Moka
         );
+        // Empty / whitespace-only VALKEY_URL (e.g. `VALKEY_URL=` from
+        // .env.schema) counts as unset.
+        assert_eq!(CacheBackend::resolve(None, Some("")), CacheBackend::Moka);
+        assert_eq!(
+            CacheBackend::resolve(Some("valkey"), Some("   ")),
+            CacheBackend::Moka
+        );
         // Unknown values fall back to auto-selection.
         assert_eq!(
             CacheBackend::resolve(Some("memcached"), None),
@@ -846,6 +1038,24 @@ mod tests {
             CacheBackend::resolve(Some("VALKEY"), Some("redis://x")),
             CacheBackend::Valkey
         );
+    }
+
+    #[tokio::test]
+    async fn redact_url_strips_credentials() {
+        assert_eq!(
+            redact_url("redis://:password@valkey:6379"),
+            "redis://<redacted>@valkey:6379"
+        );
+        assert_eq!(
+            redact_url("rediss://user:pass@valkey:6379/0"),
+            "rediss://<redacted>@valkey:6379/0"
+        );
+        assert_eq!(redact_url("redis://valkey:6379"), "redis://valkey:6379");
+        assert!(redact_urls_in(
+            "connect redis://:pw@host:6379 failed",
+            "redis://:pw@host:6379"
+        )
+        .contains("<redacted>"));
     }
 
     #[tokio::test]
@@ -861,18 +1071,21 @@ mod tests {
         // The moka-only path is selected without any URL.
         let store = build_cache_store(CacheBackend::Moka, None).await;
         assert_eq!(store.backend_name(), "moka");
+
+        // An empty/whitespace VALKEY_URL falls back to moka without panicking.
+        let store = build_cache_store(CacheBackend::Valkey, Some("")).await;
+        assert_eq!(store.backend_name(), "moka");
+        let store = build_cache_store(CacheBackend::Valkey, Some("  ")).await;
+        assert_eq!(store.backend_name(), "moka");
     }
 
     #[tokio::test]
     async fn valkey_store_degrades_to_moka_on_command_failure() {
-        // A store whose connection was never established serves everything
-        // through the internal moka fallback without panicking.
-        let store = ValkeyStore {
-            conn: OnceCell::new(),
-            fallback: MokaStore::new(),
-            degraded: AtomicBool::new(false),
-        };
+        // A store whose Valkey endpoint is dead serves everything through
+        // the internal moka fallback without panicking.
+        let store = dead_valkey_store().await;
         assert_eq!(store.backend_name(), "valkey");
+        assert!(!store.degraded());
 
         let ttl = Duration::from_secs(30);
         let (outcome, value) = store
@@ -881,9 +1094,13 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
         assert_eq!(value, b"v");
-        assert!(store.degraded.load(Ordering::SeqCst));
+        assert!(store.degraded());
+        // A degraded store reports the backend that actually serves
+        // requests, so headers/health never misreport `valkey`.
+        assert_eq!(store.backend_name(), "moka");
 
-        // The fallback cache serves the next identical request.
+        // The fallback cache serves the next identical request (with
+        // coalescing preserved), and it is reported as a hit.
         let (outcome, value) = store
             .get_or_load("k".into(), ttl, load_value(b"ignored".to_vec()))
             .await
@@ -958,6 +1175,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_client_distinguishes_absent_and_empty_depot_filters() {
+        // `depot: None` and `depot: Some("")` are different cache keys (the
+        // JSON-encoded key never conflates them, and values containing `|`
+        // cannot collide across fields).
+        let inner = Arc::new(CountingP4Client::new(Duration::ZERO));
+        let client = CachedP4Client::new(
+            inner.clone(),
+            Arc::new(MokaStore::new()),
+            CacheTtls::default(),
+        );
+
+        let (_, outcome) = client
+            .list_streams_cached(Some(""), None, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        let (_, outcome) = client.list_streams_cached(None, None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 2);
+
+        // Each key is stable on repetition.
+        let (_, outcome) = client
+            .list_streams_cached(Some(""), None, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        let (_, outcome) = client.list_streams_cached(None, None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 2);
+
+        // A `|` inside a filter value cannot collide with another field.
+        let (_, outcome) = client
+            .list_changes_cached(1, Some("a|b"), None, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        let (_, outcome) = client
+            .list_changes_cached(1, None, Some(&["b".to_string()]), false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 4);
+    }
+
+    #[tokio::test]
     async fn cached_client_zero_ttl_disables_caching() {
         let inner = Arc::new(CountingP4Client::new(Duration::ZERO));
         let ttls = CacheTtls {
@@ -971,6 +1233,54 @@ mod tests {
             assert_eq!(outcome, CacheOutcome::Miss);
         }
         assert_eq!(inner.calls(), 3);
+    }
+
+    #[tokio::test]
+    async fn cached_client_zero_ttl_refresh_does_not_write_cache() {
+        // With caching disabled (TTL 0), `?refresh=true` must bypass reads
+        // *and* never write to the backend (no `EX 1` round-trips).
+        let inner = Arc::new(CountingP4Client::new(Duration::ZERO));
+        let ttls = CacheTtls {
+            topology: Duration::ZERO,
+            ..CacheTtls::default()
+        };
+        let client = CachedP4Client::new(inner.clone(), Arc::new(MokaStore::new()), ttls);
+
+        let (_, outcome) = client.get_topology_cached(true).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Bypass);
+        assert_eq!(inner.calls(), 1);
+
+        // Nothing was stored: a regular request still recomputes.
+        let (_, outcome) = client.get_topology_cached(false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn cached_client_treats_corrupt_payload_as_miss() {
+        // Simulate a payload written by an older p4hub version (schema
+        // drift): corrupt cached bytes must not 502 for the whole TTL.
+        let store = Arc::new(MokaStore::new());
+        let inner = Arc::new(CountingP4Client::new(Duration::ZERO));
+        let client = CachedP4Client::new(inner.clone(), store.clone(), CacheTtls::default());
+        let key = client.cache_key("topology", "");
+        store
+            .set(
+                key,
+                b"{\"not\":\"the current schema\"}".to_vec(),
+                Duration::from_secs(30),
+            )
+            .await;
+
+        let (snapshot, outcome) = client.get_topology_cached(false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(snapshot.summary.total_servers, 0);
+        assert_eq!(inner.calls(), 1);
+
+        // The refreshed entry is now a valid hit.
+        let (_, outcome) = client.get_topology_cached(false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 1);
     }
 
     #[test]

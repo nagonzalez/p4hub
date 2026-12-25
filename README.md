@@ -47,7 +47,7 @@ docker build --build-arg P4_RUNTIME=runtime-p4 -t p4hub:latest .
 
 ### Query caching (Valkey default, in-process moka fallback)
 
-Expensive `p4 -ztag` queries across multiple commit servers are cached to keep the UI and MCP surface responsive. `docker compose up` starts a lightweight **Valkey** service (`valkey:8-alpine`) and wires p4hub to it (`P4HUB_CACHE_BACKEND=valkey`, `VALKEY_URL=redis://valkey:6379`). Cached endpoints respond with:
+Expensive `p4 -ztag` queries across multiple commit servers are cached to keep the UI and MCP surface responsive. `docker compose up` starts a lightweight **Valkey** service (`valkey/valkey:8-alpine`, running ephemeral with `--save "" --appendonly no`) and wires p4hub to it (`P4HUB_CACHE_BACKEND=valkey`, `VALKEY_URL=redis://valkey:6379`). Cached endpoints respond with:
 
 - `X-Cache: HIT | MISS | BYPASS` — `BYPASS` when the request carries `?refresh=true` (which skips the cached read but still refreshes the stored entry).
 - `X-Cache-Backend: valkey | moka` — the backend that served the request.
@@ -68,6 +68,10 @@ Tunable per-endpoint TTLs (seconds; `0` disables caching for that endpoint):
 ```bash
 # .env next to docker-compose.yml
 P4HUB_CACHE_BACKEND=moka
+
+# docker-compose.yml wires p4hub to the valkey service via `depends_on`, so
+# start p4hub without it:
+docker compose up --no-deps p4hub
 ```
 
 The `moka` backend is a full drop-in: same TTLs, same `X-Cache` headers (`X-Cache-Backend: moka`), and it coalesces concurrent identical requests so a thundering herd of UI/MCP polls triggers only one `p4` command per cache key. If Valkey is ever unreachable (at startup or at runtime), p4hub logs a warning and gracefully degrades to the in-process `moka` fallback instead of crashing.
