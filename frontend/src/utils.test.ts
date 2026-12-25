@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatLag, formatRole, formatUptime, streamKind } from './utils';
+import { formatEpoch, formatLag, formatRole, formatUptime, streamKind } from './utils';
 import type { Stream } from './types';
 
 describe('formatters', () => {
@@ -16,6 +16,12 @@ describe('formatters', () => {
     expect(formatLag(2450)).toBe('2.45 s');
   });
 
+  it('formats p4 epoch timestamps as short dates', () => {
+    // Assertions stay locale/timezone-agnostic by checking the year only.
+    expect(formatEpoch(1_740_000_000)).toContain('2025');
+    expect(formatEpoch(1_163_031_536)).toContain('2006');
+  });
+
   it('formats server role labels', () => {
     expect(formatRole('commit-server')).toBe('Commit Server');
     expect(formatRole('edge-server')).toBe('Edge Server');
@@ -25,12 +31,20 @@ describe('formatters', () => {
 describe('streamKind', () => {
   const stream = (path: string): Stream => ({
     stream: path,
+    update: null,
+    access: null,
+    owner: 'team',
     name: path,
     depot: path.split('/')[2] ?? '',
-    streamType: 'unpublished',
     parent: null,
-    owner: 'team',
+    streamType: 'unpublished',
     description: '',
+    options: null,
+    firmerThanParent: null,
+    changeFlowsToParent: null,
+    changeFlowsFromParent: null,
+    baseParent: null,
+    parentView: null,
   });
 
   it('classifies conventional mainline, development, and release streams', () => {

@@ -1,7 +1,7 @@
-import { Boxes, FolderGit2, RefreshCw, Search } from 'lucide-react';
+import { Boxes, FolderGit2, Globe, RefreshCw, Search } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { Depot, Stream } from './types';
-import { streamKind, type StreamKind } from './utils';
+import { formatEpoch, streamKind, type StreamKind } from './utils';
 
 const STREAM_KIND_BADGE: Record<StreamKind, string> = {
   mainline:
@@ -30,14 +30,39 @@ function DepotCard({ depot }: { depot: Depot }) {
         {depot.map}
       </p>
 
+      {depot.specMap && (
+        <p className="mt-1 truncate font-mono text-xs text-slate-500" title={depot.specMap}>
+          spec: {depot.specMap}
+        </p>
+      )}
+
+      {depot.extra && (
+        <p
+          className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-slate-100 px-2.5 py-1 text-xs text-slate-500 dark:bg-slate-950/60 dark:text-slate-400"
+          title="Remote depot server"
+        >
+          <Globe className="h-3 w-3" />
+          <span className="font-mono">{depot.extra}</span>
+        </p>
+      )}
+
       {depot.description && (
         <p className="mt-3 text-sm text-slate-600 dark:text-slate-400">{depot.description}</p>
       )}
 
-      {depot.streamDepth !== null && (
-        <div className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-slate-100 px-3 py-1.5 text-xs text-slate-500 dark:bg-slate-950/60 dark:text-slate-400">
-          Stream depth
-          <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">{depot.streamDepth}</span>
+      {(depot.streamDepth !== null || depot.time !== null) && (
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          {depot.streamDepth !== null && (
+            <div className="inline-flex items-center gap-1.5 rounded-lg bg-slate-100 px-3 py-1.5 text-xs text-slate-500 dark:bg-slate-950/60 dark:text-slate-400">
+              Stream depth
+              <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">{depot.streamDepth}</span>
+            </div>
+          )}
+          {depot.time !== null && (
+            <span className="text-xs text-slate-400 dark:text-slate-500" title="Last modification time">
+              Updated {formatEpoch(depot.time)}
+            </span>
+          )}
         </div>
       )}
     </div>
@@ -60,6 +85,14 @@ function StreamRow({ stream }: { stream: Stream }) {
         </p>
       </div>
       <div className="flex shrink-0 items-center gap-2 text-xs">
+        {stream.update !== null && (
+          <span
+            className="hidden text-slate-400 dark:text-slate-500 md:inline"
+            title={`Updated ${formatEpoch(stream.update)}`}
+          >
+            updated {formatEpoch(stream.update)}
+          </span>
+        )}
         {stream.parent && (
           <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-slate-500 dark:bg-slate-800 dark:text-slate-400" title={`Parent: ${stream.parent}`}>
             parent: {stream.parent}
