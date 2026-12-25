@@ -19,9 +19,10 @@
 
 # Helix Core release to install. Set to "latest" to always take the newest
 # package published in the official Perforce APT repository; a specific
-# release (e.g. 2025.2) is pinned when available and falls back to the
-# latest package in the repo otherwise.
-ARG P4D_VERSION=2025.2
+# release (e.g. 2026.2) is pinned when available and falls back to the
+# latest package in the repo otherwise. Check the current release with:
+#   https://help.perforce.com/helix-core/release-notes/current/relnotes.txt
+ARG P4D_VERSION=2026.2
 
 FROM ubuntu:24.04
 

@@ -3,7 +3,7 @@
     {
       "id": "p4-commit-01",
       "port": 1666,
-      "p4dVersion": "2025.2",
+      "p4dVersion": "2026.2",
       "superUser": "bruno",
       "maxUsers": 5,
       "maxClients": 20,

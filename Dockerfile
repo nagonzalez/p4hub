@@ -2,7 +2,7 @@
 
 # Runtime stage selector:
 #   runtime    — default image; installs the official p4 CLI (Helix Core
-#                2025.2) on PATH so P4HUB_PROVIDER=cli works out of the box
+#                2026.2) on PATH so P4HUB_PROVIDER=cli works out of the box
 #   runtime-p4 — runtime plus a host p4 binary from the build context (./p4)
 #                overriding the baked-in CLI (see README.md for details)
 ARG P4_RUNTIME=runtime
@@ -47,11 +47,12 @@ FROM debian:bookworm-slim AS runtime
 
 # Official Perforce p4 CLI on PATH so P4HUB_PROVIDER=cli works without host
 # binary mounts (issue #48). Installed from the pinned official Perforce
-# package-repository .deb — the same 2025.2 release as the p4-sandbox p4d
-# server; bump P4_CLI_DEB_VERSION when the pool refreshes. Extracting the deb
-# with dpkg-deb avoids adding the Perforce apt repo/GPG key and keeps the
-# image build reproducible.
-ARG P4_CLI_DEB_VERSION=2025.2-3148719~noble
+# package-repository .deb — the same 2026.2 release as the p4-sandbox p4d
+# server; bump P4_CLI_DEB_VERSION when the pool refreshes (current release:
+# https://help.perforce.com/helix-core/release-notes/current/relnotes.txt).
+# Extracting the deb with dpkg-deb avoids adding the Perforce apt repo/GPG
+# key and keeps the image build reproducible.
+ARG P4_CLI_DEB_VERSION=2026.2-3151160~noble
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
@@ -82,7 +83,7 @@ CMD ["/usr/local/bin/p4hub-server"]
 # ---------------------------------------------------------------------------
 # Stage 4 — optional runtime-p4 override (custom p4 binary)
 #
-# The default runtime stage already installs the official p4 CLI (2025.2), so
+# The default runtime stage already installs the official p4 CLI (2026.2), so
 # P4HUB_PROVIDER=cli needs no extra build args. Use this stage only to
 # override the baked-in CLI with a specific p4 binary from the build context
 # (e.g. to run against a different p4 version):

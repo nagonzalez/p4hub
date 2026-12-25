@@ -5,7 +5,7 @@
 #   docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d --build
 #
 # Brings up:
-#   - p4-commit-01:     license-free p4d 2025.2 commit server (Perforce Sample
+#   - p4-commit-01:     license-free p4d 2026.2 commit server (Perforce Sample
 #                       Depot, port 1666, bruno as super user), built from
 #                       p4-sandbox/Dockerfile.p4d
 #   - p4-sandbox-trim:  one-shot job trimming the Sample Depot to the Helix
@@ -32,7 +32,7 @@ services:
     volumes:
       - p4-commit-01-data:/p4root
     healthcheck:
-      # p4d 2025.2 grants `super` users passwordless access, so no login is
+      # p4d 2026.2 grants `super` users passwordless access, so no login is
       # needed. start_period covers the first-boot Sample Depot restore +
       # schema upgrade; a passing check during the brief temporary-server
       # window is harmless because p4hub also waits for the trim job below.
@@ -45,7 +45,7 @@ services:
   # One-shot trim of the seeded Sample Depot down to the free-tier budgets
   # (<= 5 users, <= 20 clients, bruno kept super). The image entrypoint also
   # runs p4-sandbox/trim-sample-depot.sh, but that script currently misparses
-  # p4d 2025.2 `-ztag` output (see p4-sandbox/smoke-test.sh --trim header), so
+  # p4d `-ztag` output (see p4-sandbox/smoke-test.sh --trim header), so
   # this service re-runs the trim with corrected logic. It waits for the
   # entrypoint's ${P4ROOT}/.p4hub-initialized marker — touched only after the
   # temporary trimming p4d is stopped and just before the foreground p4d
