@@ -66,6 +66,12 @@ ALLOWED_AUTHORS = {
 WORKER_IMAGE = os.environ.get("FACTORY_WORKER_IMAGE", "p4hub-worker")
 BASALT_MODEL = os.environ.get("BASALT_MODEL", "qwen4")
 MAX_CONCURRENCY = int(os.environ.get("BASALT_MAX_CONCURRENCY", "2"))
+# Shared hard cap on concurrent local Basalt workers. Gates both issue
+# dispatch (process_issue in basalt mode) and review-fix workers
+# (apply_review_fixes) so review_open_prs() running in parallel with
+# dispatch_ready_issues() can never push total Basalt usage past
+# BASALT_MAX_CONCURRENCY (AGENTS.md: never exceed hardware/quota caps).
+BASALT_WORKER_SEMAPHORE = threading.BoundedSemaphore(max(1, MAX_CONCURRENCY))
 MAX_RETRIES = int(os.environ.get("FACTORY_MAX_RETRIES", "2"))
 WORKER_TIMEOUT_SECONDS = int(os.environ.get("FACTORY_WORKER_TIMEOUT_SECONDS", "900"))
 # Phase 4 hybrid escalation: optional shell command that hands an issue off to
@@ -152,9 +158,11 @@ REVIEW_ESCALATE_MODEL = os.environ.get(
 PR_REVIEW_STATE_FILE = Path(
     os.environ.get("FACTORY_REVIEW_STATE_FILE", "/tmp/p4hub-pr-reviews.json")
 )
-# Guards PR_REVIEW_STATE_FILE writes: review_open_prs() reviews PRs on a
-# ThreadPoolExecutor, so state mutations + persistence must be thread-safe.
-REVIEW_STATE_LOCK = threading.Lock()
+# Guards PR_REVIEW_STATE_FILE writes AND all mutations/reads of the shared
+# review state dict: review_open_prs() reviews PRs on a ThreadPoolExecutor.
+# Reentrant so a locked state-mutation block can call save_pr_review_state()
+# (which re-acquires the same lock) without deadlocking.
+REVIEW_STATE_LOCK = threading.RLock()
 PR_DIFF_MAX_CHARS = int(os.environ.get("FACTORY_PR_DIFF_MAX_CHARS", "200000"))
 
 
@@ -605,44 +613,48 @@ def process_issue(issue: dict) -> bool:
                 print(f"[#{num}] Running pi worker (attempt {attempt}/{MAX_RETRIES})...")
                 prompt = build_prompt(issue, retry_error=retry_error)
                 container_name = f"p4hub-worker-issue-{num}-a{attempt}"
-                try:
-                    worker_res = run(
-                        [
-                            "docker",
-                            "run",
-                            "--rm",
-                            "--name",
-                            container_name,
-                            "-e",
-                            "BASALT_API_KEY",
-                            "-e",
-                            "BASALT_OPENAI_BASE_URL",
-                            "-e",
-                            "CARGO_TARGET_DIR=/cargo-target",
-                            "-v",
-                            "p4hub-cargo-registry:/usr/local/cargo/registry",
-                            "-v",
-                            "p4hub-cargo-target:/cargo-target",
-                            "-v",
-                            f"{worktree}:/workspace",
-                            WORKER_IMAGE,
-                            "--offline",
-                            "--no-session",
-                            "--provider",
-                            "basalt",
-                            "--model",
-                            BASALT_MODEL,
-                            "-p",
-                            prompt,
-                        ],
-                        check=False,
-                        timeout=WORKER_TIMEOUT_SECONDS,
-                    )
-                except subprocess.TimeoutExpired:
-                    run(["docker", "rm", "-f", container_name], check=False)
-                    retry_error = f"Worker timed out after {WORKER_TIMEOUT_SECONDS}s."
-                    log(f"[#{num}] {retry_error}")
-                    continue
+                # Gate the local Basalt worker behind the shared concurrency cap
+                # so review-fix workers running in parallel never push total
+                # Basalt usage past BASALT_MAX_CONCURRENCY.
+                with BASALT_WORKER_SEMAPHORE:
+                    try:
+                        worker_res = run(
+                            [
+                                "docker",
+                                "run",
+                                "--rm",
+                                "--name",
+                                container_name,
+                                "-e",
+                                "BASALT_API_KEY",
+                                "-e",
+                                "BASALT_OPENAI_BASE_URL",
+                                "-e",
+                                "CARGO_TARGET_DIR=/cargo-target",
+                                "-v",
+                                "p4hub-cargo-registry:/usr/local/cargo/registry",
+                                "-v",
+                                "p4hub-cargo-target:/cargo-target",
+                                "-v",
+                                f"{worktree}:/workspace",
+                                WORKER_IMAGE,
+                                "--offline",
+                                "--no-session",
+                                "--provider",
+                                "basalt",
+                                "--model",
+                                BASALT_MODEL,
+                                "-p",
+                                prompt,
+                            ],
+                            check=False,
+                            timeout=WORKER_TIMEOUT_SECONDS,
+                        )
+                    except subprocess.TimeoutExpired:
+                        run(["docker", "rm", "-f", container_name], check=False)
+                        retry_error = f"Worker timed out after {WORKER_TIMEOUT_SECONDS}s."
+                        log(f"[#{num}] {retry_error}")
+                        continue
                 last_summary = (worker_res.stdout or "").strip()
                 if worker_res.returncode != 0:
                     retry_error = (worker_res.stderr or worker_res.stdout or "Worker exited non-zero").strip()
@@ -1225,13 +1237,30 @@ def load_pr_review_state() -> dict:
 
 
 def save_pr_review_state(state: dict) -> None:
-    """Persist review state under REVIEW_STATE_LOCK with a deep-copied
-    snapshot, so concurrent review threads can never interleave a partial or
-    corrupted write of the state file."""
-    with REVIEW_STATE_LOCK:
-        snapshot = copy.deepcopy(state)
+    """Persist review state thread-safely under REVIEW_STATE_LOCK: deep-copy,
+    JSON-serialize, and atomically replace the state file (temp file in the
+    state file's parent dir + os.replace) ALL inside the lock, so concurrent
+    review threads can never interleave partial writes or overwrite a newer
+    snapshot with a stale one."""
     try:
-        PR_REVIEW_STATE_FILE.write_text(json.dumps(snapshot, indent=2) + "\n")
+        with REVIEW_STATE_LOCK:
+            snapshot = copy.deepcopy(state)
+            payload = json.dumps(snapshot, indent=2) + "\n"
+            PR_REVIEW_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(PR_REVIEW_STATE_FILE.parent),
+                prefix=f".{PR_REVIEW_STATE_FILE.name}.",
+                suffix=".tmp",
+            )
+            try:
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(payload)
+                os.replace(tmp_name, PR_REVIEW_STATE_FILE)
+            finally:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
     except OSError:
         pass
 
@@ -1575,7 +1604,12 @@ def apply_review_fixes(pr: dict, issue: dict | None, verdict: dict, rounds: int)
                 return "failed"
         else:
             log(f"[PR #{num}] Running local pi worker ({BASALT_MODEL}) on review findings...")
-            rc, output = run_pi_worker(prompt, worktree, f"p4hub-worker-pr-{num}-review{rounds}")
+            # Gate behind the shared Basalt concurrency cap so review fixes
+            # running in parallel with issue dispatch respect BASALT_MAX_CONCURRENCY.
+            with BASALT_WORKER_SEMAPHORE:
+                rc, output = run_pi_worker(
+                    prompt, worktree, f"p4hub-worker-pr-{num}-review{rounds}"
+                )
             if rc != 0:
                 log(f"[PR #{num}] Review-fix worker error: {output[:300]}")
                 return "failed"
@@ -1614,6 +1648,10 @@ def apply_cloud_review_escalation(pr: dict, issue: dict | None, verdict: dict, r
     run_verification_gate(), and pushes the fix. Caller decides whether to
     fall back to needs-human based on the returned status.
 
+    Git/worktree failures (CalledProcessError) are contained here and return
+    "failed" so the caller can fall back to needs-human instead of crashing
+    the concurrent review batch.
+
     Returns "applied" when fixes were pushed, otherwise "failed".
     """
     num = pr["number"]
@@ -1629,6 +1667,11 @@ def apply_cloud_review_escalation(pr: dict, issue: dict | None, verdict: dict, r
             ["git", "worktree", "add", "--detach", str(worktree), f"origin/{branch}"],
             cwd=REPO_ROOT,
         )
+        # Remember the base commit: `agy --mode auto` may legitimately commit
+        # its verified fix locally inside the sandboxed worktree (network push
+        # blocked by --sandbox), so a clean working tree alone does NOT mean
+        # no changes were produced.
+        base_sha = run(["git", "rev-parse", "HEAD"], cwd=worktree).stdout.strip()
 
         prompt = build_review_fix_prompt(pr, issue, verdict, rounds)
         log(
@@ -1670,15 +1713,25 @@ def apply_cloud_review_escalation(pr: dict, issue: dict | None, verdict: dict, r
             return "failed"
 
         diff = run(["git", "status", "--porcelain"], cwd=worktree).stdout.strip()
-        if not diff:
-            log(f"[PR #{num}] Cloud escalation produced no changes.")
-            return "failed"
+        if diff:
+            run(["git", "add", "-A"], cwd=worktree)
+            run(
+                ["git", "commit", "-m", f"fix: final cloud escalation round for {branch}"],
+                cwd=worktree,
+            )
+        else:
+            # Working tree is clean: the fix is only usable if `agy` already
+            # committed it locally inside the worktree.
+            head_sha = run(["git", "rev-parse", "HEAD"], cwd=worktree).stdout.strip()
+            if not head_sha or head_sha == base_sha:
+                log(f"[PR #{num}] Cloud escalation produced no changes.")
+                return "failed"
+            log(
+                f"[PR #{num}] Cloud escalation already committed locally "
+                f"({head_sha[:12]}); pushing the existing commit instead of "
+                "discarding it."
+            )
 
-        run(["git", "add", "-A"], cwd=worktree)
-        run(
-            ["git", "commit", "-m", f"fix: final cloud escalation round for {branch}"],
-            cwd=worktree,
-        )
         push_res = run(["git", "push", "origin", f"HEAD:{branch}"], cwd=worktree, check=False)
         if push_res.returncode != 0:
             detail = (push_res.stderr or push_res.stdout or "git push failed").strip()
@@ -1689,6 +1742,10 @@ def apply_cloud_review_escalation(pr: dict, issue: dict | None, verdict: dict, r
             "CI and a fresh Neon review will re-run on the new SHA."
         )
         return "applied"
+    except subprocess.CalledProcessError as exc:
+        detail = ((exc.stderr or exc.stdout) or "").strip() or str(exc)
+        log(f"[PR #{num}] Cloud escalation git error: {detail[:300]}")
+        return "failed"
     finally:
         if worktree.exists():
             run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
@@ -1700,9 +1757,10 @@ def review_single_pr(pr: dict, state: dict) -> bool:
     head = pr.get("headRefOid") or "unknown"
     url = pr.get("url", "")
     key = str(num)
-    entry = state.setdefault(key, {})
-    # A fresh review run (new head SHA) supersedes any deferred fix verdict.
-    entry.pop("pending_fix_verdict", None)
+    with REVIEW_STATE_LOCK:
+        entry = state.setdefault(key, {})
+        # A fresh review run (new head SHA) supersedes any deferred fix verdict.
+        entry.pop("pending_fix_verdict", None)
     log(f"[PR #{num}] Reviewing head {head[:12]} with isolated {REVIEW_MODEL} reviewer...")
 
     issue = fetch_linked_issue(pr)
@@ -1734,9 +1792,10 @@ def review_single_pr(pr: dict, state: dict) -> bool:
     summary = str(verdict.get("summary", "")).strip()
 
     if decision == "APPROVE":
-        entry["approved_sha"] = head
-        entry["last_reviewed_sha"] = head
-        save_pr_review_state(state)
+        with REVIEW_STATE_LOCK:
+            entry["approved_sha"] = head
+            entry["last_reviewed_sha"] = head
+            save_pr_review_state(state)
         run(
             [
                 "gh",
@@ -1780,10 +1839,11 @@ def review_single_pr(pr: dict, state: dict) -> bool:
         log(f"[PR #{num}] Unknown reviewer verdict '{decision}'; skipping.")
         return False
 
-    rounds = int(entry.get("rounds", 0)) + 1
-    entry["rounds"] = rounds
-    entry["last_reviewed_sha"] = head
-    save_pr_review_state(state)
+    with REVIEW_STATE_LOCK:
+        rounds = int(entry.get("rounds", 0)) + 1
+        entry["rounds"] = rounds
+        entry["last_reviewed_sha"] = head
+        save_pr_review_state(state)
 
     run(
         [
@@ -1805,11 +1865,14 @@ def review_single_pr(pr: dict, state: dict) -> bool:
         # MAX_REVIEW_ROUNDS fix rounds without approval. Before handing off to
         # a human, give one last fix round to a stronger cloud model (once per
         # PR, only when Gemini quota is available).
-        if REVIEW_ESCALATE_ENABLED and not entry.get("cloud_escalated"):
+        with REVIEW_STATE_LOCK:
+            already_escalated = bool(entry.get("cloud_escalated"))
+        if REVIEW_ESCALATE_ENABLED and not already_escalated:
             esc_quota_ok, esc_quota_msg = check_gemini_quota_available()
             if esc_quota_ok:
-                entry["cloud_escalated"] = True
-                save_pr_review_state(state)
+                with REVIEW_STATE_LOCK:
+                    entry["cloud_escalated"] = True
+                    save_pr_review_state(state)
                 log(
                     f"[PR #{num}] Local review rounds exhausted; escalating one final "
                     f"fix round to cloud ({REVIEW_ESCALATE_MODEL}) before needs-human."
@@ -1860,8 +1923,9 @@ def review_single_pr(pr: dict, state: dict) -> bool:
         # every tick while Basalt is offline). Persist the deferred verdict
         # so a later tick can retry apply_review_fixes() directly without
         # re-running the reviewer.
-        entry["pending_fix_verdict"] = verdict
-        save_pr_review_state(state)
+        with REVIEW_STATE_LOCK:
+            entry["pending_fix_verdict"] = verdict
+            save_pr_review_state(state)
         log(
             f"[PR #{num}] Review fix deferred; verdict saved for a direct fix-only "
             "retry on a later tick (no re-review of this SHA)."
@@ -1877,9 +1941,10 @@ def retry_deferred_review_fix(pr: dict, state: dict) -> bool:
     state file. The Neon review for this head SHA already ran and posted its
     verdict, so we must NOT re-run the reviewer here - only the fix worker."""
     num = pr["number"]
-    entry = state.setdefault(str(num), {})
-    verdict = entry.get("pending_fix_verdict") or {}
-    rounds = int(entry.get("rounds", 1))
+    with REVIEW_STATE_LOCK:
+        entry = state.setdefault(str(num), {})
+        verdict = entry.get("pending_fix_verdict") or {}
+        rounds = int(entry.get("rounds", 1))
     issue = fetch_linked_issue(pr)
     log(
         f"[PR #{num}] Retrying deferred review fix (round {rounds}/{MAX_REVIEW_ROUNDS}) "
@@ -1887,13 +1952,15 @@ def retry_deferred_review_fix(pr: dict, state: dict) -> bool:
     )
     fix_status = apply_review_fixes(pr, issue, verdict, rounds)
     if fix_status == "applied":
-        entry.pop("pending_fix_verdict", None)
-        save_pr_review_state(state)
+        with REVIEW_STATE_LOCK:
+            entry.pop("pending_fix_verdict", None)
+            save_pr_review_state(state)
         log(f"[PR #{num}] Deferred review fix applied on retry.")
         return True
     if fix_status == "failed":
-        entry.pop("pending_fix_verdict", None)
-        save_pr_review_state(state)
+        with REVIEW_STATE_LOCK:
+            entry.pop("pending_fix_verdict", None)
+            save_pr_review_state(state)
         return False
     # Still "skipped": Basalt/quota unavailable; keep the verdict and retry
     # cleanly on a later tick.
@@ -1959,13 +2026,26 @@ def review_open_prs() -> bool:
     # so multiple ~3-minute Neon reviews overlap instead of serializing; state
     # file writes are protected by REVIEW_STATE_LOCK inside review threads.
     if REVIEW_CONCURRENCY > 1 and len(candidates) > 1:
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(REVIEW_CONCURRENCY, len(candidates))
-        ) as pool:
-            futures = [pool.submit(review_single_pr, pr, state) for pr in candidates]
-            results = [future.result() for future in futures]
+        results: list[bool] = []
+        try:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(REVIEW_CONCURRENCY, len(candidates))
+            ) as pool:
+                futures = [pool.submit(review_single_pr, pr, state) for pr in candidates]
+                for pr, future in zip(candidates, futures):
+                    try:
+                        results.append(bool(future.result()))
+                    except Exception as exc:
+                        # One failing review thread must never abort the batch,
+                        # drop sibling state persistence, or crash main().
+                        log(
+                            f"[PR {pr['number']}] Review thread error: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+                        results.append(False)
+        finally:
+            save_pr_review_state(state)
         all_ok = all(results)
-        save_pr_review_state(state)
     else:
         for pr in candidates:
             if not review_single_pr(pr, state):
@@ -2140,7 +2220,12 @@ def main() -> int:
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             review_future = pool.submit(review_open_prs)
             dispatch_future = pool.submit(dispatch_ready_issues, args)
-            review_ok = review_future.result()
+            try:
+                review_ok = review_future.result()
+            except Exception as exc:
+                # A crashing review loop must never mask the dispatch result.
+                log(f"PR review loop raised: {type(exc).__name__}: {exc}")
+                review_ok = False
             dispatch_ok = dispatch_future.result()
 
         if not review_ok:
