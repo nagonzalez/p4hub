@@ -52,21 +52,31 @@ export function commitGroupOf(node: ServerNode): string {
  * Composite `(commitGroup, serverId)` identity key of a node. Identical
  * `serverId`s in different commit groups produce distinct keys, so duplicate
  * server IDs never collide in maps, React keys, or selections.
+ *
+ * The delimiter is `\0` rather than a bare `:` because fallback
+ * `P4PORT`-derived IDs like `ssl:host:1666` contain colons, which would make
+ * `:`-joined keys ambiguous across group/id boundaries.
  */
 export function serverKey(node: ServerNode): string {
   const serverId = node.serverId?.trim() || node.id;
-  return `${commitGroupOf(node)}:${serverId}`;
+  return `${commitGroupOf(node)}\u0000${serverId}`;
 }
 
 /**
  * Builds lookup maps keyed by the composite `(commitGroup, serverId)` identity
- * plus a global id map used only as a fallback for parents referenced without
- * commit-group context.
+ * plus a global id map used only as a fallback for legacy payloads that carry
+ * no commit-group context. Nodes with an explicit `commitGroup` must never be
+ * resolved through the global fallback, so cross-group wiring is impossible.
  */
 function indexServers(servers: ServerNode[]): {
   byKey: Map<string, ServerNode>;
   byId: Map<string, ServerNode>;
-  find: (commitGroup: string, serverId: string) => ServerNode | undefined;
+  /**
+   * Resolves a parent by `(commitGroup, serverId)`. The global id fallback is
+   * only consulted when `legacy` is true (the looking-up node has no
+   * `commitGroup`); grouped nodes resolve strictly within their own group.
+   */
+  find: (commitGroup: string, serverId: string, legacy: boolean) => ServerNode | undefined;
 } {
   const byKey = new Map<string, ServerNode>();
   const byId = new Map<string, ServerNode>();
@@ -74,15 +84,21 @@ function indexServers(servers: ServerNode[]): {
     byKey.set(serverKey(server), server);
     if (!byId.has(server.id)) byId.set(server.id, server);
   }
-  const find = (commitGroup: string, serverId: string): ServerNode | undefined => {
-    const scoped = byKey.get(`${commitGroup}:${serverId}`);
+  const find = (commitGroup: string, serverId: string, legacy: boolean): ServerNode | undefined => {
+    const scoped = byKey.get(`${commitGroup}\u0000${serverId}`);
     if (scoped) return scoped;
-    // Fallback for payloads without `commitGroup` context: resolve the parent
-    // by id globally (first occurrence wins).
+    if (!legacy) return undefined;
+    // Fallback for legacy payloads without `commitGroup` context: resolve the
+    // parent by id globally (first occurrence wins).
     const fallback = byId.get(serverId);
     return fallback ? byKey.get(serverKey(fallback)) : undefined;
   };
   return { byKey, byId, find };
+}
+
+/** True when a node carries no explicit `commitGroup` (a legacy payload). */
+function isLegacyNode(node: ServerNode): boolean {
+  return (node.commitGroup ?? '').trim() === '';
 }
 
 /**
@@ -108,10 +124,14 @@ export function buildTopologyForest(servers: ServerNode[]): TopologyTreeNode[] {
   const roots: TopologyTreeNode[] = [];
   for (const server of servers) {
     const treeNode = nodesByKey.get(serverKey(server))!;
-    const parent = server.parentId !== null ? find(commitGroupOf(server), server.parentId) : undefined;
+    const legacy = isLegacyNode(server);
+    const parent =
+      server.parentId !== null ? find(commitGroupOf(server), server.parentId, legacy) : undefined;
     // Root the node when it has no parent in this list, or when the parent is
-    // itself (self-reference). Real cycles are broken in the second pass below.
-    if (!parent || parent.id === server.id) {
+    // itself (self-reference, compared by the composite identity so a
+    // cross-group duplicate can never masquerade as a self-reference).
+    // Real cycles are broken in the second pass below.
+    if (!parent || serverKey(parent) === serverKey(server)) {
       roots.push(treeNode);
     } else {
       const parentKey = serverKey(parent);
@@ -175,8 +195,9 @@ export function countDescendants(root: TopologyTreeNode): number {
  * the chain (e.g. the commit server) down to the node's immediate parent.
  *
  * Parent lookups are resolved within the node's commit group first (composite
- * `(commitGroup, serverId)` identity), falling back to a global id lookup for
- * payloads without commit-group context. Stops safely at missing parents and
+ * `(commitGroup, serverId)` identity); the global id fallback applies only to
+ * legacy nodes whose `commitGroup` is empty/absent, so grouped nodes can never
+ * cross-wire into another group's tree. Stops safely at missing parents and
  * at cycles.
  */
 export function getParentChain(
@@ -188,9 +209,10 @@ export function getParentChain(
   const chain: ServerNode[] = [];
   const seen = new Set<string>([serverKey(node)]);
   let currentGroup = commitGroupOf(node);
+  let legacy = isLegacyNode(node);
   let currentId = node.parentId;
   while (currentId !== null) {
-    const parent = find(currentGroup, currentId);
+    const parent = find(currentGroup, currentId, legacy);
     if (!parent) break;
     // Guard against cycles with the resolved parent's composite
     // `(commitGroup, serverId)` identity: the raw lookup key
@@ -202,6 +224,7 @@ export function getParentChain(
     chain.unshift(parent);
     seen.add(parentKey);
     currentGroup = commitGroupOf(parent);
+    legacy = isLegacyNode(parent);
     currentId = parent.parentId;
   }
   return chain;

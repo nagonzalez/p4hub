@@ -5,6 +5,7 @@ import {
   filterTopologyForest,
   getParentChain,
   nodeMatchesFilters,
+  serverKey,
   uniqueRegions,
   uniqueRoles,
   effectiveRoleFilter,
@@ -18,9 +19,11 @@ function server(
   return {
     id,
     name: id,
-    // Default the composite identity to the node's own id / parent group so
-    // existing tests keep working; overrides win for identity-specific cases.
-    commitGroup: overrides.parentId ?? id,
+    // Default to a legacy payload (no `commitGroup`) so parent resolution
+    // uses the global id fallback exactly like pre-composite-identity
+    // payloads; identity-specific tests pass explicit `commitGroup` /
+    // `serverId` overrides, which win over these defaults.
+    commitGroup: '',
     serverId: id,
     region: 'us-west',
     address: `${id}:1666`,
@@ -175,6 +178,58 @@ describe('composite (commitGroup, serverId) identity', () => {
       'shared-edge',
     ]);
     expect(getParentChain(servers, edgeA).map((node) => node.id)).toEqual(['p4-commit-01']);
+  });
+
+  it('never cross-wires grouped nodes through the global id fallback', () => {
+    // Group B's parent `shared-edge` is missing/offline from the list while
+    // group A has an identically named edge. The group-B node must stay a
+    // root instead of being wired under group A's identically named tree.
+    const commitA = server('p4-commit-01', { role: 'commit-server', parentId: null });
+    const edgeA = server('shared-edge', {
+      role: 'edge-server',
+      parentId: 'p4-commit-01',
+      commitGroup: 'p4-commit-01',
+    });
+    const commitB = server('p4-commit-02', { role: 'commit-server', parentId: null });
+    const orphanB = server('replica-b', {
+      role: 'forwarding-replica',
+      parentId: 'shared-edge',
+      commitGroup: 'p4-commit-02',
+    });
+
+    const roots = buildTopologyForest([commitA, edgeA, commitB, orphanB]);
+    expect(roots.map((root) => root.node.id)).toEqual([
+      'p4-commit-01',
+      'p4-commit-02',
+      'replica-b',
+    ]);
+    // Group A's tree keeps only its own edge; the group-B replica never
+    // attaches under it.
+    expect(roots[0]!.children.map((child) => child.node.id)).toEqual(['shared-edge']);
+    // The parent chain of the grouped orphan stops at the missing parent.
+    expect(getParentChain([commitA, edgeA, commitB, orphanB], orphanB)).toEqual([]);
+  });
+
+  it('keys composite identities unambiguously for colon-containing ids', () => {
+    // Fallback `P4PORT`-derived ids like `ssl:host:1666` contain colons; a
+    // bare `:` delimiter would make these two distinct identities collide.
+    const first = server('node-a', {
+      role: 'edge-server',
+      parentId: null,
+      serverId: 'x:y',
+      commitGroup: 'g',
+    });
+    const second = server('node-b', {
+      role: 'edge-server',
+      parentId: null,
+      serverId: 'y',
+      commitGroup: 'g:x',
+    });
+    expect(serverKey(first)).not.toBe(serverKey(second));
+
+    const roots = buildTopologyForest([first, second]);
+    // Both nodes stay distinct roots instead of collapsing into one key.
+    expect(roots.map((root) => root.node.id)).toEqual(['node-a', 'node-b']);
   });
 });
 

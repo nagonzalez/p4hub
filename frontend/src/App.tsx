@@ -31,7 +31,6 @@ import DepotsStreamsView from './DepotsStreamsView';
 import { useTheme, type ThemeMode } from './theme';
 import type { HealthStatus, ServerNode, ServerRole, TopologySnapshot } from './types';
 import {
-  commitServerMatches,
   formatLag,
   formatRole,
   formatUptime,
@@ -514,11 +513,16 @@ function TopologyView() {
   const activeRoleFilter = effectiveRoleFilter(roleFilter, roles);
   // Focus the forest on the selected commit groups before applying the
   // region/role filters, so identical server IDs in different groups never
-  // bleed into each other's trees.
+  // bleed into each other's trees. Matching is strictly by the node's commit
+  // group: a downstream server whose `serverId` happens to equal another
+  // group's name must never pull that group's node into the view.
   const visibleServers = useMemo(
     () =>
       snapshot
-        ? snapshot.servers.filter((server) => commitServerMatches(server, selectedGroups))
+        ? snapshot.servers.filter(
+            (server) =>
+              selectedGroups.length === 0 || selectedGroups.includes(commitGroupOf(server)),
+          )
         : [],
     [snapshot, selectedGroups],
   );

@@ -260,6 +260,12 @@ pub fn commit_group_of(node: &ServerNode) -> &str {
 
 /// Walks the `parent_id` chain from `start` toward its commit server root.
 ///
+/// Parent lookups are scoped to the current node's own `commit_group` whenever
+/// it is non-empty, so a duplicated downstream `ServerID` (e.g. a
+/// `shared-edge` present in two commit groups) can never resolve through a
+/// node belonging to a different commit group. Nodes without an explicit
+/// `commit_group` resolve by `id` alone (legacy/unordered payloads).
+///
 /// Returns the root [`ServerNode`] itself, or `None` when the chain hits a
 /// cycle, a dangling parent reference, or a node that is not a primary root (a
 /// parentless commit/standard/depot-master server), so callers can safely skip
@@ -270,24 +276,45 @@ fn resolve_commit_root_node<'a>(
     start: &'a ServerNode,
 ) -> Option<&'a ServerNode> {
     let mut current = start;
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Cycle detection is keyed by the composite `(commitGroup, id)` identity so
+    // two nodes sharing a `ServerID` in different commit groups never break
+    // each other's traversal.
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
     loop {
         if is_primary_root(current) {
             return Some(current);
         }
-        if !seen.insert(current.id.as_str()) {
+        if !seen.insert((commit_group_of(current), current.id.as_str())) {
             return None;
         }
         let parent_id = current.parent_id.as_deref()?;
-        current = servers.iter().find(|s| s.id == parent_id)?;
+        let current_group = current.commit_group.as_str();
+        current = if current_group.is_empty() {
+            servers.iter().find(|s| s.id == parent_id)?
+        } else {
+            servers
+                .iter()
+                .find(|s| s.commit_group == current_group && s.id == parent_id)?
+        };
+    }
+}
+
+/// Returns the effective server identity of `node`: its reported `server_id`
+/// when the provider reports one separately, otherwise its `id`.
+fn effective_server_id(node: &ServerNode) -> &str {
+    if node.server_id.is_empty() {
+        &node.id
+    } else {
+        &node.server_id
     }
 }
 
 /// Stamps the composite `(commitGroup, serverId)` identity onto every node.
 ///
-/// `commit_group` defaults to the commit root's `ServerID` (the node's own
-/// `id` for a commit root, and the resolved root's `id` for downstream
-/// servers); nodes whose root cannot be resolved (cycles, dangling parents,
+/// `commit_group` defaults to the commit root's effective commit group (the
+/// root's own `commit_group` when the provider reported one explicitly,
+/// otherwise its `ServerID`) for a commit root and for downstream servers;
+/// nodes whose root cannot be resolved (cycles, dangling parents,
 /// non-root-capable orphans such as P4AUTH services) default to their own
 /// `id`. Existing non-empty values are preserved, and `server_id` defaults to
 /// the node's `id` when the provider did not report one separately.
@@ -306,7 +333,7 @@ pub fn stamp_commit_groups(servers: &mut [ServerNode]) {
         .map(|node| {
             if node.commit_group.is_empty() {
                 Some(match resolve_commit_root_node(servers, node) {
-                    Some(root) => root.id.clone(),
+                    Some(root) => commit_group_of(root).to_string(),
                     None => node.id.clone(),
                 })
             } else {
@@ -323,8 +350,12 @@ pub fn stamp_commit_groups(servers: &mut [ServerNode]) {
 
 /// True when `node` **is** the server identified by the composite
 /// `(commit_group, server_id)` key (as opposed to merely resolving to it).
+///
+/// The comparison uses the node's effective `server_id` (falling back to its
+/// `id`), never the raw `id`, so providers reporting a `server_id` distinct
+/// from `id` still match.
 fn is_composite_key_of(node: &ServerNode, commit_group: &str, server_id: &str) -> bool {
-    commit_group_of(node) == commit_group && node.id == server_id
+    commit_group_of(node) == commit_group && effective_server_id(node) == server_id
 }
 
 /// Groups every downstream server under the primary server that roots its parent chain.
@@ -347,13 +378,17 @@ pub fn group_by_commit_server(servers: &[ServerNode]) -> Vec<CommitServerGroup> 
         .filter(|s| is_primary_root(s))
         .map(|commit_server| {
             let root_group = commit_group_of(commit_server).to_string();
-            let root_id = commit_server.id.clone();
+            // Key the group by the root's *effective* `server_id` (falling
+            // back to `id`), consistent with [`commit_group_of`] and the
+            // frontend's `serverKey` identity.
+            let root_id = effective_server_id(commit_server).to_string();
             let members: Vec<ServerNode> = servers
                 .iter()
                 .filter(|s| {
                     !is_composite_key_of(s, &root_group, &root_id)
                         && resolve_commit_root_node(servers, s).is_some_and(|root| {
-                            commit_group_of(root) == root_group.as_str() && root.id == root_id
+                            commit_group_of(root) == root_group.as_str()
+                                && effective_server_id(root) == root_id
                         })
                 })
                 .cloned()
@@ -800,6 +835,97 @@ mod tests {
                 ("p4-commit-02", "shared-edge"),
             ]
         );
+    }
+
+    #[test]
+    fn multi_hop_duplicate_server_ids_resolve_within_their_own_commit_group() {
+        // Two commit groups reusing `shared-edge`, plus a 2-hop duplicate chain
+        // (`p4-commit-02 <- shared-edge <- shared-replica`) next to a 1-hop
+        // edge under `p4-commit-01`. Downstream nodes carry their per-port
+        // stamped `commit_group` (as `CliP4Client::topology_for_port` stamps
+        // before merging ports); parent resolution must stay scoped to each
+        // node's own commit group instead of resolving through the first
+        // identically named node in another group.
+        let mut servers = vec![
+            node("p4-commit-01", ServerRole::CommitServer, None),
+            node("shared-edge", ServerRole::EdgeServer, Some("p4-commit-01")),
+            node(
+                "shared-replica",
+                ServerRole::ForwardingReplica,
+                Some("shared-edge"),
+            ),
+            node("p4-commit-02", ServerRole::CommitServer, None),
+            node("shared-edge", ServerRole::EdgeServer, Some("p4-commit-02")),
+            node(
+                "shared-replica",
+                ServerRole::ForwardingReplica,
+                Some("shared-edge"),
+            ),
+        ];
+        servers[1].commit_group = "p4-commit-01".into();
+        servers[2].commit_group = "p4-commit-01".into();
+        servers[4].commit_group = "p4-commit-02".into();
+        servers[5].commit_group = "p4-commit-02".into();
+
+        // Stamping preserves the explicit per-port groups.
+        stamp_commit_groups(&mut servers);
+        assert_eq!(servers[2].commit_group, "p4-commit-01");
+        assert_eq!(servers[5].commit_group, "p4-commit-02");
+
+        let groups = group_by_commit_server(&servers);
+        assert_eq!(groups.len(), 2);
+
+        let group1 = groups
+            .iter()
+            .find(|g| g.commit_group == "p4-commit-01")
+            .expect("p4-commit-01 group");
+        let member_ids: Vec<&str> = group1.members.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(member_ids, vec!["shared-edge", "shared-replica"]);
+
+        // The 2-hop replica resolves through its *own* group's edge, never
+        // through p4-commit-01's identically named edge.
+        let group2 = groups
+            .iter()
+            .find(|g| g.commit_group == "p4-commit-02")
+            .expect("p4-commit-02 group");
+        let member_ids: Vec<&str> = group2.members.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(member_ids, vec!["shared-edge", "shared-replica"]);
+    }
+
+    #[test]
+    fn duplicate_root_ids_in_distinct_commit_groups_keep_their_members() {
+        // Two commit groups whose commit roots share the same `ServerID` but
+        // carry distinct explicit commit groups: members must attach to the
+        // root in their own group, never to the first group's identically
+        // named root.
+        let mut servers = vec![
+            node("shared-root", ServerRole::CommitServer, None),
+            node("shared-edge", ServerRole::EdgeServer, Some("shared-root")),
+            node("shared-root", ServerRole::CommitServer, None),
+            node("shared-edge", ServerRole::EdgeServer, Some("shared-root")),
+        ];
+        servers[0].commit_group = "group-a".into();
+        servers[1].commit_group = "group-a".into();
+        servers[2].commit_group = "group-b".into();
+        servers[3].commit_group = "group-b".into();
+
+        let groups = group_by_commit_server(&servers);
+        assert_eq!(groups.len(), 2);
+
+        let group_ids: Vec<&str> = groups
+            .iter()
+            .map(|group| {
+                group
+                    .members
+                    .first()
+                    .map(|m| m.commit_group.as_str())
+                    .unwrap_or("")
+            })
+            .collect();
+        assert_eq!(group_ids, vec!["group-a", "group-b"]);
+        for group in &groups {
+            assert_eq!(group.member_count, 1);
+        }
     }
 
     #[test]
