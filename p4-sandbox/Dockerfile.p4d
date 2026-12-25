@@ -10,6 +10,11 @@
 # Build (from the repository root):
 #   docker build -f p4-sandbox/Dockerfile.p4d -t p4d-sandbox .
 #
+# Supports linux/amd64 and linux/arm64 (issue #59): the official Perforce APT
+# repository only publishes amd64 packages, so arm64 builds install p4d/p4
+# from the official per-architecture binary distribution instead (checksum
+# verified against the release's published SHA256SUMS).
+#
 # Run:
 #   docker run --rm -p 1666:1666 -v p4root:/p4root p4d-sandbox
 #
@@ -24,9 +29,16 @@
 #   https://help.perforce.com/helix-core/release-notes/current/relnotes.txt
 ARG P4D_VERSION=2026.2
 
+# Release directory on ftp.perforce.com used for arm64 installs (the APT
+# repository has no arm64 packages). Keep in sync with P4D_VERSION; on
+# arm64 this release is used regardless of P4D_VERSION (which only governs
+# the amd64 APT install path).
+ARG P4D_BINARY_RELEASE=r26.2
+
 FROM ubuntu:24.04
 
 ARG P4D_VERSION
+ARG P4D_BINARY_RELEASE
 ARG DEBIAN_FRONTEND=noninteractive
 ARG SAMPLE_DEPOT_URL=https://ftp.perforce.com/perforce/tools/sampledepot.tar.gz
 
@@ -52,14 +64,43 @@ RUN apt-get update \
   && apt-get update
 
 # --- Helix Core server (p4d) + command-line client (p4) ---------------------
-# Pin ${P4D_VERSION} when the APT repository publishes that exact version;
-# otherwise fall back to the latest release available in the repository.
+# Architecture-aware install (issue #59):
+#   - amd64: install helix-p4d/helix-cli from the official Perforce APT
+#     repository, pinning ${P4D_VERSION} when the repository publishes that
+#     exact version and falling back to the latest release otherwise.
+#   - arm64: the APT repository has no arm64 packages, so install p4d/p4
+#     from the official binary distribution (bin.linux26aarch64), verified
+#     against the release's published SHA256SUMS.
 RUN set -eux; \
-    if ! apt-get install -y --no-install-recommends \
-      "helix-p4d=${P4D_VERSION}" "helix-cli=${P4D_VERSION}"; then \
-      echo "p4d version ${P4D_VERSION} not published in the APT repo; installing latest"; \
-      apt-get install -y --no-install-recommends helix-p4d helix-cli; \
-    fi; \
+    arch="$(uname -m)"; \
+    case "${arch}" in \
+      amd64|x86_64) \
+        if ! apt-get install -y --no-install-recommends \
+          "helix-p4d=${P4D_VERSION}" "helix-cli=${P4D_VERSION}"; then \
+          echo "p4d version ${P4D_VERSION} not published in the APT repo; installing latest"; \
+          apt-get install -y --no-install-recommends helix-p4d helix-cli; \
+        fi; \
+        ;; \
+      arm64|aarch64) \
+        base_url="https://ftp.perforce.com/perforce/${P4D_BINARY_RELEASE}/bin.linux26aarch64"; \
+        curl -fsSL -o /tmp/p4d "${base_url}/p4d"; \
+        curl -fsSL -o /tmp/p4 "${base_url}/p4"; \
+        curl -fsSL -o /tmp/SHA256SUMS "${base_url}/SHA256SUMS"; \
+        (cd /tmp \
+          && grep -E '^[0-9a-f]{64} +\*?(p4d|p4)$' SHA256SUMS > helix.sha256 \
+          && test -s helix.sha256 \
+          && sha256sum -c --quiet helix.sha256 \
+          && rm -f helix.sha256); \
+        install -m 0755 /tmp/p4d /usr/local/bin/p4d; \
+        install -m 0755 /tmp/p4 /usr/local/bin/p4; \
+        rm -f /tmp/p4d /tmp/p4 /tmp/SHA256SUMS; \
+        p4 -V; \
+        ;; \
+      *) \
+        echo "ERROR: unsupported architecture '${arch}' (supported: amd64, arm64)" >&2; \
+        exit 1; \
+        ;; \
+    esac; \
     rm -rf /var/lib/apt/lists/*
 
 # --- Official Perforce Sample Depot (baked in for fast, offline first boot) --

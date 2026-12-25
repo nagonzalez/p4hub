@@ -2,10 +2,19 @@ services:
   p4hub:
     build:
       context: .
-      # To bake a host p4 binary (placed at ./p4) into the image instead of
-      # mounting it at runtime, uncomment:
-      # args:
-      #   P4_RUNTIME: runtime-p4
+      # The image supports linux/amd64 and linux/arm64 (issue #59); BuildKit
+      # auto-detects the host platform, or build explicitly with
+      # `docker build --platform linux/arm64 .`.
+      #
+      # P4_RUNTIME: set to "runtime-p4" to bake a host p4 binary (placed at
+      # ./p4) into the image instead of mounting it at runtime. The binary
+      # must match the image architecture.
+      # P4_CLI_ARCH: override the baked-in p4 CLI target architecture
+      # ("amd64"/"x86_64" or "arm64"/"aarch64"); empty (default) auto-detects
+      # from the build platform. Override from a .env / .env.local file.
+      args:
+        P4_RUNTIME: ${P4_RUNTIME:-runtime}
+        P4_CLI_ARCH: ${P4_CLI_ARCH:-}
     image: p4hub:latest
     ports:
       - "3001:3001"

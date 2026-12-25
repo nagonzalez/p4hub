@@ -46,25 +46,44 @@ RUN touch src/main.rs && cargo build --release
 FROM debian:bookworm-slim AS runtime
 
 # Official Perforce p4 CLI on PATH so P4HUB_PROVIDER=cli works without host
-# binary mounts (issue #48). Installed from the pinned official Perforce
-# package-repository .deb — the same 2026.2 release as the p4-sandbox p4d
-# server; bump P4_CLI_DEB_VERSION when the pool refreshes (current release:
-# https://help.perforce.com/helix-core/release-notes/current/relnotes.txt).
-# Extracting the deb with dpkg-deb avoids adding the Perforce apt repo/GPG
-# key and keeps the image build reproducible.
-ARG P4_CLI_DEB_VERSION=2026.2-3151160~noble
+# binary mounts (issue #48). Architecture-aware for amd64 + arm64 support
+# (issue #59): Perforce publishes p4 for both Linux architectures under
+#   https://ftp.perforce.com/perforce/<release>/bin.linux26x86_64/
+#   https://ftp.perforce.com/perforce/<release>/bin.linux26aarch64/
+# The target architecture is auto-detected from the build platform
+# (uname -m); P4_CLI_ARCH overrides it (config-file overridable via
+# docker-compose.yml build.args / .env) for cases where the builder's
+# uname does not match the intended target. The download is verified
+# against the release's published SHA256SUMS to keep the build
+# reproducible. Bump P4_CLI_RELEASE when the release pool refreshes
+# (current release: https://help.perforce.com/helix-core/release-notes/current/relnotes.txt).
+ARG P4_CLI_RELEASE=r26.2
+# Target architecture override: "amd64"/"x86_64" or "arm64"/"aarch64".
+# Leave empty to auto-detect from the build platform.
+ARG P4_CLI_ARCH=
 
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    curl \
-  && rm -rf /var/lib/apt/lists/* \
-  && curl -fsSL -o /tmp/p4-cli.deb \
-    "https://package.perforce.com/apt/ubuntu/pool/release/p/perforce/p4-cli-base_${P4_CLI_DEB_VERSION}_amd64.deb" \
-  && dpkg-deb -x /tmp/p4-cli.deb /tmp/p4-cli \
-  && install -m 0755 /tmp/p4-cli/opt/perforce/bin/p4 /usr/local/bin/p4 \
-  && rm -rf /tmp/p4-cli.deb /tmp/p4-cli \
-  && p4 -V
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl; \
+    rm -rf /var/lib/apt/lists/*; \
+    arch="${P4_CLI_ARCH:-$(uname -m)}"; \
+    case "${arch}" in \
+      amd64|x86_64)  perforce_arch=x86_64 ;; \
+      arm64|aarch64) perforce_arch=aarch64 ;; \
+      *) echo "ERROR: unsupported architecture '${arch}' (supported: amd64, arm64)" >&2; exit 1 ;; \
+    esac; \
+    base_url="https://ftp.perforce.com/perforce/${P4_CLI_RELEASE}/bin.linux26${perforce_arch}"; \
+    curl -fsSL -o /tmp/p4 "${base_url}/p4"; \
+    curl -fsSL -o /tmp/SHA256SUMS "${base_url}/SHA256SUMS"; \
+    (cd /tmp && grep -E '^[0-9a-f]{64} +\*?p4$' SHA256SUMS > p4.sha256 \
+      && test -s p4.sha256 \
+      && sha256sum -c --quiet p4.sha256 \
+      && rm -f p4.sha256); \
+    install -m 0755 /tmp/p4 /usr/local/bin/p4; \
+    rm -f /tmp/p4 /tmp/SHA256SUMS; \
+    p4 -V
 
 COPY --from=backend-build /backend/target/release/p4hub-server /usr/local/bin/p4hub-server
 COPY --from=frontend-build /frontend/dist /srv/www
@@ -86,7 +105,8 @@ CMD ["/usr/local/bin/p4hub-server"]
 # The default runtime stage already installs the official p4 CLI (2026.2), so
 # P4HUB_PROVIDER=cli needs no extra build args. Use this stage only to
 # override the baked-in CLI with a specific p4 binary from the build context
-# (e.g. to run against a different p4 version):
+# (e.g. to run against a different p4 version). Note the copied binary must
+# match the image architecture (amd64 or arm64 — issue #59):
 #
 #   cp "$(command -v p4)" p4
 #   docker build --build-arg P4_RUNTIME=runtime-p4 .
