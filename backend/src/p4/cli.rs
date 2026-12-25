@@ -786,8 +786,7 @@ pub fn client_workspace_from_record(record: &HashMap<String, String>) -> Option<
             &["StreamAtChange", "streamAtChange", "streamatchange"],
         )
         .and_then(|change| change.parse::<i64>().ok()),
-        backup: ztag_field(record, &["Backup", "backup"])
-            .and_then(|backup| backup.parse::<i64>().ok()),
+        backup: ztag_field(record, &["Backup", "backup"]).map(str::to_string),
         client_server_id: ztag_field(record, &["ServerID", "serverID", "serverId", "serverid"])
             .map(str::to_string),
         update: ztag_field(record, &["Update", "update"])
@@ -1639,12 +1638,12 @@ Reviewed-by: QA. Fixes #4812.
 ... Options noallwrite noclobber nocompress unlocked nomodtime normdir
 ... SubmitOptions submitunchanged
 ... LineEnd local
-... Type stream
+... Type writeable
 ... Update 1740000000
 ... Access 1740086400
 ... StreamAtChange 48100
 ... Stream //game/main
-... Backup 1739900000
+... Backup enable
 ... ServerID commit-a
 
 ... client ci_build_ws
@@ -1678,9 +1677,9 @@ Reviewed-by: QA. Fixes #4812.
         );
         assert_eq!(alice.submit_options.as_deref(), Some("submitunchanged"));
         assert_eq!(alice.line_end.as_deref(), Some("local"));
-        assert_eq!(alice.client_type.as_deref(), Some("stream"));
+        assert_eq!(alice.client_type.as_deref(), Some("writeable"));
         assert_eq!(alice.stream_at_change, Some(48_100));
-        assert_eq!(alice.backup, Some(1_739_900_000));
+        assert_eq!(alice.backup.as_deref(), Some("enable"));
         assert_eq!(alice.client_server_id.as_deref(), Some("commit-a"));
         assert_eq!(alice.update, Some(1_740_000_000));
         assert_eq!(alice.access, Some(1_740_086_400));
@@ -2927,9 +2926,9 @@ esac"#
     '... client alice_game_ws' '... Owner alice' '... Host alice-workstation' \
     '... Description Alice game workspace' '... Root /home/alice/game' \
     '... Options noallwrite noclobber nocompress unlocked nomodtime normdir' \
-    '... SubmitOptions submitunchanged' '... LineEnd local' '... Type stream' \
+    '... SubmitOptions submitunchanged' '... LineEnd local' '... Type writeable' \
     '... Update 1740000000' '... Access 1740086400' '... StreamAtChange 48100' \
-    '... Stream //game/main' '... Backup 1739900000' '... ServerID commit-a' \
+    '... Stream //game/main' '... Backup enable' '... ServerID commit-a' \
     '... client ci_build_ws' '... Owner build-service' '... Description CI build workspace' \
     '... Options nocompress unlocked' '... SubmitOptions submitunchanged+flush' '... LineEnd local' \
     '... Update 1736480000' '... Access 1740000000' ;;
@@ -2937,7 +2936,7 @@ esac"#
     '... client franz_tools_ws' '... Owner franz' '... Host franz-mbp' \
     '... Description Franz tools workspace' '... Root /Users/franz/tools' \
     '... Options noallwrite noclobber nocompress unlocked nomodtime normdir' \
-    '... SubmitOptions submitunchanged' '... LineEnd local' '... Type stream' \
+    '... SubmitOptions submitunchanged' '... LineEnd local' '... Type writeable' \
     '... Update 1739500000' '... Access 1740000000' \
     '... Stream //tools/main' '... ServerID commit-b' ;;
   esac
@@ -3191,9 +3190,9 @@ esac"#,
             );
             assert_eq!(alice.submit_options.as_deref(), Some("submitunchanged"));
             assert_eq!(alice.line_end.as_deref(), Some("local"));
-            assert_eq!(alice.client_type.as_deref(), Some("stream"));
+            assert_eq!(alice.client_type.as_deref(), Some("writeable"));
             assert_eq!(alice.stream_at_change, Some(48_100));
-            assert_eq!(alice.backup, Some(1_739_900_000));
+            assert_eq!(alice.backup.as_deref(), Some("enable"));
             // The client-bound `ServerID` is distinct from the reporting
             // commit server attribution stamped below.
             assert_eq!(alice.client_server_id.as_deref(), Some("commit-a"));

@@ -305,14 +305,16 @@ pub struct ClientWorkspace {
     /// Line-ending policy reported by `p4 -ztag clients` (`LineEnd`: `local`,
     /// `unicode`, `same`).
     pub line_end: Option<String>,
-    /// Client type reported by `p4 -ztag clients` (`Type`: `stream`, ...);
-    /// optional, omitted by real servers for many clients.
+    /// Client type reported by `p4 -ztag clients` (`Type`: `writeable`,
+    /// `readonly`, `partitioned`, or `graph`); optional, omitted by real
+    /// servers for many clients.
     pub client_type: Option<String>,
     /// Change the stream client is synced at (`StreamAtChange`); optional,
     /// only reported under some conditions.
     pub stream_at_change: Option<i64>,
-    /// Epoch seconds of the workspace's last backup (`Backup`); optional.
-    pub backup: Option<i64>,
+    /// Backup flag reported by `p4 -ztag clients` (`Backup`: `enable` or
+    /// `disable`); optional.
+    pub backup: Option<String>,
     /// Client-bound `ServerID` reported by `p4 -ztag clients`: the server the
     /// client spec is bound to, which can differ from the commit server that
     /// reported this record; optional.

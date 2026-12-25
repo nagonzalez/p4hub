@@ -1359,9 +1359,9 @@ mod tests {
         );
         assert_eq!(alice["submitOptions"], "submitunchanged");
         assert_eq!(alice["lineEnd"], "local");
-        assert_eq!(alice["clientType"], "stream");
+        assert_eq!(alice["clientType"], "writeable");
         assert_eq!(alice["streamAtChange"], 48_100);
-        assert_eq!(alice["backup"], 1_739_900_000);
+        assert_eq!(alice["backup"], "enable");
         assert_eq!(alice["clientServerId"], "commit-us-west");
         assert_eq!(alice["update"], 1_738_150_000);
         assert_eq!(alice["access"], 1_740_086_400);

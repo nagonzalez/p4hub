@@ -558,9 +558,9 @@ fn mock_clients() -> Vec<ClientWorkspace> {
             options: Some("noallwrite noclobber nocompress unlocked nomodtime normdir".into()),
             submit_options: Some("submitunchanged".into()),
             line_end: Some("local".into()),
-            client_type: Some("stream".into()),
+            client_type: Some("writeable".into()),
             stream_at_change: Some(48_100),
-            backup: Some(1_739_900_000),
+            backup: Some("enable".into()),
             client_server_id: Some(COMMIT_US_WEST.into()),
             update: Some(1_738_150_000),
             access: Some(1_740_086_400),
@@ -578,9 +578,9 @@ fn mock_clients() -> Vec<ClientWorkspace> {
             options: Some("noallwrite noclobber nocompress unlocked nomodtime normdir".into()),
             submit_options: Some("submitunchanged".into()),
             line_end: Some("local".into()),
-            client_type: Some("stream".into()),
+            client_type: Some("writeable".into()),
             stream_at_change: None,
-            backup: Some(1_738_900_000),
+            backup: Some("disable".into()),
             client_server_id: None,
             update: Some(1_737_200_000),
             access: Some(1_740_000_000),
@@ -598,7 +598,7 @@ fn mock_clients() -> Vec<ClientWorkspace> {
             options: Some("noallwrite noclobber nocompress unlocked nomodtime normdir".into()),
             submit_options: Some("submitunchanged".into()),
             line_end: Some("local".into()),
-            client_type: Some("stream".into()),
+            client_type: Some("readonly".into()),
             stream_at_change: None,
             backup: None,
             client_server_id: None,
@@ -618,9 +618,9 @@ fn mock_clients() -> Vec<ClientWorkspace> {
             options: Some("noallwrite noclobber nocompress unlocked nomodtime normdir".into()),
             submit_options: Some("submitunchanged".into()),
             line_end: Some("local".into()),
-            client_type: Some("stream".into()),
+            client_type: Some("writeable".into()),
             stream_at_change: None,
-            backup: Some(1_739_500_000),
+            backup: Some("enable".into()),
             client_server_id: None,
             update: Some(1_738_900_000),
             access: Some(1_739_654_400),
@@ -658,9 +658,9 @@ fn mock_clients() -> Vec<ClientWorkspace> {
             options: Some("noallwrite noclobber nocompress unlocked nomodtime normdir".into()),
             submit_options: Some("submitunchanged".into()),
             line_end: Some("local".into()),
-            client_type: Some("stream".into()),
+            client_type: Some("writeable".into()),
             stream_at_change: None,
-            backup: Some(1_739_800_000),
+            backup: Some("disable".into()),
             client_server_id: None,
             update: Some(1_737_900_000),
             access: Some(1_740_172_800),
@@ -678,7 +678,7 @@ fn mock_clients() -> Vec<ClientWorkspace> {
             options: Some("noallwrite noclobber nocompress unlocked nomodtime normdir".into()),
             submit_options: Some("submitunchanged".into()),
             line_end: Some("local".into()),
-            client_type: Some("stream".into()),
+            client_type: Some("readonly".into()),
             stream_at_change: None,
             backup: None,
             client_server_id: None,
@@ -703,7 +703,7 @@ fn mock_clients() -> Vec<ClientWorkspace> {
             // View-based clients omit the optional `Type` field.
             client_type: None,
             stream_at_change: None,
-            backup: Some(1_739_100_000),
+            backup: Some("enable".into()),
             client_server_id: None,
             update: Some(1_739_200_000),
             access: Some(1_739_568_000),
@@ -1183,9 +1183,9 @@ mod tests {
         );
         assert_eq!(alice.submit_options.as_deref(), Some("submitunchanged"));
         assert_eq!(alice.line_end.as_deref(), Some("local"));
-        assert_eq!(alice.client_type.as_deref(), Some("stream"));
+        assert_eq!(alice.client_type.as_deref(), Some("writeable"));
         assert_eq!(alice.stream_at_change, Some(48_100));
-        assert!(alice.backup.is_some());
+        assert_eq!(alice.backup.as_deref(), Some("enable"));
         assert_eq!(alice.client_server_id.as_deref(), Some(COMMIT_US_WEST));
 
         // CI/service clients omit the optional host/root/stream/description
