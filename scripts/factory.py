@@ -109,7 +109,7 @@ MAX_REVIEW_ROUNDS = int(os.environ.get("FACTORY_MAX_REVIEW_ROUNDS", "2"))
 PR_REVIEW_STATE_FILE = Path(
     os.environ.get("FACTORY_REVIEW_STATE_FILE", "/tmp/p4hub-pr-reviews.json")
 )
-PR_DIFF_MAX_CHARS = 20000
+PR_DIFF_MAX_CHARS = int(os.environ.get("FACTORY_PR_DIFF_MAX_CHARS", "200000"))
 
 
 def log(msg: str) -> None:
