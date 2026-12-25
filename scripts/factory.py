@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Lightweight software factory orchestrator for p4hub.
+
+Watches GitHub Issues labeled `ready` (strictly authored by allowlisted
+maintainers), provisions an isolated git worktree per issue, runs the
+containerized `pi` coding worker against Basalt (qwen4), runs the local
+verification gate, and opens a GitHub Pull Request.
+
+Usage:
+  varlock run -- python3 scripts/factory.py --dry-run
+  varlock run -- python3 scripts/factory.py --issue 3
+  varlock run -- python3 scripts/factory.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = os.environ.get("FACTORY_REPO", "nagonzalez/p4hub")
+ALLOWED_AUTHORS = {
+    a.strip()
+    for a in os.environ.get("FACTORY_ALLOWED_AUTHORS", "nagonzalez").split(",")
+    if a.strip()
+}
+WORKER_IMAGE = os.environ.get("FACTORY_WORKER_IMAGE", "p4hub-worker")
+BASALT_MODEL = os.environ.get("BASALT_MODEL", "qwen4")
+MAX_CONCURRENCY = int(os.environ.get("BASALT_MAX_CONCURRENCY", "2"))
+MAX_RETRIES = int(os.environ.get("FACTORY_MAX_RETRIES", "2"))
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+WORKTREES_DIR = REPO_ROOT.parent / f"{REPO_ROOT.name}-worktrees"
+
+
+def run(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    check: bool = True,
+    capture: bool = True,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        check=check,
+        text=True,
+        capture_output=capture,
+        env=env,
+    )
+
+
+def fetch_ready_issues(issue_number: int | None = None) -> list[dict]:
+    if issue_number is not None:
+        res = run(
+            [
+                "gh",
+                "issue",
+                "view",
+                str(issue_number),
+                "--repo",
+                REPO,
+                "--json",
+                "number,title,body,author,labels,state,comments",
+            ]
+        )
+        issues = [json.loads(res.stdout)]
+    else:
+        res = run(
+            [
+                "gh",
+                "issue",
+                "list",
+                "--repo",
+                REPO,
+                "--state",
+                "open",
+                "--label",
+                "ready",
+                "--json",
+                "number,title,body,author,labels,state,comments",
+            ]
+        )
+        issues = json.loads(res.stdout)
+
+    eligible: list[dict] = []
+    for issue in issues:
+        num = issue["number"]
+        author = (issue.get("author") or {}).get("login", "")
+        labels = {lbl["name"] for lbl in issue.get("labels", [])}
+
+        if issue.get("state") != "OPEN":
+            print(f"[skip] #{num}: not open")
+            continue
+        if author not in ALLOWED_AUTHORS:
+            print(f"[skip] #{num}: author '{author}' is not in ALLOWED_AUTHORS")
+            continue
+        if "ready" not in labels:
+            print(f"[skip] #{num}: missing 'ready' label")
+            continue
+        if "in-progress" in labels or "needs-human" in labels:
+            print(f"[skip] #{num}: already labeled in-progress or needs-human")
+            continue
+        if "tier:cloud" in labels:
+            print(f"[skip] #{num}: labeled tier:cloud (handle via Antigravity)")
+            continue
+
+        # Filter comments strictly to allowlisted maintainers (anti-prompt-injection)
+        safe_comments = [
+            c
+            for c in issue.get("comments", [])
+            if (c.get("author") or {}).get("login", "") in ALLOWED_AUTHORS
+        ]
+        issue["comments"] = safe_comments
+        eligible.append(issue)
+
+    return eligible
+
+
+def build_prompt(issue: dict, retry_error: str | None = None) -> str:
+    comments_text = ""
+    if issue.get("comments"):
+        formatted = "\n\n".join(
+            f"Comment by @{c['author']['login']}:\n{c['body']}"
+            for c in issue["comments"]
+        )
+        comments_text = f"\n\n## Maintainer Comments\n{formatted}"
+
+    retry_text = ""
+    if retry_error:
+        retry_text = (
+            "\n\n## Previous Verification Failure (Fix This)\n"
+            f"```\n{retry_error}\n```"
+        )
+
+    return (
+        f"You are working on GitHub Issue #{issue['number']} in {REPO}.\n"
+        "Follow AGENTS.md strictly. Only edit files inside /workspace.\n"
+        "Do NOT run git commit or git push — the host orchestrator handles git & PR creation.\n\n"
+        f"## Issue #{issue['number']}: {issue['title']}\n\n"
+        f"{issue.get('body', '').strip()}"
+        f"{comments_text}"
+        f"{retry_text}\n\n"
+        "Implement the requested changes cleanly, keep edits focused, and summarize what you changed."
+    )
+
+
+def run_verification_gate(worktree: Path) -> tuple[bool, str]:
+    errors: list[str] = []
+
+    # 1. Hygiene & secret check
+    for forbidden in (".env", ".env.local"):
+        if (worktree / forbidden).exists():
+            errors.append(f"Forbidden secret file exists in worktree: {forbidden}")
+    if not (worktree / ".env.schema").exists():
+        errors.append("Missing .env.schema")
+
+    # 2. Python syntax check (if scripts/*.py exist)
+    scripts_dir = worktree / "scripts"
+    if scripts_dir.is_dir():
+        py_files = sorted(scripts_dir.glob("*.py"))
+        if py_files:
+            res = run(
+                ["python3", "-m", "py_compile", *[str(p) for p in py_files]],
+                cwd=worktree,
+                check=False,
+            )
+            if res.returncode != 0:
+                errors.append(f"py_compile failed:\n{res.stderr or res.stdout}")
+
+    if errors:
+        return False, "\n".join(errors)
+    return True, "All local verification checks passed."
+
+
+def set_labels(issue_num: int, add: list[str] | None = None, remove: list[str] | None = None) -> None:
+    cmd = ["gh", "issue", "edit", str(issue_num), "--repo", REPO]
+    for lbl in add or []:
+        cmd.extend(["--add-label", lbl])
+    for lbl in remove or []:
+        cmd.extend(["--remove-label", lbl])
+    run(cmd, check=False)
+
+
+def process_issue(issue: dict) -> bool:
+    num = issue["number"]
+    title = issue["title"]
+    branch = f"factory/issue-{num}"
+    worktree = WORKTREES_DIR / f"issue-{num}"
+    print(f"[#{num}] Starting: {title}")
+
+    set_labels(num, add=["in-progress"])
+    WORKTREES_DIR.mkdir(parents=True, exist_ok=True)
+
+    try:
+        # Ensure fresh origin/main and clean worktree
+        run(["git", "fetch", "origin", "main"], cwd=REPO_ROOT)
+        if worktree.exists():
+            run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
+        run(["git", "branch", "-D", branch], cwd=REPO_ROOT, check=False)
+        run(
+            ["git", "worktree", "add", "-b", branch, str(worktree), "origin/main"],
+            cwd=REPO_ROOT,
+        )
+
+        retry_error: str | None = None
+        last_summary = ""
+        verified = False
+
+        for attempt in range(1, MAX_RETRIES + 1):
+            print(f"[#{num}] Running pi worker (attempt {attempt}/{MAX_RETRIES})...")
+            prompt = build_prompt(issue, retry_error=retry_error)
+            worker_res = run(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "-e",
+                    "BASALT_API_KEY",
+                    "-v",
+                    f"{worktree}:/workspace",
+                    WORKER_IMAGE,
+                    "--offline",
+                    "--no-session",
+                    "--provider",
+                    "basalt",
+                    "--model",
+                    BASALT_MODEL,
+                    "-p",
+                    prompt,
+                ],
+                check=False,
+            )
+            last_summary = (worker_res.stdout or "").strip()
+            if worker_res.returncode != 0:
+                retry_error = (worker_res.stderr or worker_res.stdout or "Worker exited non-zero").strip()
+                print(f"[#{num}] Worker error: {retry_error[:300]}")
+                continue
+
+            ok, gate_msg = run_verification_gate(worktree)
+            if ok:
+                verified = True
+                print(f"[#{num}] Verification gate passed.")
+                break
+            retry_error = gate_msg
+            print(f"[#{num}] Verification gate failed: {gate_msg}")
+
+        # Check if worker actually changed anything
+        status = run(["git", "status", "--porcelain"], cwd=worktree).stdout.strip()
+        if not verified or not status:
+            reason = retry_error or "Worker made no file changes."
+            print(f"[#{num}] Failed: {reason}")
+            set_labels(num, add=["needs-human"], remove=["in-progress"])
+            run(
+                [
+                    "gh",
+                    "issue",
+                    "comment",
+                    str(num),
+                    "--repo",
+                    REPO,
+                    "--body",
+                    f"Factory worker could not complete this issue automatically:\n\n```\n{reason[:1500]}\n```",
+                ],
+                check=False,
+            )
+            return False
+
+        # Commit, push, and open PR from the host (container never holds git/gh creds)
+        run(["git", "add", "-A"], cwd=worktree)
+        commit_msg = f"feat: {title} (#{num})"
+        run(["git", "commit", "-m", commit_msg], cwd=worktree)
+        run(["git", "push", "-u", "origin", branch], cwd=worktree)
+
+        pr_body = (
+            f"Closes #{num}\n\n"
+            f"Automated PR created by `scripts/factory.py` using `pi` + Basalt (`{BASALT_MODEL}`).\n\n"
+            f"### Worker Summary\n{last_summary[:3000] or '(no summary returned)'}\n"
+        )
+        pr_res = run(
+            [
+                "gh",
+                "pr",
+                "create",
+                "--repo",
+                REPO,
+                "--head",
+                branch,
+                "--base",
+                "main",
+                "--title",
+                commit_msg,
+                "--body",
+                pr_body,
+            ],
+            cwd=worktree,
+        )
+        pr_url = pr_res.stdout.strip()
+        print(f"[#{num}] Opened PR: {pr_url}")
+        set_labels(num, remove=["in-progress", "ready"])
+        return True
+
+    finally:
+        if worktree.exists():
+            run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="p4hub lightweight software factory orchestrator")
+    parser.add_argument("--dry-run", action="store_true", help="List eligible issues without running workers")
+    parser.add_argument("--issue", type=int, default=None, help="Process a single specific issue number")
+    args = parser.parse_args()
+
+    if not args.dry_run and not os.environ.get("BASALT_API_KEY"):
+        print("ERROR: BASALT_API_KEY is not set. Run via: varlock run -- python3 scripts/factory.py", file=sys.stderr)
+        return 1
+
+    issues = fetch_ready_issues(issue_number=args.issue)
+    if not issues:
+        print("No eligible ready issues found.")
+        return 0
+
+    if args.dry_run:
+        print(f"Eligible issues ({len(issues)}):")
+        for i in issues:
+            print(f"  - #{i['number']}: {i['title']} (author: @{i['author']['login']})")
+        return 0
+
+    batch = issues[:MAX_CONCURRENCY]
+    print(f"Dispatching {len(batch)} issue(s) with max concurrency {MAX_CONCURRENCY}...")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_CONCURRENCY) as pool:
+        results = list(pool.map(process_issue, batch))
+
+    return 0 if all(results) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
