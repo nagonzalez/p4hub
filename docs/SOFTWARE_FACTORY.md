@@ -217,7 +217,7 @@ Claude and GPT models  Five Hour Limit Remaining  100%
 | Role | Preferred (Gemini pool) | Fallback (Claude and GPT models pool) | Selection env vars |
 | :--- | :--- | :--- | :--- |
 | **Burst** (issue overflow & Basalt-offline fix commits) | `gemini-helium-medium` | **Claude Sonnet** `claude-sonnet-5-5-medium` | `FACTORY_BURST_MODEL` / `FACTORY_CLAUDE_BURST_MODEL` |
-| **Review** (isolated PR review loop) | `gemini-4-neon-xhigh` | **Claude Opus** `claude-opus-5-5-high` | `FACTORY_REVIEW_MODEL` / `FACTORY_CLAUDE_REVIEW_MODEL` |
+| **Review** (isolated PR review loop) | `gemini-4-neon-medium` | **Claude Opus** `claude-opus-5-5-medium` | `FACTORY_REVIEW_MODEL` / `FACTORY_CLAUDE_REVIEW_MODEL` |
 | **Escalate** (final review-fix round before needs-human) | `gemini-4-neon-medium` | **Claude Opus** `claude-opus-5-5-medium` | `FACTORY_REVIEW_ESCALATE_MODEL` / `FACTORY_CLAUDE_ESCALATE_MODEL` |
 
 Every selection is logged with the chosen model & pool (e.g. `Gemini quota low (8% 5h); falling back to claude-sonnet-5-5-medium (100% 5h)`), and PR review/approval comments name the actual reviewer model, including when it is a Claude fallback.
@@ -232,7 +232,7 @@ Every selection is logged with the chosen model & pool (e.g. `Gemini quota low (
 | `FACTORY_GEMINI_MIN_QUOTA_PCT` | `"10"` | Safety floor: the Gemini pool is skipped when remaining 5-hour or weekly quota drops to or below this percentage. |
 | `FACTORY_CLAUDE_MIN_QUOTA_PCT` | `"10"` | Safety floor for the `Claude and GPT models` fallback pool. |
 | `FACTORY_CLAUDE_BURST_MODEL` | `"claude-sonnet-5-5-medium"` | Claude fallback model for issue bursts. |
-| `FACTORY_CLAUDE_REVIEW_MODEL` | `"claude-opus-5-5-high"` | Claude fallback model for the isolated PR reviewer. |
+| `FACTORY_CLAUDE_REVIEW_MODEL` | `"claude-opus-5-5-medium"` | Claude fallback model for the isolated PR reviewer. |
 | `FACTORY_CLAUDE_ESCALATE_MODEL` | `"claude-opus-5-5-medium"` | Claude fallback model for the final cloud escalation round. |
 | `FACTORY_CLAUDE_COOLDOWN_FILE` | `"/tmp/p4hub-claude-cooldown.json"` | Separate cooldown file for the Claude pool (Gemini uses `FACTORY_GEMINI_COOLDOWN_FILE`). |
 
@@ -242,7 +242,7 @@ Related quota/cooldown settings reused by the failover path: `FACTORY_GEMINI_COO
 
 ## Isolated Gemini Neon (XHigh) PR Review Loop
 
-Every factory PR gets an **adversarial second pair of eyes** before it can merge: a fresh, isolated read-only review by the cloud reviewer — **Gemini Neon (XHigh)** (`gemini-4-neon-xhigh` via `agy --mode plan --sandbox`), or **Claude Opus** (`claude-opus-5-5-high`) when the Gemini quota pool is exhausted or in cooldown — followed by an automatic fix loop back to the local `pi` (`qwen4`) worker whenever changes are requested.
+Every factory PR gets an **adversarial second pair of eyes** before it can merge: a fresh, isolated read-only review by the cloud reviewer — **Gemini Neon (Medium)** (`gemini-4-neon-medium`), or **Claude Opus (Medium)** (`claude-opus-5-5-medium`) when the Gemini quota pool is exhausted or in cooldown — followed by an automatic fix loop back to the local `pi` (`qwen4`) worker whenever changes are requested.
 
 Flow (executed by `review_open_prs()` in `scripts/factory.py` on every factory tick, right after CI auto-recovery):
 
@@ -260,8 +260,8 @@ Because the review gates auto-merge, when `FACTORY_REVIEW_ENABLED` is true the o
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `FACTORY_REVIEW_ENABLED` | `"true"` | Set `"false"`/`"0"` to bypass the review loop and merge immediately. |
-| `FACTORY_REVIEW_MODEL` | `"gemini-4-neon-xhigh"` | Antigravity model used for the isolated reviewer (Gemini pool preferred). |
-| `FACTORY_CLAUDE_REVIEW_MODEL` | `"claude-opus-5-5-high"` | Claude fallback reviewer used when the Gemini quota pool is exhausted or in cooldown. |
+| `FACTORY_REVIEW_MODEL` | `"gemini-4-neon-medium"` | Antigravity model used for the isolated reviewer (Gemini pool preferred). |
+| `FACTORY_CLAUDE_REVIEW_MODEL` | `"claude-opus-5-5-medium"` | Claude fallback reviewer used when the Gemini quota pool is exhausted or in cooldown. |
 | `FACTORY_MAX_REVIEW_ROUNDS` | `"2"` | Max REQUEST_CHANGES fix rounds before escalating to `needs-human`. |
 | `FACTORY_REVIEW_STATE_FILE` | `"/tmp/p4hub-pr-reviews.json"` | Per-PR round counters and approved/reviewed head SHAs. |
 
