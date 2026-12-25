@@ -77,9 +77,11 @@ Return the Perforce commit/edge/replica topology snapshot with replication lag, 
 
 The list tools (`p4_list_depots`, `p4_list_streams`, `p4_list_changes`, and
 `p4_get_triggers`) query **every configured commit server** and attribute each
-returned entity to the commit server it came from via `commitServer`. Each
-tool also accepts an optional `commitServer` argument (one `ServerID` or
-several comma-separated) to narrow the fan-out to specific commit servers.
+returned entity to the commit server it came from via `commitServer`,
+`commitGroup`, and `serverId`. Each tool also accepts an optional
+`commitServer` argument (one `ServerID` or several comma-separated) and an
+optional `commitGroup` argument (commit root `ServerID`) to narrow the fan-out
+to specific commit servers.
 
 ### `p4_list_depots`
 
@@ -129,20 +131,23 @@ number) across commit servers before `limit` is applied.
 
 List the read-only Perforce triggers table across every configured commit
 server (via `p4 -ztag triggers -o`, never mutating), each trigger attributed
-to the commit server it lives on. A commit server that rejects the privileged
-`triggers` command is skipped gracefully so the remaining commit servers still
-report their triggers.
+to the commit server it lives on. Entries are returned in table order, one per
+`TriggersN` line of the spec; a trigger name may repeat across multiple path
+mappings and every entry is preserved. A commit server that rejects the
+privileged `triggers` command is skipped gracefully so the remaining commit
+servers still report their triggers.
 
 - **Input schema:**
 
   | Argument | Type | Required | Description |
   | --- | --- | --- | --- |
   | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit triggers to those commit servers. |
+  | `commitGroup` | string | no | Optional commit group (commit root `ServerID`) to limit triggers to that commit group. |
 
-- **Output:** JSON array of triggers, each with `commitServer`, `name`, `triggerType`, `user` (`null` when not set), `application` (`null` when not set), `options` (`null` when not set), `event` (`null` when not set), `where` (`null` when not set), and `remarks` (multiline-safe; `null` when not set).
+- **Output:** JSON array of triggers, each with `commitServer`, `commitGroup`, `serverId`, `index` (position in the commit server's triggers table), `name`, `triggerType` (e.g. `change-commit`, `change-content`, `form-in`, `spec-init`), `path`, `command` (empty when the entry carries no command), and `raw` (the original `TriggersN` spec line).
 
-Non-string `depot` or `commitServer` arguments are rejected with JSON-RPC error
-`-32602` (invalid params).
+Non-string `depot`, `commitServer`, or `commitGroup` arguments are rejected
+with JSON-RPC error `-32602` (invalid params).
 
 ## Example `curl` requests
 

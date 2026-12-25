@@ -717,34 +717,63 @@ pub fn changelist_from_record(record: &HashMap<String, String>) -> Option<Change
     })
 }
 
-/// Maps one `p4 -ztag triggers -o` record onto a typed [`Trigger`],
-/// preserving every field of the official trigger spec. Mirrors the
-/// multi-alias field handling used by [`depot_from_record`]: the trigger name
-/// may arrive as `Trigger` or `name`, the type as `Type` or `type`, and every
-/// remaining trigger spec field is optional (only reported when it carries a
-/// value, e.g. `user` or `remarks`). Records without a trigger name are
-/// skipped. [`Trigger::commit_server`] is stamped by the multi-commit fan-out
-/// in [`P4Client::list_triggers`](super::P4Client::list_triggers).
-pub fn trigger_from_record(record: &HashMap<String, String>) -> Option<Trigger> {
-    let name = ztag_field(record, &["Trigger", "trigger", "name", "Name"])?;
-    if name.is_empty() {
-        return None;
-    }
+/// Parses one `TriggersN` triggers-table entry (`<name> <type> <path>
+/// <command>`) into a typed [`Trigger`].
+///
+/// `p4 -ztag triggers -o` reports the triggers spec as a single record whose
+/// indexed `Triggers0`, `Triggers1`, ... fields each hold one table entry. The
+/// first three whitespace-separated tokens are the trigger name, type (e.g.
+/// `change-commit`, `change-content`, `form-in`), and path; everything after
+/// them is the command (which may itself contain spaces, e.g. arguments like
+/// `%a %g`). Entries with fewer than three tokens are skipped. The entry
+/// keeps its table `index` (the numeric suffix of `TriggersN`) so consumers
+/// can order and key rows even when the same trigger name repeats on
+/// consecutive lines.
+fn trigger_from_entry(index: usize, entry: &str) -> Option<Trigger> {
+    let mut tokens = entry.split_whitespace();
+    let name = tokens.next()?;
+    let trigger_type = tokens.next()?;
+    let path = tokens.next()?;
+    let command = tokens.collect::<Vec<_>>().join(" ");
     Some(Trigger {
         commit_server: String::new(),
         commit_group: String::new(),
         server_id: String::new(),
+        index,
         name: name.to_string(),
-        trigger_type: ztag_field(record, &["Type", "type"])
-            .unwrap_or_default()
-            .to_string(),
-        user: ztag_field(record, &["User", "user"]).map(str::to_string),
-        application: ztag_field(record, &["Application", "application"]).map(str::to_string),
-        options: ztag_field(record, &["Options", "options"]).map(str::to_string),
-        event: ztag_field(record, &["Event", "event"]).map(str::to_string),
-        r#where: ztag_field(record, &["Where", "where"]).map(str::to_string),
-        remarks: ztag_field(record, &["Remarks", "remarks"]).map(str::to_string),
+        trigger_type: trigger_type.to_string(),
+        path: path.to_string(),
+        command,
+        raw: entry.trim().to_string(),
     })
+}
+
+/// Maps one `p4 -ztag triggers -o` spec record onto every [`Trigger`] it
+/// carries, in table order.
+///
+/// The record holds one `TriggersN` field per table entry; entries are
+/// collected in numeric `N` order and **all** are preserved (Perforce
+/// triggers legitimately repeat a name on consecutive lines to map multiple
+/// paths, so entries are never deduplicated). Records without any well-formed
+/// `TriggersN` entry yield an empty list. [`Trigger::commit_server`] is
+/// stamped by the multi-commit fan-out in
+/// [`P4Client::list_triggers`](super::P4Client::list_triggers).
+pub fn triggers_from_record(record: &HashMap<String, String>) -> Vec<Trigger> {
+    let mut indexed: Vec<(usize, &str)> = record
+        .iter()
+        .filter_map(|(key, value)| {
+            let suffix = key.strip_prefix("Triggers")?;
+            suffix
+                .parse::<usize>()
+                .ok()
+                .map(|index| (index, value.as_str()))
+        })
+        .collect();
+    indexed.sort_by_key(|(index, _)| *index);
+    indexed
+        .into_iter()
+        .filter_map(|(index, value)| trigger_from_entry(index, value))
+        .collect()
 }
 
 /// True when `version` carries a real server version rather than the
@@ -980,7 +1009,6 @@ impl P4Client for CliP4Client {
         ordered.sort_by_key(|(index, _, _)| *index);
 
         let mut triggers = Vec::new();
-        let mut seen = HashSet::new();
         for (_, target, result) in ordered {
             let records = match result {
                 Ok(records) => records,
@@ -994,15 +1022,14 @@ impl P4Client for CliP4Client {
                 }
             };
             for record in &records {
-                let Some(mut trigger) = trigger_from_record(record) else {
-                    continue;
-                };
-                trigger.commit_server.clone_from(&target.id);
-                trigger.commit_group.clone_from(&target.commit_group);
-                trigger.server_id.clone_from(&target.id);
-                // One server can report a trigger name only once; other commit
-                // servers legitimately report the same name.
-                if seen.insert((target.id.clone(), trigger.name.clone())) {
+                // Every `TriggersN` entry is preserved in table order: a
+                // trigger name may legitimately repeat on consecutive lines
+                // (e.g. one mapping per depot path), so entries are never
+                // deduplicated.
+                for mut trigger in triggers_from_record(record) {
+                    trigger.commit_server.clone_from(&target.id);
+                    trigger.commit_group.clone_from(&target.commit_group);
+                    trigger.server_id.clone_from(&target.id);
                     triggers.push(trigger);
                 }
             }
@@ -1016,7 +1043,7 @@ mod tests {
     use super::{
         changelist_from_record, depot_from_record, node_from_info, parse_ztag,
         server_node_from_record, server_role_from_service_token, server_role_from_services,
-        server_role_from_type, stream_from_record, trigger_from_record, HealthStatus, ServerRole,
+        server_role_from_type, stream_from_record, triggers_from_record, HealthStatus, ServerRole,
     };
     use crate::p4::{group_by_commit_server, summarize_servers};
     use std::collections::HashMap;
@@ -1119,74 +1146,91 @@ mod tests {
     }
 
     /// Verbatim-shaped `p4 -ztag triggers -o` reference output from a real
-    /// p4d server. The second record's multiline `remarks` contains a blank
-    /// line and continuation text before the next record starts, and the
-    /// trailing record has no trigger name.
+    /// p4d server: a single spec record whose indexed `Triggers0`,
+    /// `Triggers1`, ... fields each hold one `<name> <type> <path> <command>`
+    /// entry. The same trigger name repeats on consecutive lines to map an
+    /// extra path, and one entry carries a multi-argument command.
     const TRIGGERS_FIXTURE: &str = "\
-... Trigger change-submit-notify
-... Type change_submit
-... Application /usr/local/bin/submit-notify
-... Options -a %a -g %g -p %p
-... Event change_submit
-... Where //depot/...
-... Remarks Notify the release team on every submit.
-
-... Trigger pre-publish-validate
-... type change_contents
-... user admin
-... application /opt/scripts/validate.sh
-... options
-... event change_contents
-... where //game/...
-... remarks Line one of the remarks.
-
-Line three after the blank line.
-
-... remarks
+... Triggers0 change-submit-notify change-submit //depot/... /usr/local/bin/notify-submit %a %g %p
+... Triggers1 change-submit-notify change-submit //branch/... /usr/local/bin/notify-submit %a %g
+... Triggers2 pre-publish-validate change-content //game/... /opt/scripts/validate.sh %a
+... Triggers3 form-in-guard form-in *
 ";
 
     #[test]
-    fn parses_ztag_trigger_records_with_full_and_optional_fields() {
+    fn parses_ztag_triggers_o_spec_record_in_table_order() {
         let records = parse_ztag(TRIGGERS_FIXTURE);
         assert_eq!(
             records.len(),
-            3,
-            "blank lines inside multiline remarks must not split trigger records"
+            1,
+            "all `TriggersN` fields belong to a single spec record"
         );
 
-        // Fully populated record (capitalized -ztag keys).
-        let notify = trigger_from_record(&records[0]).expect("notify trigger");
+        let triggers = triggers_from_record(&records[0]);
+        assert_eq!(
+            triggers.len(),
+            4,
+            "every `TriggersN` entry must be preserved, including repeated names"
+        );
+
+        // Entry indices follow the `TriggersN` numeric suffix in table order.
+        assert_eq!(
+            triggers
+                .iter()
+                .map(|trigger| trigger.index)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+
+        let notify = &triggers[0];
         assert_eq!(notify.name, "change-submit-notify");
-        assert_eq!(notify.trigger_type, "change_submit");
-        assert_eq!(notify.user, None);
+        assert_eq!(notify.trigger_type, "change-submit");
+        assert_eq!(notify.path, "//depot/...");
+        assert_eq!(notify.command, "/usr/local/bin/notify-submit %a %g %p");
         assert_eq!(
-            notify.application.as_deref(),
-            Some("/usr/local/bin/submit-notify")
-        );
-        assert_eq!(notify.options.as_deref(), Some("-a %a -g %g -p %p"));
-        assert_eq!(notify.event.as_deref(), Some("change_submit"));
-        assert_eq!(notify.r#where.as_deref(), Some("//depot/..."));
-        assert_eq!(
-            notify.remarks.as_deref(),
-            Some("Notify the release team on every submit.")
+            notify.raw,
+            "change-submit-notify change-submit //depot/... /usr/local/bin/notify-submit %a %g %p"
         );
 
-        // Record with lowercase -ztag keys and an empty `options` value.
-        let validate = trigger_from_record(&records[1]).expect("validate trigger");
+        // The repeated name on the next line is a distinct mapping and must
+        // not be dropped.
+        let repeated = &triggers[1];
+        assert_eq!(repeated.name, "change-submit-notify");
+        assert_eq!(repeated.path, "//branch/...");
+        assert_eq!(repeated.command, "/usr/local/bin/notify-submit %a %g");
+
+        let validate = &triggers[2];
         assert_eq!(validate.name, "pre-publish-validate");
-        assert_eq!(validate.trigger_type, "change_contents");
-        assert_eq!(validate.user.as_deref(), Some("admin"));
-        assert_eq!(
-            validate.options, None,
-            "empty -ztag values must map to None"
-        );
-        assert_eq!(
-            validate.remarks.as_deref(),
-            Some("Line one of the remarks.\n\nLine three after the blank line.")
-        );
+        assert_eq!(validate.trigger_type, "change-content");
+        assert_eq!(validate.path, "//game/...");
+        assert_eq!(validate.command, "/opt/scripts/validate.sh %a");
 
-        // A record without a trigger name is skipped.
-        assert!(trigger_from_record(&records[2]).is_none());
+        // An entry without a command still parses.
+        let guard = &triggers[3];
+        assert_eq!(guard.name, "form-in-guard");
+        assert_eq!(guard.trigger_type, "form-in");
+        assert_eq!(guard.path, "*");
+        assert_eq!(guard.command, "");
+    }
+
+    #[test]
+    fn triggers_from_record_ignores_malformed_and_unrelated_entries() {
+        let mut record = HashMap::new();
+        // An entry with fewer than three tokens is skipped.
+        record.insert("Triggers0".to_string(), "only-two".to_string());
+        // Unrelated spec fields never match the `TriggersN` prefix pattern.
+        record.insert("ServerID".to_string(), "commit-01".to_string());
+        record.insert(
+            "Triggers1".to_string(),
+            "audit change-commit //depot/... /usr/local/bin/audit".to_string(),
+        );
+        let triggers = triggers_from_record(&record);
+        assert_eq!(triggers.len(), 1);
+        assert_eq!(triggers[0].index, 1);
+        assert_eq!(triggers[0].name, "audit");
+
+        // A record without any `TriggersN` field yields no triggers.
+        assert!(triggers_from_record(&HashMap::new()).is_empty());
     }
 
     /// Exact `p4 -ztag depots` reference output from a real p4d 2026.2 server.
@@ -2988,18 +3032,8 @@ esac"#,
                     r#"case "$*" in
 *triggers*) printf '%s\n' "$*" >> '{args_path}'
   printf '%s\n' \
-    '... Trigger change-submit-notify' \
-    '... Type change_submit' \
-    '... Application /usr/local/bin/submit-notify' \
-    '... Options -a %a -g %g -p %p' \
-    '... Event change_submit' \
-    '... Where //depot/...' \
-    '... Remarks Notify the team.' \
-    '' \
-    '... Trigger pre-publish-validate' \
-    '... type change_contents' \
-    '... user admin' \
-    '... where //game/...' ;;
+    '... Triggers0 change-submit-notify change-submit //depot/... /usr/local/bin/notify-submit %a %g %p' \
+    '... Triggers1 pre-publish-validate change-content //game/... /opt/scripts/validate.sh %a' ;;
 *info*) printf '%s\n' '... serverID commit-primary' ;;
 esac"#
                 ),
@@ -3013,11 +3047,12 @@ esac"#
             assert_eq!(triggers[0].commit_group, "commit-primary");
             assert_eq!(triggers[0].server_id, "commit-primary");
             assert_eq!(triggers[0].name, "change-submit-notify");
-            assert_eq!(triggers[0].trigger_type, "change_submit");
-            assert_eq!(triggers[0].remarks.as_deref(), Some("Notify the team."));
+            assert_eq!(triggers[0].trigger_type, "change-submit");
+            assert_eq!(triggers[0].path, "//depot/...");
+            assert_eq!(triggers[0].command, "/usr/local/bin/notify-submit %a %g %p");
             assert_eq!(triggers[1].name, "pre-publish-validate");
-            assert_eq!(triggers[1].user.as_deref(), Some("admin"));
-            assert_eq!(triggers[1].options, None);
+            assert_eq!(triggers[1].trigger_type, "change-content");
+            assert_eq!(triggers[1].index, 1);
 
             let args = std::fs::read_to_string(&args_file).expect("read captured args");
             // Exactly one `triggers` invocation with the read-only `-o` flag.
@@ -3044,7 +3079,7 @@ esac"#
 *triggers*)
   case "$*" in
   *p4a*) printf '%s
-'     '... Trigger change-submit-notify' '... Type change_submit' '... Application /usr/local/bin/notify' '... Where //game/...' ;;
+'     '... Triggers0 change-submit-notify change-submit //game/... /usr/local/bin/notify' '... Triggers1 change-submit-notify change-submit //branch/... /usr/local/bin/notify' ;;
   *) echo 'User admin does not have permission for that command.' >&2
       exit 1 ;;
   esac
@@ -3069,7 +3104,15 @@ esac"#,
                 .iter()
                 .map(|trigger| (trigger.name.as_str(), trigger.commit_server.as_str()))
                 .collect();
-            assert_eq!(attributed, vec![("change-submit-notify", "commit-a")]);
+            // Both `TriggersN` entries of commit-a are preserved, including
+            // the repeated trigger name mapping a second path.
+            assert_eq!(
+                attributed,
+                vec![
+                    ("change-submit-notify", "commit-a"),
+                    ("change-submit-notify", "commit-a")
+                ]
+            );
 
             // The commitServer filter still applies on top of the fan-out.
             assert!(client

@@ -399,78 +399,77 @@ fn mock_changes() -> Vec<Changelist> {
 }
 
 /// Realistic triggers table fixtures for both mock commit servers, shaped
-/// like real `p4 -ztag triggers -o` output: a mix of fully populated triggers
-/// and triggers with missing/optional spec fields.
+/// like real `p4 -ztag triggers -o` output: one entry per `<name> <type>
+/// <path> <command>` table row, with official hyphenated trigger types and a
+/// repeated trigger name mapping multiple paths (entries are never
+/// deduplicated).
 fn mock_triggers() -> Vec<Trigger> {
     vec![
         Trigger {
             commit_server: COMMIT_US_WEST.into(),
             commit_group: COMMIT_US_WEST.into(),
             server_id: COMMIT_US_WEST.into(),
+            index: 0,
             name: "change-submit-notify".into(),
-            trigger_type: "change_submit".into(),
-            user: None,
-            application: Some("/usr/local/bin/submit-notify".into()),
-            options: Some("-a %a -g %g -p %p".into()),
-            event: Some("change_submit".into()),
-            r#where: Some("//game/...".into()),
-            remarks: Some("Notify the release team on every US-west submit.".into()),
+            trigger_type: "change-submit".into(),
+            path: "//game/...".into(),
+            command: "/usr/local/bin/notify-submit %a %g %p".into(),
+            raw: "change-submit-notify change-submit //game/... /usr/local/bin/notify-submit %a %g %p".into(),
         },
         Trigger {
             commit_server: COMMIT_US_WEST.into(),
             commit_group: COMMIT_US_WEST.into(),
             server_id: COMMIT_US_WEST.into(),
+            index: 1,
             name: "pre-publish-validate".into(),
-            trigger_type: "change_contents".into(),
-            user: Some("buildmaster".into()),
-            application: Some("//engine/tools/validate.sh".into()),
-            options: None,
-            event: Some("change_contents".into()),
-            r#where: Some("//engine/...".into()),
-            remarks: Some("Block engine submits that fail path validation.".into()),
+            trigger_type: "change-content".into(),
+            path: "//engine/...".into(),
+            command: "//engine/tools/validate.sh %a".into(),
+            raw: "pre-publish-validate change-content //engine/... //engine/tools/validate.sh %a".into(),
         },
         Trigger {
             commit_server: COMMIT_US_WEST.into(),
             commit_group: COMMIT_US_WEST.into(),
             server_id: COMMIT_US_WEST.into(),
-            name: "form-modify-guard".into(),
-            trigger_type: "form_modify".into(),
-            user: None,
-            application: None,
-            options: None,
-            event: None,
-            r#where: Some("*".into()),
-            remarks: None,
+            index: 2,
+            name: "form-in-guard".into(),
+            trigger_type: "form-in".into(),
+            path: "*".into(),
+            command: String::new(),
+            raw: "form-in-guard form-in *".into(),
         },
         Trigger {
             commit_server: COMMIT_EU_CENTRAL.into(),
             commit_group: COMMIT_EU_CENTRAL.into(),
             server_id: COMMIT_EU_CENTRAL.into(),
+            index: 0,
             name: "change-submit-audit".into(),
-            trigger_type: "change_submit".into(),
-            user: Some("audit".into()),
-            application: Some("/opt/p4/audit-submit".into()),
-            options: Some("-q %a %d".into()),
-            event: Some("change_submit".into()),
-            r#where: Some(
-                "//tools/...
-//spec/..."
-                    .into(),
-            ),
-            remarks: Some("Log EU submits to the compliance archive.".into()),
+            trigger_type: "change-submit".into(),
+            path: "//tools/...".into(),
+            command: "/opt/p4/audit-submit %a %d".into(),
+            raw: "change-submit-audit change-submit //tools/... /opt/p4/audit-submit %a %d".into(),
         },
         Trigger {
             commit_server: COMMIT_EU_CENTRAL.into(),
             commit_group: COMMIT_EU_CENTRAL.into(),
             server_id: COMMIT_EU_CENTRAL.into(),
+            index: 1,
+            name: "change-submit-audit".into(),
+            trigger_type: "change-submit".into(),
+            path: "//spec/...".into(),
+            command: "/opt/p4/audit-submit %a %d".into(),
+            raw: "change-submit-audit change-submit //spec/... /opt/p4/audit-submit %a %d".into(),
+        },
+        Trigger {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            index: 2,
             name: "spec-form-check".into(),
-            trigger_type: "spec_form".into(),
-            user: None,
-            application: Some("//spec/tools/check-form".into()),
-            options: Some("-s %s".into()),
-            event: Some("spec_form".into()),
-            r#where: Some("//spec/...".into()),
-            remarks: None,
+            trigger_type: "spec-init".into(),
+            path: "//spec/...".into(),
+            command: "//spec/tools/check-form %s".into(),
+            raw: "spec-form-check spec-init //spec/... //spec/tools/check-form %s".into(),
         },
     ]
 }
@@ -923,12 +922,14 @@ mod tests {
 
     /// Every mock trigger is attributed to one of the two mock commit
     /// servers with the composite `(commitGroup, serverId)` identity, and the
-    /// fixtures cover both fully populated and sparse trigger specs.
+    /// fixtures use official hyphenated trigger types. A repeated trigger
+    /// name mapping multiple paths is preserved (never deduplicated), and
+    /// entries keep their per-server table index.
     #[tokio::test]
     async fn mock_triggers_are_attributed_and_realistic() {
         let client = MockP4Client;
         let triggers = client.list_triggers(None).await.expect("triggers");
-        assert_eq!(triggers.len(), 5);
+        assert_eq!(triggers.len(), 6);
         for trigger in &triggers {
             assert!(
                 MOCK_COMMIT_SERVERS
@@ -940,6 +941,8 @@ mod tests {
             assert_eq!(trigger.commit_group, trigger.commit_server);
             assert_eq!(trigger.server_id, trigger.commit_server);
             assert!(!trigger.trigger_type.is_empty());
+            assert!(!trigger.path.is_empty());
+            assert!(!trigger.raw.is_empty());
         }
         let us_west: Vec<&str> = triggers
             .iter()
@@ -951,19 +954,27 @@ mod tests {
             vec![
                 "change-submit-notify",
                 "pre-publish-validate",
-                "form-modify-guard"
+                "form-in-guard"
             ]
         );
-        // Sparse fixture: `form-modify-guard` carries only the required fields.
+        // Repeated-name fixture: `change-submit-audit` maps two paths on the
+        // EU commit server and both entries survive.
+        let audit: Vec<&Trigger> = triggers
+            .iter()
+            .filter(|trigger| trigger.name == "change-submit-audit")
+            .collect();
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[0].path, "//tools/...");
+        assert_eq!(audit[1].path, "//spec/...");
+        assert_eq!(audit[0].index, 0);
+        assert_eq!(audit[1].index, 1);
+        // Entry without a command still parses with an empty command.
         let sparse = triggers
             .iter()
-            .find(|trigger| trigger.name == "form-modify-guard")
-            .expect("sparse trigger");
-        assert_eq!(sparse.user, None);
-        assert_eq!(sparse.application, None);
-        assert_eq!(sparse.options, None);
-        assert_eq!(sparse.event, None);
-        assert_eq!(sparse.remarks, None);
+            .find(|trigger| trigger.name == "form-in-guard")
+            .expect("command-less trigger");
+        assert_eq!(sparse.command, "");
+        assert_eq!(sparse.path, "*");
     }
 
     /// `commitServer` filters accept either the server `ServerID` or its `p4`
@@ -980,14 +991,21 @@ mod tests {
             .iter()
             .map(|trigger| trigger.name.as_str())
             .collect();
-        assert_eq!(names, vec!["change-submit-audit", "spec-form-check"]);
+        assert_eq!(
+            names,
+            vec![
+                "change-submit-audit",
+                "change-submit-audit",
+                "spec-form-check"
+            ]
+        );
         assert!(triggers
             .iter()
             .all(|trigger| trigger.commit_server == COMMIT_EU_CENTRAL));
 
         // `None` means "no filter"; an empty filter list matches nothing, and
         // an unknown server matches nothing either.
-        assert_eq!(client.list_triggers(None).await.unwrap().len(), 5);
+        assert_eq!(client.list_triggers(None).await.unwrap().len(), 6);
         assert_eq!(client.list_triggers(Some(&[])).await.unwrap().len(), 0);
         assert!(client
             .list_triggers(filters(Some("commit-ap-south")).as_deref())

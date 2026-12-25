@@ -173,7 +173,7 @@ pub async fn handle_mcp(
                     },
                     {
                         "name": "p4_get_triggers",
-                        "description": "List the read-only Perforce triggers table across every configured commit server (via `p4 -ztag triggers -o`, never mutating), each trigger attributed to the commit server it lives on, with its type, user, application, options, event, where, and (multiline-safe) remarks.",
+                        "description": "List the read-only Perforce triggers table across every configured commit server (via `p4 -ztag triggers -o`, never mutating), each trigger attributed to the commit server it lives on, with its name, type, path, command, and table index. Entries are preserved in table order; a trigger name may repeat across multiple path mappings.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {

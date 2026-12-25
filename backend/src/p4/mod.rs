@@ -230,9 +230,11 @@ pub struct Changelist {
 /// A read-only entry of the Perforce triggers table, as reported by
 /// `p4 -ztag triggers -o`.
 ///
-/// Mirrors the complete official trigger spec field set (name, type, user,
-/// application, options, event, where, remarks) including the optional
-/// fields that only appear for some triggers.
+/// `p4 -ztag triggers -o` prints the triggers spec as a single record whose
+/// indexed `Triggers0`, `Triggers1`, ... fields each hold one
+/// `<name> <type> <path> <command>` table entry. Every entry is preserved in
+/// table order (a trigger name may legitimately repeat on consecutive lines
+/// to map additional paths), so entries carry their `TriggersN` index.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Trigger {
@@ -244,24 +246,23 @@ pub struct Trigger {
     pub commit_group: String,
     /// `ServerID` of the commit server this trigger was read from.
     pub server_id: String,
-    /// Trigger name reported by `p4 -ztag triggers -o`.
+    /// Position of this entry in the commit server's triggers table, parsed
+    /// from the numeric suffix of its `TriggersN` `-ztag` field.
+    pub index: usize,
+    /// Trigger name (first token of the `TriggersN` entry).
     pub name: String,
-    /// Trigger type (e.g. `change_submit`, `form_modify`, `rmtigger`,
-    /// `spec_form`) reported by the `type` field.
+    /// Trigger type (second token), e.g. `change-commit`, `change-content`,
+    /// `change-submit`, `change-spec`, `form-in`, `form-out`, `spec-init`,
+    /// or `spec-sync`.
     pub trigger_type: String,
-    /// Optional user restriction reported by the `user` field.
-    pub user: Option<String>,
-    /// Optional program path invoked by the trigger (`application` field).
-    pub application: Option<String>,
-    /// Optional arguments/options passed to the program (`options` field).
-    pub options: Option<String>,
-    /// Optional Perforce event the trigger fires on (`event` field).
-    pub event: Option<String>,
-    /// Optional file/path scope the trigger applies to (`where` field).
-    pub r#where: Option<String>,
-    /// Optional multiline remarks (`remarks` field), made multiline-safe by
-    /// the holistic `parse_ztag` parser.
-    pub remarks: Option<String>,
+    /// Depot/file path the trigger applies to (third token of the entry).
+    pub path: String,
+    /// Command invoked by the trigger (everything after the path token,
+    /// re-joined with single spaces).
+    pub command: String,
+    /// Raw `TriggersN` spec line this entry was parsed from, for display and
+    /// debugging fidelity.
+    pub raw: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

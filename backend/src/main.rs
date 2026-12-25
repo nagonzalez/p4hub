@@ -457,7 +457,7 @@ mod tests {
         let text = json["result"]["content"][0]["text"].as_str().unwrap();
         let triggers: Value = serde_json::from_str(text).unwrap();
         let triggers = triggers.as_array().unwrap();
-        assert_eq!(triggers.len(), 5);
+        assert_eq!(triggers.len(), 6);
         assert!(triggers.iter().all(|trigger| {
             trigger["commitServer"]
                 .as_str()
@@ -475,7 +475,14 @@ mod tests {
             .iter()
             .map(|trigger| trigger["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, vec!["change-submit-audit", "spec-form-check"]);
+        assert_eq!(
+            names,
+            vec![
+                "change-submit-audit",
+                "change-submit-audit",
+                "spec-form-check"
+            ]
+        );
 
         // A non-string commitServer argument is rejected with -32602.
         let json = call_triggers(json!({ "commitServer": 42 })).await;
@@ -500,16 +507,16 @@ mod tests {
         let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
         let json: Value = serde_json::from_slice(&body).unwrap();
         let triggers = json.as_array().unwrap();
-        assert_eq!(triggers.len(), 5);
+        assert_eq!(triggers.len(), 6);
         let first = &triggers[0];
         assert_eq!(first["name"], "change-submit-notify");
-        assert_eq!(first["triggerType"], "change_submit");
+        assert_eq!(first["triggerType"], "change-submit");
+        assert_eq!(first["path"], "//game/...");
+        assert_eq!(first["command"], "/usr/local/bin/notify-submit %a %g %p");
+        assert_eq!(first["index"], 0);
         assert_eq!(first["commitServer"], "commit-us-west");
         assert_eq!(first["commitGroup"], "commit-us-west");
         assert_eq!(first["serverId"], "commit-us-west");
-
-        // Optional fields serialize as null when absent.
-        assert!(first["user"].is_null());
 
         // `?commitServer=` narrows the table and accepts server names.
         let res = test_app()
@@ -530,7 +537,14 @@ mod tests {
             .iter()
             .map(|trigger| trigger["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, vec!["change-submit-audit", "spec-form-check"]);
+        assert_eq!(
+            names,
+            vec![
+                "change-submit-audit",
+                "change-submit-audit",
+                "spec-form-check"
+            ]
+        );
     }
 
     #[tokio::test]

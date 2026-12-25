@@ -50,7 +50,7 @@ export function changeMatchesQuery(change: Changelist, query: string): boolean {
   );
 }
 
-/** Case-insensitive trigger search across name, type, user, application, options, event, where, and remarks. */
+/** Case-insensitive trigger search across name, type, path, command, and the raw spec line. */
 export function triggerMatchesQuery(trigger: Trigger, query: string): boolean {
   if (!query) return true;
   const needle = query.trim().toLowerCase();
@@ -58,12 +58,9 @@ export function triggerMatchesQuery(trigger: Trigger, query: string): boolean {
   return (
     trigger.name.toLowerCase().includes(needle) ||
     trigger.triggerType.toLowerCase().includes(needle) ||
-    (trigger.user?.toLowerCase().includes(needle) ?? false) ||
-    (trigger.application?.toLowerCase().includes(needle) ?? false) ||
-    (trigger.options?.toLowerCase().includes(needle) ?? false) ||
-    (trigger.event?.toLowerCase().includes(needle) ?? false) ||
-    (trigger.where?.toLowerCase().includes(needle) ?? false) ||
-    (trigger.remarks?.toLowerCase().includes(needle) ?? false)
+    trigger.path.toLowerCase().includes(needle) ||
+    trigger.command.toLowerCase().includes(needle) ||
+    trigger.raw.toLowerCase().includes(needle)
   );
 }
 

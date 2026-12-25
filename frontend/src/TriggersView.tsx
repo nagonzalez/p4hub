@@ -8,22 +8,24 @@ import {
   uniqueCommitServers,
 } from './utils';
 
-/** Badge tone for a trigger type (`change_submit`, `form_modify`, ...). */
+/** Badge tone for a trigger type (`change-submit`, `form-in`, ...). */
 const TYPE_BADGE: Record<string, string> = {
-  change_submit:
+  'change-commit':
     'bg-emerald-500/10 text-emerald-700 ring-1 ring-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300',
-  change_commit:
+  'change-submit':
     'bg-emerald-500/10 text-emerald-700 ring-1 ring-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300',
-  change_contents:
+  'change-content':
     'bg-sky-500/10 text-sky-700 ring-1 ring-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300',
-  change_spec:
+  'change-spec':
     'bg-sky-500/10 text-sky-700 ring-1 ring-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300',
-  form_modify:
+  'form-in':
     'bg-amber-500/10 text-amber-700 ring-1 ring-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300',
-  spec_form:
+  'form-out':
+    'bg-amber-500/10 text-amber-700 ring-1 ring-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300',
+  'spec-init':
     'bg-violet-500/10 text-violet-700 ring-1 ring-violet-500/30 dark:bg-violet-500/15 dark:text-violet-300',
-  rmtigger:
-    'bg-rose-500/10 text-rose-700 ring-1 ring-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300',
+  'spec-sync':
+    'bg-violet-500/10 text-violet-700 ring-1 ring-violet-500/30 dark:bg-violet-500/15 dark:text-violet-300',
 };
 
 const TYPE_BADGE_FALLBACK =
@@ -43,7 +45,7 @@ function TriggerRow({ trigger }: { trigger: Trigger }) {
       <td className="whitespace-nowrap px-4 py-3">
         <span
           className="inline-flex items-center gap-1.5 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100"
-          title={trigger.name}
+          title={trigger.raw}
         >
           <Zap className="h-3.5 w-3.5 shrink-0 text-amber-500 dark:text-amber-400" />
           <span className="max-w-56 truncate">{trigger.name}</span>
@@ -60,61 +62,25 @@ function TriggerRow({ trigger }: { trigger: Trigger }) {
       <td className="whitespace-nowrap px-4 py-3">
         <CommitServerBadge commitServer={trigger.commitServer} />
       </td>
-      <td className="whitespace-nowrap px-4 py-3 text-sm text-slate-700 dark:text-slate-300">
-        {trigger.user || <EmptyCell />}
+      <td className="whitespace-nowrap px-4 py-3">
+        <span
+          className="inline-block max-w-44 truncate rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+          title={`Path: ${trigger.path}`}
+        >
+          {trigger.path || <EmptyCell />}
+        </span>
       </td>
       <td className="w-full max-w-0 px-4 py-3">
-        {trigger.application && (
+        {trigger.command ? (
           <p
-            className="mb-0.5 truncate font-mono text-xs text-slate-600 dark:text-slate-300"
-            title={`Application: ${trigger.application}`}
+            className="truncate font-mono text-xs text-slate-600 dark:text-slate-300"
+            title={trigger.command}
           >
-            {trigger.application}
+            {trigger.command}
           </p>
-        )}
-        {trigger.options && (
-          <p
-            className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400"
-            title={`Options: ${trigger.options}`}
-          >
-            {trigger.options}
-          </p>
-        )}
-        {!trigger.application && !trigger.options && <EmptyCell />}
-      </td>
-      <td className="whitespace-nowrap px-4 py-3">
-        {trigger.event ? (
-          <span
-            className="inline-block max-w-40 truncate rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300"
-            title={`Event: ${trigger.event}`}
-          >
-            {trigger.event}
-          </span>
         ) : (
           <EmptyCell />
         )}
-      </td>
-      <td className="whitespace-nowrap px-4 py-3">
-        {trigger.where ? (
-          <span
-            className="inline-block max-w-44 truncate rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300"
-            title={`Where: ${trigger.where}`}
-          >
-            {trigger.where}
-          </span>
-        ) : (
-          <EmptyCell />
-        )}
-      </td>
-      <td className="px-4 py-3">
-        <p
-          className="max-w-64 truncate text-sm text-slate-700 dark:text-slate-300"
-          title={trigger.remarks ?? undefined}
-        >
-          {trigger.remarks || (
-            <span className="text-slate-400 dark:text-slate-500">No remarks</span>
-          )}
-        </p>
       </td>
     </tr>
   );
@@ -131,11 +97,15 @@ export default function TriggersView() {
   // narrows or empties the table never collapses the other filter pills.
   const [knownServers, setKnownServers] = useState<string[]>([]);
 
-  const load = useCallback(async () => {
+  // `refresh=true` bypasses the server-side cache TTL so an explicit Refresh
+  // click always forces a fresh `p4 -ztag triggers -o` query.
+  const load = useCallback(async (refresh = false) => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/v1/triggers');
+      const res = await fetch(
+        refresh ? '/api/v1/triggers?refresh=true' : '/api/v1/triggers',
+      );
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as Trigger[];
       setTriggers(data);
@@ -197,14 +167,14 @@ export default function TriggersView() {
             type="search"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search triggers, type, user, path…"
+            placeholder="Search triggers, type, path, command…"
             aria-label="Search triggers"
             className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500/50 focus:outline-none focus:ring-1 focus:ring-indigo-500/30 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-100 dark:placeholder:text-slate-500"
           />
         </div>
         <button
           type="button"
-          onClick={() => void load()}
+          onClick={() => void load(true)}
           className="inline-flex items-center gap-1.5 self-start rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -244,23 +214,23 @@ export default function TriggersView() {
 
           {filtered.length > 0 ? (
             <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900/70 dark:shadow-none">
-              <table className="w-full min-w-[64rem] border-collapse text-left">
+              <table className="w-full min-w-[48rem] border-collapse text-left">
                 <thead>
                   <tr className="border-b border-slate-200 text-xs uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:text-slate-400">
                     <th scope="col" className="px-4 py-3 font-medium">Trigger</th>
                     <th scope="col" className="px-4 py-3 font-medium">Type</th>
                     <th scope="col" className="px-4 py-3 font-medium">Commit Server</th>
-                    <th scope="col" className="px-4 py-3 font-medium">User</th>
-                    <th scope="col" className="w-full min-w-48 px-4 py-3 font-medium">Application / Options</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Event</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Where</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Remarks</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Path</th>
+                    <th scope="col" className="w-full min-w-48 px-4 py-3 font-medium">Command</th>
                   </tr>
                 </thead>
                 <tbody>
                   {filtered.map((trigger) => (
                     <TriggerRow
-                      key={`${trigger.commitServer}:${trigger.name}`}
+                      // The commit server plus the `TriggersN` table index is
+                      // unique even when one trigger name repeats across
+                      // multiple path mappings.
+                      key={`${trigger.commitServer}:${trigger.index}`}
                       trigger={trigger}
                     />
                   ))}

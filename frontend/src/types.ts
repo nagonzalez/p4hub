@@ -151,20 +151,16 @@ export interface Trigger {
   commitGroup: string;
   /** `ServerID` of the commit server this trigger lives on. */
   serverId: string;
-  /** Trigger name reported by `p4 -ztag triggers -o`. */
+  /** Position of this entry in the commit server's triggers table (from its `TriggersN` `-ztag` field). */
+  index: number;
+  /** Trigger name (first token of the `TriggersN` entry). May repeat when one trigger maps multiple paths. */
   name: string;
-  /** Trigger type (e.g. `change_submit`, `form_modify`, `spec_form`). */
+  /** Trigger type (e.g. `change-commit`, `change-content`, `form-in`, `spec-init`). */
   triggerType: string;
-  /** Optional user restriction reported by the trigger spec. */
-  user: string | null;
-  /** Optional program path invoked by the trigger. */
-  application: string | null;
-  /** Optional arguments/options passed to the program. */
-  options: string | null;
-  /** Optional Perforce event the trigger fires on. */
-  event: string | null;
-  /** Optional file/path scope the trigger applies to. */
-  where: string | null;
-  /** Multiline-safe trigger remarks. */
-  remarks: string | null;
+  /** Depot/file path the trigger applies to. */
+  path: string;
+  /** Command invoked by the trigger (may be empty). */
+  command: string;
+  /** Raw `TriggersN` spec line this entry was parsed from. */
+  raw: string;
 }
