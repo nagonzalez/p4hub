@@ -4,6 +4,9 @@
 .env.*.local
 !.env.schema
 
+# Optional p4 CLI binary used to bake the runtime image (see Dockerfile)
+/p4
+
 # Rust
 backend/target/
 

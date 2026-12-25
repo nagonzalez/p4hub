@@ -2,9 +2,17 @@ services:
   p4hub:
     build:
       context: .
+      # To bake a host p4 binary (placed at ./p4) into the image instead of
+      # mounting it at runtime, uncomment:
+      # args:
+      #   P4_RUNTIME: runtime-p4
     image: p4hub:latest
     ports:
       - "3001:3001"
+    # Mount the host p4 CLI when running with P4HUB_PROVIDER=cli (uncomment
+    # and adjust the path if your p4 binary lives elsewhere):
+    # volumes:
+    #   - /usr/local/bin/p4:/usr/local/bin/p4:ro
     environment:
       # Provider: "mock" (default, no live Perforce server needed) or "cli"
       # (official p4 CLI runner).
@@ -12,6 +20,8 @@ services:
       # Perforce server address(es) — used when P4HUB_PROVIDER=cli.
       # Multiple commit/edge ports can be supplied comma-separated, e.g. "1666:root,1667:edge"
       P4PORT: ${P4PORT:-}
+      # Perforce user for CLI authentication — used when P4HUB_PROVIDER=cli.
+      P4USER: ${P4USER:-}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:3001/api/v1/health"]
