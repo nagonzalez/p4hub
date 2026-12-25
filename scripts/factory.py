@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import fcntl
 import json
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 REPO = os.environ.get("FACTORY_REPO", "nagonzalez/p4hub")
@@ -35,6 +37,12 @@ MAX_RETRIES = int(os.environ.get("FACTORY_MAX_RETRIES", "2"))
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKTREES_DIR = REPO_ROOT.parent / f"{REPO_ROOT.name}-worktrees"
+LOCK_FILE = Path(os.environ.get("FACTORY_LOCK_FILE", "/tmp/p4hub-factory.lock"))
+
+
+def log(msg: str) -> None:
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(f"[{ts}] {msg}", flush=True)
 
 
 def run(
@@ -366,23 +374,35 @@ def main() -> int:
         print("ERROR: BASALT_API_KEY is not set. Run via: varlock run -- python3 scripts/factory.py", file=sys.stderr)
         return 1
 
-    issues = fetch_ready_issues(issue_number=args.issue)
-    if not issues:
-        print("No eligible ready issues found.")
+    # Acquire a non-blocking lockfile so periodic launchd/cron ticks never overlap
+    lock_fh = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("Another factory run is already in progress; exiting.")
         return 0
 
-    if args.dry_run:
-        print(f"Eligible issues ({len(issues)}):")
-        for i in issues:
-            print(f"  - #{i['number']}: {i['title']} (author: @{i['author']['login']})")
-        return 0
+    try:
+        issues = fetch_ready_issues(issue_number=args.issue)
+        if not issues:
+            log("No eligible ready issues found.")
+            return 0
 
-    batch = issues[:MAX_CONCURRENCY]
-    print(f"Dispatching {len(batch)} issue(s) with max concurrency {MAX_CONCURRENCY}...")
-    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_CONCURRENCY) as pool:
-        results = list(pool.map(process_issue, batch))
+        if args.dry_run:
+            log(f"Eligible issues ({len(issues)}):")
+            for i in issues:
+                print(f"  - #{i['number']}: {i['title']} (author: @{i['author']['login']})")
+            return 0
 
-    return 0 if all(results) else 1
+        batch = issues[:MAX_CONCURRENCY]
+        log(f"Dispatching {len(batch)} issue(s) with max concurrency {MAX_CONCURRENCY}...")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_CONCURRENCY) as pool:
+            results = list(pool.map(process_issue, batch))
+
+        return 0 if all(results) else 1
+    finally:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        lock_fh.close()
 
 
 if __name__ == "__main__":
