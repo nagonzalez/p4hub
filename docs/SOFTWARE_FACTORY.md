@@ -135,6 +135,18 @@ Zero inbound internet ports are required because `<orchestrator-host>` polls Git
 
 ---
 
+## Parallelism & Throughput (Parallelize-First)
+
+The factory is built around a **Parallelize-First** principle: every stage of the pipeline is designed to run as much safe work in parallel as possible, within strict capacity and isolation limits:
+
+- **Reviews run concurrently with dispatch.** `review_open_prs()` executes on every factory tick independently of new-issue dispatch — open PR reviews and fresh issue workers make progress in the same cycle, never serialized behind each other.
+- **Multi-server `p4` queries fan out.** Any code path that queries several commit servers (health probes, topology data, `CliP4Client` record fetches) issues the per-server queries concurrently, respecting the repo's Multi-Commit-Server-First convention.
+- **Independent verification steps run in parallel.** The verification gate's hygiene, backend, and frontend checks are independent and can be executed concurrently; only their aggregate result gates the PR.
+- **Issues are sliced for concurrency.** Epics are decomposed into small, non-overlapping slices (disjoint files/areas) so multiple `pi` workers can run simultaneously without worktree or file conflicts.
+- **Throughput is capped, correctness is not.** Concurrency always stays within `BASALT_MAX_CONCURRENCY` (local `qwen4` slots) and `FACTORY_BURST_CONCURRENCY` (Gemini overflow), and every worker keeps an isolated `git worktree` branch. Parallelism never means shared branches, racing commits, or exceeding hardware/quota limits — when capacity is exhausted, issues simply stay `ready` until a slot frees up.
+
+---
+
 ## Security & Trust Boundary (Public Repo Guardrails)
 
 An autonomous coding agent triggered by GitHub Issues is a high-value target for **prompt injection** if untrusted users can file issues or comment on a public repo. The factory enforces defense-in-depth:
