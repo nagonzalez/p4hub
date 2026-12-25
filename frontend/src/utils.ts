@@ -72,13 +72,15 @@ export function uniqueCommitServers<T extends { commitServer: string }>(
  * Whether `commitServer` passes a multi-commit-server selection.
  *
  * An empty selection is the `All` pill and matches every commit server;
- * otherwise the entity must belong to one of the selected servers.
+ * otherwise the entity must belong to one of the selected servers. The
+ * entity ID is trimmed so it matches the normalized pills produced by
+ * `uniqueCommitServers` even when it carries stray whitespace.
  */
 export function commitServerMatches(
   commitServer: string,
   selected: readonly string[],
 ): boolean {
-  return selected.length === 0 || selected.includes(commitServer);
+  return selected.length === 0 || selected.includes(commitServer.trim());
 }
 
 /** Human-readable label for every official Helix Core server/service role. */

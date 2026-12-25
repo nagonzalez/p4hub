@@ -58,7 +58,7 @@ function DepotRow({ depot }: { depot: Depot }) {
         </p>
         {depot.extra && (
           <p
-            className="inline-flex max-w-full items-center gap-1 truncate text-[11px] text-slate-400 dark:text-slate-500"
+            className="inline-flex max-w-full items-center gap-1 truncate text-[11px] text-slate-500 dark:text-slate-400"
             title={`Remote depot server: ${depot.extra}`}
           >
             <Globe className="h-3 w-3 shrink-0" aria-hidden="true" />
@@ -67,7 +67,7 @@ function DepotRow({ depot }: { depot: Depot }) {
         )}
         {depot.specMap && (
           <p
-            className="mb-0.5 truncate font-mono text-[11px] text-slate-400 dark:text-slate-500"
+            className="mb-0.5 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400"
             title={`Spec: ${depot.specMap}`}
           >
             spec: {depot.specMap}
@@ -326,7 +326,7 @@ export default function DepotsStreamsView() {
                       <th scope="col" className="px-4 py-3 font-medium">Depot</th>
                       <th scope="col" className="px-4 py-3 font-medium">Type</th>
                       <th scope="col" className="px-4 py-3 font-medium">Commit Server</th>
-                      <th scope="col" className="w-full px-4 py-3 font-medium">Map</th>
+                      <th scope="col" className="w-full min-w-48 px-4 py-3 font-medium">Map</th>
                       <th scope="col" className="px-4 py-3 font-medium">Description</th>
                       <th scope="col" className="px-4 py-3 font-medium">Updated</th>
                       <th scope="col" className="px-4 py-3 font-medium">Depth</th>

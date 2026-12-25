@@ -172,6 +172,15 @@ describe('commit server filtering helpers', () => {
     expect(commitServerMatches('p4-commit-01', selected)).toBe(false);
   });
 
+  it('matches selected servers even when the entity ID has stray whitespace', () => {
+    // `uniqueCommitServers` trims IDs when building pills; matching must
+    // tolerate the same whitespace on the entity side.
+    const selected = ['commit-us-west'];
+    expect(commitServerMatches('commit-us-west', selected)).toBe(true);
+    expect(commitServerMatches('  commit-us-west  ', selected)).toBe(true);
+    expect(commitServerMatches('\tcommit-eu-central', selected)).toBe(false);
+  });
+
   it('narrows a multi-server dataset the way the views combine filters', () => {
     const rows = [
       { commitServer: 'p4-commit-01', name: 'game' },

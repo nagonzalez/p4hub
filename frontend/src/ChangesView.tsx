@@ -104,6 +104,7 @@ export default function ChangesView() {
   // clicked while a slower request is still in flight.
   const requestIdRef = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
 
   // Filter on the server before the `limit` is applied so each selected
   // commit server contributes up to `limit` rows, not a shared slice of All.
@@ -120,25 +121,15 @@ export default function ChangesView() {
     setLoading(true);
     setError(null);
     try {
-      const [res, topologyRes] = await Promise.all([
-        fetch(`/api/v1/changes?limit=${limit}${serverParam}`, {
-          signal: controller.signal,
-        }),
-        fetch('/api/v1/topology', { signal: controller.signal }),
-      ]);
+      const res = await fetch(`/api/v1/changes?limit=${limit}${serverParam}`, {
+        signal: controller.signal,
+      });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      // Await the body before updating state so a re-render can never observe
+      // `(new changes, old topologyServers)` mid-flight.
       const data = (await res.json()) as Changelist[];
       if (requestId !== requestIdRef.current) return;
       setChanges(data);
-      // A topology failure only shrinks the pill list; the changelists
-      // themselves still load.
-      if (topologyRes.ok) {
-        const topology = (await topologyRes.json()) as TopologySnapshot;
-        if (requestId !== requestIdRef.current) return;
-        setTopologyServers(topology.groups.map((group) => group.commitServer.id));
-      } else {
-        setTopologyServers([]);
-      }
     } catch (err) {
       if (requestId !== requestIdRef.current) return;
       setError(err instanceof Error ? err.message : 'Failed to load changelists');
@@ -146,6 +137,29 @@ export default function ChangesView() {
       if (requestId === requestIdRef.current) setLoading(false);
     }
   }, [limit, serverParam]);
+
+  // Topology is fetched independently of the changelist request: a network or
+  // JSON failure only shrinks the pill list, it can never replace the view
+  // with an error banner. Previously discovered servers are kept on failure
+  // so pills (and the current selection) survive a transient topology outage.
+  const loadTopology = useCallback(async () => {
+    try {
+      const res = await fetch('/api/v1/topology');
+      if (!res.ok) return;
+      const topology = (await res.json()) as TopologySnapshot;
+      if (!mountedRef.current) return;
+      setTopologyServers(topology.groups.map((group) => group.commitServer.id));
+    } catch {
+      // Keep any previously discovered commit servers.
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     void load();
@@ -157,6 +171,12 @@ export default function ChangesView() {
       requestIdRef.current += 1;
     };
   }, [load]);
+
+  // Topology is loaded once on mount (and on explicit Refresh); changing the
+  // `limit` or commit server selection never re-fetches it.
+  useEffect(() => {
+    void loadTopology();
+  }, [loadTopology]);
 
   // Commit server pills discovered from the topology and the loaded changelists.
   const commitServerOptions = useMemo(
@@ -220,7 +240,10 @@ export default function ChangesView() {
           </label>
           <button
             type="button"
-            onClick={() => void load()}
+            onClick={() => {
+              void load();
+              void loadTopology();
+            }}
             className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />

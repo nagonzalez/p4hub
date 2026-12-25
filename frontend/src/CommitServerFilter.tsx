@@ -5,13 +5,16 @@ import { Database } from 'lucide-react';
  * (depot, stream, changelist, ...) belongs to.
  */
 export function CommitServerBadge({ commitServer }: { commitServer: string }) {
+  // Trim so a whitespace-only ID renders 'unknown', consistent with
+  // `uniqueCommitServers` ignoring blank pills.
+  const label = commitServer.trim() || 'unknown';
   return (
     <span
       className="inline-flex max-w-44 items-center gap-1.5 rounded-full bg-violet-500/10 px-2.5 py-0.5 text-xs font-medium text-violet-700 ring-1 ring-violet-500/30 dark:bg-violet-500/15 dark:text-violet-300 dark:ring-violet-500/40"
-      title={`Commit server: ${commitServer || 'unknown'}`}
+      title={`Commit server: ${label}`}
     >
       <Database className="h-3 w-3 shrink-0" aria-hidden="true" />
-      <span className="truncate font-mono">{commitServer || 'unknown'}</span>
+      <span className="truncate font-mono">{label}</span>
     </span>
   );
 }
