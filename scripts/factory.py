@@ -335,8 +335,11 @@ DEP_DIRECTIVE_RE = re.compile(
     r"^[ \t>]*(?:Depends[ \t-]?On|Blocked[ \t-]?By)[ \t]*:[ \t]*(.+?)[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
-# `#123` / `org/repo#123`-style issue references inside a directive line.
-ISSUE_REF_RE = re.compile(r"#(\d+)")
+# Local issue references (`#123`) inside a directive line. The negative
+# lookbehind rejects cross-repo references like `other-org/other-repo#123`
+# (their `#` is preceded by a word character), which must never resolve to a
+# local issue of this repository.
+ISSUE_REF_RE = re.compile(r"(?<![\w/])#(\d+)")
 
 # Node statuses used by the --dag visualization and their Mermaid colors.
 DAG_STATUS_COLORS = {
@@ -350,25 +353,44 @@ DAG_STATUS_COLORS = {
 }
 
 
+def _strip_fenced_code(body: str) -> str:
+    """Remove Markdown fenced code blocks (``` / ~~~) from an issue body so
+    directive-shaped example lines inside code fences are never parsed as
+    real dependency declarations."""
+    lines: list[str] = []
+    in_fence = False
+    for line in body.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            lines.append(line)
+    return "\n".join(lines)
+
+
 def parse_issue_dependencies(body: str | None, self_number: int | None = None) -> list[int]:
     """Parse explicit dependency directives (`Depends-On:` / `Blocked-By:`)
     from an issue body.
 
     Only issue references on directive lines count (a stray `#123` mention in
-    prose is not a dependency). Self-references are ignored and duplicates are
-    collapsed, preserving declaration order.
+    prose is not a dependency), directive-shaped lines inside fenced code
+    blocks are ignored, and cross-repo references (`other-repo#123`) never
+    resolve to local issues. Self-references, references to nonexistent
+    issues (`#0`), and duplicates are ignored/collapsed, preserving
+    declaration order.
     """
     deps: list[int] = []
-    for match in DEP_DIRECTIVE_RE.finditer(body or ""):
+    for match in DEP_DIRECTIVE_RE.finditer(_strip_fenced_code(body or "")):
         for ref in ISSUE_REF_RE.findall(match.group(1)):
             num = int(ref)
-            if num != self_number and num not in deps:
+            if num >= 1 and num != self_number and num not in deps:
                 deps.append(num)
     return deps
 
 
 def fetch_issue_meta(num: int) -> dict | None:
-    """Fetch {number, state, title, body, labels} for a single issue.
+    """Fetch {number, state, title, body, author, labels} for a single issue.
 
     Returns None when the issue could not be fetched (network error, 404, or
     unparseable output); callers treat None as "unknown/upstream still open"
@@ -383,7 +405,7 @@ def fetch_issue_meta(num: int) -> dict | None:
             "--repo",
             REPO,
             "--json",
-            "number,state,title,body,labels",
+            "number,state,title,body,author,labels",
         ],
         check=False,
     )
@@ -398,10 +420,20 @@ def fetch_issue_meta(num: int) -> dict | None:
 
 
 def _is_open_issue(meta: dict | None) -> bool:
-    """True when an upstream is still open (or unknown -> safe hold)."""
+    """True when an upstream is still open (or unknown -> safe hold).
+
+    Fails closed: an issue is only considered merged/closed when its state is
+    explicitly "CLOSED"; a missing or unexpected state (or unknown metadata)
+    keeps holding the downstream issue.
+    """
     if meta is None:
         return True
-    return (meta.get("state") or "").upper() == "OPEN"
+    return (meta.get("state") or "").upper() != "CLOSED"
+
+
+def _issue_author_login(issue: dict | None) -> str:
+    """Extract the GitHub login of an issue/PR `author` field (empty when absent)."""
+    return ((issue or {}).get("author") or {}).get("login", "")
 
 
 def build_issue_dependency_graph(
@@ -413,8 +445,19 @@ def build_issue_dependency_graph(
     directives are resolved recursively (bounded by DEP_MAX_RESOLVE fetches)
     so transitive chains and cycles can be detected.
 
+    Every input issue is seeded into `meta` up front (they are open by
+    definition), so a `ready` issue that depends on another `ready` issue is
+    never re-fetched and cycles through it cannot be missed by a failed or
+    budget-cut redundant fetch. Upstream directives are expanded ONLY for
+    allowlisted maintainers (public-repo trust boundary: a community-authored
+    issue must not be able to forge cycles or fan out the fetch budget), while
+    the upstream `state` is always honored. Every fetch is attempted at most
+    once (`attempted`), and unbatched candidates beyond the fetch budget
+    always set `truncated`.
+
     Returns (meta, deps_map, truncated):
-    - meta:      {issue_number: {state, title, body, labels}} for fetched deps
+    - meta:      {issue_number: {state, title, body, author, labels}} for the
+                 input issues and every fetched dependency
     - deps_map:  {issue_number: [declared dependency numbers]}
     - truncated: True when the fetch budget cut off resolution (unresolved
                  dependencies are then treated as open -> safe hold)
@@ -424,15 +467,39 @@ def build_issue_dependency_graph(
         issue["number"]: parse_issue_dependencies(issue.get("body"), issue["number"])
         for issue in issues
     }
+    # Seed meta from the input (open) issues so they are never re-fetched.
+    for issue in issues:
+        num = issue["number"]
+        if num in meta:
+            continue
+        labels = issue.get("labels")
+        if isinstance(labels, list):
+            labels = {lbl["name"] for lbl in labels if isinstance(lbl, dict) and "name" in lbl}
+        meta[num] = {
+            "number": num,
+            "state": issue.get("state") or "OPEN",
+            "title": issue.get("title"),
+            "body": issue.get("body"),
+            "author": issue.get("author"),
+            "labels": labels if isinstance(labels, set) else set(),
+        }
 
     truncated = False
     frontier = sorted({dep for deps in deps_map.values() for dep in deps})
+    attempted: set[int] = set()
     fetched = 0
-    while frontier and fetched < DEP_MAX_RESOLVE:
-        batch = [n for n in frontier if n not in meta][: DEP_MAX_RESOLVE - fetched]
-        if not batch:
-            truncated = bool(frontier)
+    while True:
+        candidates = [n for n in frontier if n not in meta and n not in attempted]
+        if not candidates:
             break
+        budget = DEP_MAX_RESOLVE - fetched
+        if budget <= 0:
+            truncated = True
+            break
+        if len(candidates) > budget:
+            truncated = True
+        batch = candidates[:budget]
+        attempted.update(batch)
         fetched += len(batch)
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=min(DEP_FETCH_CONCURRENCY, len(batch))
@@ -440,53 +507,76 @@ def build_issue_dependency_graph(
             for num, result in zip(batch, pool.map(fetch_issue_meta, batch)):
                 if result is not None:
                     meta[num] = result
-        # Expand the directives of every OPEN upstream for transitive resolution.
+        # Expand the directives of every OPEN, allowlisted upstream for
+        # transitive resolution. Non-allowlisted upstreams still hold their
+        # downstream issues via `state` (safe hold), but their bodies are
+        # never parsed for directives.
         expanded: list[int] = []
         for num in batch:
             m = meta.get(num)
             if m is None or not _is_open_issue(m):
                 continue
+            if _issue_author_login(m) not in ALLOWED_AUTHORS:
+                continue
             deps_map[num] = parse_issue_dependencies(m.get("body"), num)
-            expanded.extend(d for d in deps_map[num] if d not in meta)
-        frontier = list(dict.fromkeys(expanded))
-    if frontier:
-        truncated = True
+            expanded.extend(
+                d for d in deps_map[num] if d not in meta and d not in attempted
+            )
+        if expanded:
+            frontier = list(dict.fromkeys(frontier + expanded))
     return meta, deps_map, truncated
 
 
 def detect_dependency_cycles(
     meta: dict[int, dict], deps_map: dict[int, list[int]]
 ) -> list[list[int]]:
-    """Find dependency cycles over the resolved DAG (depth-first, 3-color).
+    """Find dependency cycles over the resolved DAG via Tarjan's strongly
+    connected components algorithm.
 
     Only OPEN issues carry outgoing edges (a closed/merged upstream is a leaf),
-    so a cycle means every issue on it is blocked forever. Each cycle is
-    returned as the node path from the first back-edge target around to that
-    target (inclusive on both ends), e.g. [98, 99, 98].
+    so every strongly connected component of size >= 2 means all of its issues
+    are blocked forever. Unlike a 3-color DFS back-edge scan, Tarjan's SCC
+    deterministically reports EVERY cycle member regardless of traversal
+    order (e.g. `4 -> [2, 5]`, `2 -> 3`, `3 -> 4`, `5 -> 2` yields the single
+    component [2, 3, 4, 5]). Each cycle is returned as the sorted list of its
+    member issue numbers, e.g. [98, 99] (no duplicated endpoints).
     """
-    WHITE, GREY, BLACK = 0, 1, 2
-    color: dict[int, int] = {}
+    index_counter = 0
+    index: dict[int, int] = {}
+    lowlink: dict[int, int] = {}
+    on_stack: set[int] = set()
     stack: list[int] = []
     cycles: list[list[int]] = []
 
-    def visit(node: int) -> None:
-        color[node] = GREY
+    def strongconnect(node: int) -> None:
+        nonlocal index_counter
+        index[node] = lowlink[node] = index_counter
+        index_counter += 1
         stack.append(node)
+        on_stack.add(node)
         for dep in deps_map.get(node, []):
             m = meta.get(dep)
             if m is None or not _is_open_issue(m):
                 continue
-            state = color.get(dep, WHITE)
-            if state == GREY:
-                cycles.append(stack[stack.index(dep):])
-            elif state == WHITE:
-                visit(dep)
-        stack.pop()
-        color[node] = BLACK
+            if dep not in index:
+                strongconnect(dep)
+                lowlink[node] = min(lowlink[node], lowlink[dep])
+            elif dep in on_stack:
+                lowlink[node] = min(lowlink[node], index[dep])
+        if lowlink[node] == index[node]:
+            scc: list[int] = []
+            while True:
+                w = stack.pop()
+                on_stack.discard(w)
+                scc.append(w)
+                if w == node:
+                    break
+            if len(scc) >= 2:
+                cycles.append(sorted(scc))
 
-    for node in list(deps_map):
-        if color.get(node, WHITE) == WHITE:
-            visit(node)
+    for node in sorted(deps_map):
+        if node not in index:
+            strongconnect(node)
     return cycles
 
 
@@ -494,9 +584,17 @@ def flag_dependency_cycles(cycles: list[list[int]], meta: dict[int, dict]) -> No
     """Escalate cycle members to a human: one explanatory comment + the
     `needs-human` label on every issue participating in a dependency cycle.
 
-    The `needs-human` label also keeps the issue out of future ready-queue
-    fetches, so a flagged cycle is never re-examined until a human fixes the
-    dependency declarations and removes the label.
+    Idempotent & trust-boundary safe (AGENTS.md public repo rules):
+    - Issues already carrying `needs-human` are never re-commented or
+      re-labeled, so a flagged upstream cycle cannot spam duplicate comments
+      on every subsequent tick.
+    - Issues authored by non-allowlisted users (or with unknown metadata) are
+      never commented on or labeled — the factory only ever writes to
+      maintainer issues.
+
+    A `ready` issue that merely depends on a flagged cycle member keeps its
+    `ready` label and stays blocked (safe hold): once a human fixes the cycle
+    declarations, the issue dispatches on the very next tick automatically.
     """
     flagged: set[int] = set()
     for cycle in cycles:
@@ -515,7 +613,22 @@ def flag_dependency_cycles(cycles: list[list[int]], meta: dict[int, dict]) -> No
             if num in flagged:
                 continue
             flagged.add(num)
-            title = (meta.get(num) or {}).get("title")
+            m = meta.get(num)
+            author = _issue_author_login(m)
+            if m is None or author not in ALLOWED_AUTHORS:
+                log(
+                    f"[#{num}] Dependency cycle member authored by non-allowlisted "
+                    f"user '{author or 'unknown'}'; skipping comment/label "
+                    "(public-repo trust boundary)."
+                )
+                continue
+            if "needs-human" in ((m or {}).get("labels") or set()):
+                log(
+                    f"[#{num}] Dependency cycle member already flagged needs-human; "
+                    "not re-commenting (idempotent)."
+                )
+                continue
+            title = (m or {}).get("title")
             log(
                 f"[#{num}] Dependency cycle flagged ({arrow}"
                 + (f": {title})" if title else ")")
@@ -571,55 +684,118 @@ def plan_ready_issue_dispatch(
     return dispatchable, blocked, cycles, meta
 
 
+def _safe_fetch_open_factory_prs() -> list[dict]:
+    """fetch_open_factory_prs() that degrades to an empty list on gh errors
+    (--dag is read-only observability and must never crash on a gh failure)."""
+    try:
+        return fetch_open_factory_prs()
+    except (subprocess.SubprocessError, OSError):
+        return []
+
+
+def _fetch_in_progress_issues() -> list[dict]:
+    """Open issues currently labeled `in-progress` (they do not match the
+    `ready` queue query), used to seed the --dag visualization."""
+    try:
+        res = run(
+            [
+                "gh",
+                "issue",
+                "list",
+                "--repo",
+                REPO,
+                "--state",
+                "open",
+                "--label",
+                "in-progress",
+                "--json",
+                "number,title,body,author,labels,state",
+            ],
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return []
+    if res.returncode != 0:
+        return []
+    try:
+        return json.loads(res.stdout)
+    except ValueError:
+        return []
+
+
 def render_dependency_dag() -> str:
     """Render the active issue dependency DAG as ASCII + a Mermaid snippet.
 
-    Nodes are the open `ready` issues plus every upstream referenced by their
-    `Depends-On:` / `Blocked-By:` directives. Each node is annotated with its
-    factory state: ready, blocked (waiting on which upstreams), in-progress,
-    in-review (open factory PR), merged (closed upstream), cycle, or open.
+    Nodes are the open `ready` issues, the active `in-progress` issues, the
+    issues linked to open factory PRs (in-review), plus every upstream
+    referenced by their `Depends-On:` / `Blocked-By:` directives. Each node is
+    annotated with its factory state: ready, blocked (waiting on which
+    upstreams), in-progress, in-review (open factory PR), merged (closed
+    upstream), cycle, or open. The open-factory-PR listing and the
+    in-progress issue listing run concurrently (parallelize-first factory).
     """
     ready = fetch_ready_issues()
-    meta, deps_map, _truncated = build_issue_dependency_graph(ready)
+    # Parallelize the two independent gh listings (parallelize-first factory).
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        prs_future = pool.submit(_safe_fetch_open_factory_prs)
+        inprog_future = pool.submit(_fetch_in_progress_issues)
+        prs = prs_future.result()
+        inprog = inprog_future.result()
+
+    in_review: set[int] = set()
+    for pr in prs:
+        linked = linked_issue_number(pr)
+        if linked is not None:
+            in_review.add(linked)
+
+    active: list[dict] = list(ready)
+    seen: set[int] = {i["number"] for i in ready}
+    for issue in inprog:
+        num = issue.get("number")
+        if num is None or num in seen:
+            continue
+        seen.add(num)
+        active.append(issue)
+    # In-review issues may carry neither `ready` nor `in-progress`: fetch the
+    # ones not already covered so they are seeded into the graph.
+    for num in sorted(in_review - seen):
+        m = fetch_issue_meta(num)
+        if m is not None and _is_open_issue(m):
+            seen.add(num)
+            active.append(m)
+
+    meta, deps_map, truncated = build_issue_dependency_graph(active)
     cycles = detect_dependency_cycles(meta, deps_map)
     cycle_nums = {n for cyc in cycles for n in cyc}
     ready_nums = {i["number"] for i in ready}
     labels_by_num = {
-        i["number"]: {lbl["name"] for lbl in i.get("labels", [])} for i in ready
+        i["number"]: {lbl["name"] for lbl in i.get("labels", []) if isinstance(lbl, dict)}
+        for i in ready
     }
-    in_review: set[int] = set()
-    try:
-        for pr in fetch_open_factory_prs():
-            linked = linked_issue_number(pr)
-            if linked is not None:
-                in_review.add(linked)
-    except subprocess.CalledProcessError:
-        pass
 
     dep_nums = {d for deps in deps_map.values() for d in deps}
-    nodes = sorted(ready_nums | dep_nums | set(deps_map))
+    nodes = sorted(ready_nums | dep_nums | set(deps_map) | in_review)
 
     def status_of(num: int) -> tuple[str, list[int]]:
         if num in cycle_nums:
             return "cycle", []
+        # State first: a closed upstream with a stale `in-progress` label is
+        # merged, not in-progress.
+        if not _is_open_issue(meta.get(num)):
+            return "merged", []
         labels = labels_by_num.get(num)
         if labels is None:
             labels = (meta.get(num) or {}).get("labels") or set()
-        if "in-progress" in labels:
-            return "in-progress", []
         if num in in_review:
             return "in-review", []
+        if "in-progress" in labels:
+            return "in-progress", []
         deps = deps_map.get(num)
         if deps:
             open_deps = [d for d in deps if _is_open_issue(meta.get(d))]
             if open_deps:
                 return "blocked", open_deps
         if num not in ready_nums:
-            m = meta.get(num)
-            if m is None:
-                return "open", []
-            if not _is_open_issue(m):
-                return "merged", []
             return "open", []
         return "ready", []
 
@@ -630,8 +806,13 @@ def render_dependency_dag() -> str:
         f"  repo: {REPO}",
         f"  open ready issues: {len(ready)}",
         f"  nodes: {len(nodes)} (ready issues + referenced upstreams)",
-        "",
     ]
+    if truncated:
+        lines.append(
+            "  note: dependency resolution was truncated (DEP_MAX_RESOLVE budget); "
+            "unresolved dependencies are treated as open."
+        )
+    lines.append("")
     for n in nodes:
         st, open_deps = statuses[n]
         note = ""
@@ -2689,7 +2870,25 @@ def dispatch_ready_issues(args: argparse.Namespace) -> bool:
                     )
             else:
                 flag_dependency_cycles(cycles, meta)
+        total_ready = len(issues)
         issues = dispatchable
+        if not issues:
+            # Every ready issue is blocked or on a dependency cycle: return
+            # before the Basalt health probe / worker dispatch phase so a
+            # blocked tick never probes health or sizes a worker pool from an
+            # empty issue list.
+            log(
+                f"Dependency DAG: all {total_ready} ready issue(s) are blocked or "
+                "on a dependency cycle; nothing to dispatch this tick."
+            )
+            if args.dry_run:
+                for i in blocked:
+                    deps = ", ".join(f"#{d}" for d in i.get("open_dependencies", []))
+                    print(
+                        f"  - #{i['number']}: {i['title']} "
+                        f"(author: @{i['author']['login']}) [BLOCKED, waiting on {deps}]"
+                    )
+            return True
     else:
         log("Dependency DAG scheduler disabled (FACTORY_DAG_ENABLED=false).")
 
