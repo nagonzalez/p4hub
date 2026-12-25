@@ -33,6 +33,7 @@ set -euo pipefail
 
 INIT_MARKER="${P4ROOT}/.p4hub-initialized"
 JOURNAL_DIR="${P4ROOT}/journals"
+JOURNAL_FILE="${JOURNAL_DIR}/journal"
 CLIENT_PORT="localhost:${P4_PORT}"
 
 log() { echo "[p4d-entrypoint] $*"; }
@@ -97,18 +98,18 @@ first_boot_init() {
   ckpt="$(find_checkpoint)"
   if [ -n "$ckpt" ]; then
     log "restoring Sample Depot checkpoint: ${ckpt}"
-    p4d -r "$P4ROOT" -jd "$JOURNAL_DIR" -jr "$ckpt"
+    p4d -r "$P4ROOT" -J "$JOURNAL_FILE" -jr "$ckpt"
   else
     err "no Sample Depot checkpoint found under ${P4_SAMPLE_DIR}; starting with an empty depot"
   fi
 
   # 2. Schema upgrade.
   log "running schema upgrade (p4d -xu)"
-  p4d -r "$P4ROOT" -jd "$JOURNAL_DIR" -xu
+  p4d -r "$P4ROOT" -J "$JOURNAL_FILE" -xu
 
   # 3. Temporary p4d for trimming, then stop it.
   log "starting temporary p4d on ${P4_LISTEN} for depot trimming"
-  p4d -r "$P4ROOT" -jd "$JOURNAL_DIR" -p "$P4_LISTEN" &
+  p4d -r "$P4ROOT" -J "$JOURNAL_FILE" -p "$P4_LISTEN" &
   local p4d_pid=$!
 
   if ! wait_for_p4d "$CLIENT_PORT"; then
@@ -158,4 +159,4 @@ fi
 
 # Foreground p4d on 0.0.0.0:1666 (or $P4_LISTEN).
 log "starting p4d: root=${P4ROOT} listen=${P4_LISTEN} ServerID=${P4_SERVER_ID}"
-exec p4d -r "$P4ROOT" -jd "$JOURNAL_DIR" -p "$P4_LISTEN"
+exec p4d -r "$P4ROOT" -J "$JOURNAL_FILE" -p "$P4_LISTEN"
