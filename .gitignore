@@ -1,0 +1,8 @@
+# Local secrets (keep .env.schema tracked in git)
+.env
+.env.local
+.env.*.local
+!.env.schema
+
+# OS / Editor
+.DS_Store
