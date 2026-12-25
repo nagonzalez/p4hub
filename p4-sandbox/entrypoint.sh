@@ -144,7 +144,9 @@ first_boot_init() {
   #    then set security=0 for local PoC passwordless bruno super access.
   log "running schema upgrade (p4d -xu)"
   p4d -r "$P4ROOT" -J "$JOURNAL_FILE" -xu
-  p4d -r "$P4ROOT" -xD "$P4_SERVER_ID"
+  if [ ! -f "${P4ROOT}/server.id" ]; then
+    p4d -r "$P4ROOT" -xD "$P4_SERVER_ID"
+  fi
 
   log "running one-time startup upgrade pass before setting security=0"
   p4d -r "$P4ROOT" -J "$JOURNAL_FILE" -p "$P4_LISTEN" &
@@ -193,22 +195,27 @@ first_boot_init() {
 first_boot_init_studio() {
   log "first boot (studio): initializing empty depot at ${P4ROOT}"
 
-  # 1. Initialize an empty depot and register the commit ServerID.
-  p4d -r "$P4ROOT" -J "$JOURNAL_FILE" -xD "$P4_SERVER_ID"
+  # 1. Initialize an empty depot and register the commit ServerID (idempotent on retry).
+  if [ ! -f "${P4ROOT}/server.id" ]; then
+    p4d -r "$P4ROOT" -J "$JOURNAL_FILE" -xD "$P4_SERVER_ID"
+  fi
 
   # 2. Schema upgrade + one brief startup to complete 2026.1+ startup upgrades
-  #    (which otherwise bump security to 4), then set security=0 for local PoC
-  #    passwordless bruno super access.
+  #    (which otherwise enable secure-by-default: security=4,
+  #    dm.user.noautocreate=2, dm.info.hide=1), then relax those configurables
+  #    for local PoC passwordless bruno super access and seeding.
   log "running schema upgrade (p4d -xu)"
   p4d -r "$P4ROOT" -J "$JOURNAL_FILE" -xu
 
-  log "running one-time startup upgrade pass before setting security=0"
+  log "running one-time startup upgrade pass before relaxing 2026.1+ defaults"
   p4d -r "$P4ROOT" -J "$JOURNAL_FILE" -p "$P4_LISTEN" &
   local upgrade_pid=$!
   wait_for_p4d "$CLIENT_PORT" || true
   kill "$upgrade_pid" 2>/dev/null || true
   wait "$upgrade_pid" 2>/dev/null || true
   p4d -r "$P4ROOT" "-cset security=0"
+  p4d -r "$P4ROOT" "-cset dm.user.noautocreate=0"
+  p4d -r "$P4ROOT" "-cset dm.info.hide=0"
 
   # 3. Temporary p4d for seeding the studio depot, then stop it.
   log "starting temporary p4d on ${P4_LISTEN} for studio seeding"
