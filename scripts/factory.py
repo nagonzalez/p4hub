@@ -484,6 +484,8 @@ def process_issue(issue: dict) -> bool:
                         "-e",
                         "BASALT_API_KEY",
                         "-e",
+                        "BASALT_OPENAI_BASE_URL",
+                        "-e",
                         "CARGO_TARGET_DIR=/cargo-target",
                         "-v",
                         "p4hub-cargo-registry:/usr/local/cargo/registry",

@@ -2,7 +2,7 @@
   "providers": {
     "basalt": {
       "name": "Basalt (Local)",
-      "baseUrl": "http://basalt.noeg.ai:8080/v1",
+      "baseUrl": "http://localhost:8080/v1",
       "api": "openai-completions",
       "apiKey": "$BASALT_API_KEY",
       "models": [
