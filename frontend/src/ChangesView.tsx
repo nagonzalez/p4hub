@@ -1,7 +1,13 @@
 import { GitPullRequestArrow, RefreshCw, Search } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import CommitServerFilter, { CommitServerBadge } from './CommitServerFilter';
 import type { Changelist } from './types';
-import { changeMatchesQuery, formatTimestamp } from './utils';
+import {
+  changeMatchesQuery,
+  commitServerMatches,
+  formatTimestamp,
+  uniqueCommitServers,
+} from './utils';
 
 const LIMIT_OPTIONS = [10, 25, 50, 100, 200];
 
@@ -33,6 +39,9 @@ function ChangeRow({ change }: { change: Changelist }) {
           <GitPullRequestArrow className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
           {change.change}
         </span>
+      </td>
+      <td className="whitespace-nowrap px-4 py-3">
+        <CommitServerBadge commitServer={change.commitServer} />
       </td>
       <td className="whitespace-nowrap px-4 py-3">
         <span
@@ -85,6 +94,8 @@ export default function ChangesView() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [limit, setLimit] = useState(25);
+  // Selected commit server IDs (empty = All); options are discovered from data.
+  const [selectedServers, setSelectedServers] = useState<string[]>([]);
   // Guards against out-of-order responses when `limit` changes or Refresh is
   // clicked while a slower request is still in flight.
   const requestIdRef = useRef(0);
@@ -123,10 +134,24 @@ export default function ChangesView() {
     };
   }, [load]);
 
+  // Commit server pills discovered from the loaded changelists.
+  const commitServerOptions = useMemo(() => uniqueCommitServers(changes), [changes]);
+  // A stale selection (server no longer present after refresh) is ignored so
+  // the table never renders empty with no active pill visible.
+  const activeServers = useMemo(
+    () => selectedServers.filter((server) => commitServerOptions.includes(server)),
+    [selectedServers, commitServerOptions],
+  );
+
   const query = search.trim().toLowerCase();
   const filtered = useMemo(
-    () => changes.filter((change) => changeMatchesQuery(change, query)),
-    [changes, query],
+    () =>
+      changes.filter(
+        (change) =>
+          commitServerMatches(change.commitServer, activeServers) &&
+          changeMatchesQuery(change, query),
+      ),
+    [changes, activeServers, query],
   );
 
   return (
@@ -170,6 +195,12 @@ export default function ChangesView() {
         </div>
       </div>
 
+      <CommitServerFilter
+        servers={commitServerOptions}
+        selected={activeServers}
+        onChange={setSelectedServers}
+      />
+
       {error && (
         <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-700 dark:text-rose-200">
           Unable to load recent changelists from <code className="font-mono">/api/v1/changes</code>:{' '}
@@ -194,10 +225,11 @@ export default function ChangesView() {
 
           {filtered.length > 0 ? (
             <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900/70 dark:shadow-none">
-              <table className="w-full min-w-[48rem] border-collapse text-left">
+              <table className="w-full min-w-[56rem] border-collapse text-left">
                 <thead>
                   <tr className="border-b border-slate-200 text-xs uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:text-slate-400">
                     <th scope="col" className="px-4 py-3 font-medium">CL</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Commit Server</th>
                     <th scope="col" className="px-4 py-3 font-medium">Status</th>
                     <th scope="col" className="px-4 py-3 font-medium">User</th>
                     <th scope="col" className="px-4 py-3 font-medium">Client</th>
@@ -207,7 +239,10 @@ export default function ChangesView() {
                 </thead>
                 <tbody>
                   {filtered.map((change) => (
-                    <ChangeRow key={change.change} change={change} />
+                    <ChangeRow
+                      key={`${change.commitServer}:${change.change}`}
+                      change={change}
+                    />
                   ))}
                 </tbody>
               </table>
@@ -216,7 +251,7 @@ export default function ChangesView() {
             <p className="text-sm text-slate-500 dark:text-slate-400">
               {changes.length === 0
                 ? 'No recent changelists found.'
-                : 'No changelists match the current search.'}
+                : 'No changelists match the current search or commit server filter.'}
             </p>
           )}
         </section>
