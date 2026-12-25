@@ -1,9 +1,10 @@
 # syntax=docker/dockerfile:1
 
 # Runtime stage selector:
-#   runtime    — default image without the p4 CLI (P4HUB_PROVIDER=mock)
-#   runtime-p4 — bakes the ./p4 binary from the build context into the image
-#                for P4HUB_PROVIDER=cli (see README.md for details)
+#   runtime    — default image; installs the official p4 CLI (Helix Core
+#                2025.2) on PATH so P4HUB_PROVIDER=cli works out of the box
+#   runtime-p4 — runtime plus a host p4 binary from the build context (./p4)
+#                overriding the baked-in CLI (see README.md for details)
 ARG P4_RUNTIME=runtime
 
 # ---------------------------------------------------------------------------
@@ -44,11 +45,25 @@ RUN touch src/main.rs && cargo build --release
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 
+# Official Perforce p4 CLI on PATH so P4HUB_PROVIDER=cli works without host
+# binary mounts (issue #48). Installed from the pinned official Perforce
+# package-repository .deb — the same 2025.2 release as the p4-sandbox p4d
+# server; bump P4_CLI_DEB_VERSION when the pool refreshes. Extracting the deb
+# with dpkg-deb avoids adding the Perforce apt repo/GPG key and keeps the
+# image build reproducible.
+ARG P4_CLI_DEB_VERSION=2025.2-3148719~noble
+
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
-  && rm -rf /var/lib/apt/lists/*
+  && rm -rf /var/lib/apt/lists/* \
+  && curl -fsSL -o /tmp/p4-cli.deb \
+    "https://package.perforce.com/apt/ubuntu/pool/release/p/perforce/p4-cli-base_${P4_CLI_DEB_VERSION}_amd64.deb" \
+  && dpkg-deb -x /tmp/p4-cli.deb /tmp/p4-cli \
+  && install -m 0755 /tmp/p4-cli/opt/perforce/bin/p4 /usr/local/bin/p4 \
+  && rm -rf /tmp/p4-cli.deb /tmp/p4-cli \
+  && p4 -V
 
 COPY --from=backend-build /backend/target/release/p4hub-server /usr/local/bin/p4hub-server
 COPY --from=frontend-build /frontend/dist /srv/www
@@ -65,16 +80,15 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 CMD ["/usr/local/bin/p4hub-server"]
 
 # ---------------------------------------------------------------------------
-# Stage 4 — optional p4-enabled runtime
+# Stage 4 — optional runtime-p4 override (custom p4 binary)
 #
-# Bakes the official p4 CLI into the image for P4HUB_PROVIDER=cli. Place the
-# binary at ./p4 in the build context first, e.g.:
+# The default runtime stage already installs the official p4 CLI (2025.2), so
+# P4HUB_PROVIDER=cli needs no extra build args. Use this stage only to
+# override the baked-in CLI with a specific p4 binary from the build context
+# (e.g. to run against a different p4 version):
 #
 #   cp "$(command -v p4)" p4
 #   docker build --build-arg P4_RUNTIME=runtime-p4 .
-#
-# Alternatively (and preferred when the host already has p4), mount the host
-# binary at runtime instead — see docker-compose.yml and README.md.
 # ---------------------------------------------------------------------------
 FROM runtime AS runtime-p4
 COPY p4 /usr/local/bin/p4

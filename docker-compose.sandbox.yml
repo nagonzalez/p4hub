@@ -1,0 +1,92 @@
+# ---------------------------------------------------------------------------
+# docker-compose.sandbox.yml — live p4d sandbox PoC overlay (issue #48).
+#
+# One-command stack:
+#   docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d --build
+#
+# Brings up:
+#   - p4-commit-01:     license-free p4d 2025.2 commit server (Perforce Sample
+#                       Depot, port 1666, bruno as super user), built from
+#                       p4-sandbox/Dockerfile.p4d
+#   - p4-sandbox-trim:  one-shot job trimming the Sample Depot to the Helix
+#                       Core free-tier budgets (<= 5 users, <= 20 clients)
+#   - p4hub (override): P4HUB_PROVIDER=cli pointed at p4-commit-01:1666
+#
+# Verify with:
+#   ./p4-sandbox/smoke-test.sh
+#
+# Tear down (keep depot data):
+#   docker compose -f docker-compose.yml -f docker-compose.sandbox.yml down
+# Tear down (reset depot data):
+#   docker compose -f docker-compose.yml -f docker-compose.sandbox.yml down -v
+# ---------------------------------------------------------------------------
+
+services:
+  p4-commit-01:
+    build:
+      context: .
+      dockerfile: p4-sandbox/Dockerfile.p4d
+    image: p4d-sandbox:latest
+    ports:
+      - "1666:1666"
+    volumes:
+      - p4-commit-01-data:/p4root
+    healthcheck:
+      # p4d 2025.2 grants `super` users passwordless access, so no login is
+      # needed. start_period covers the first-boot Sample Depot restore +
+      # schema upgrade; a passing check during the brief temporary-server
+      # window is harmless because p4hub also waits for the trim job below.
+      test: ["CMD", "p4", "-p", "localhost:1666", "info"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 90s
+
+  # One-shot trim of the seeded Sample Depot down to the free-tier budgets
+  # (<= 5 users, <= 20 clients, bruno kept super). The image entrypoint also
+  # runs p4-sandbox/trim-sample-depot.sh, but that script currently misparses
+  # p4d 2025.2 `-ztag` output (see p4-sandbox/smoke-test.sh --trim header), so
+  # this service re-runs the trim with corrected logic. It waits for the
+  # entrypoint's ${P4ROOT}/.p4hub-initialized marker — touched only after the
+  # temporary trimming p4d is stopped and just before the foreground p4d
+  # starts — so it never races the temporary server. Idempotent; exits 0 once
+  # the budgets are met, and p4hub waits for it via depends_on below.
+  p4-sandbox-trim:
+    build:
+      context: .
+      dockerfile: p4-sandbox/Dockerfile.p4d
+    image: p4d-sandbox:latest
+    entrypoint: ["bash", "/opt/p4-sandbox/smoke-test.sh", "--trim"]
+    environment:
+      P4PORT: p4-commit-01:1666
+      P4USER: bruno
+      P4_MAX_USERS: "5"
+      P4_MAX_CLIENTS: "20"
+    volumes:
+      - ./p4-sandbox/smoke-test.sh:/opt/p4-sandbox/smoke-test.sh:ro
+      - p4-commit-01-data:/p4root:ro
+    depends_on:
+      p4-commit-01:
+        condition: service_started
+    healthcheck:
+      # Override the image healthcheck (which probes localhost:1666 and would
+      # never pass inside this one-shot container) to keep `compose ps` clean.
+      test: ["CMD", "true"]
+      interval: 30s
+      timeout: 3s
+      retries: 1
+    restart: "no"
+
+  p4hub:
+    depends_on:
+      p4-commit-01:
+        condition: service_healthy
+      p4-sandbox-trim:
+        condition: service_completed_successfully
+    environment:
+      P4HUB_PROVIDER: cli
+      P4PORT: p4-commit-01:1666
+      P4USER: bruno
+
+volumes:
+  p4-commit-01-data:

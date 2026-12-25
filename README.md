@@ -36,23 +36,33 @@ P4HUB_PROVIDER=cli P4PORT=1666:root P4USER=p4admin docker compose up -d --build
 - `P4USER` — optional Perforce user passed to the CLI (`p4 -u`).
 - `P4_BIN` — optional path to the `p4` binary inside the container (defaults to `p4` on `PATH`).
 
-The runtime image does not ship the `p4` CLI. Make it available to the container in one of two ways:
+The runtime image ships the official `p4` CLI (Helix Core 2025.2) on `PATH`, so `P4HUB_PROVIDER=cli` works out of the box — no host binary mounting or baking required. To run p4hub against a specific different `p4` build instead, place it at `./p4` in the repository root and build with the `P4_RUNTIME=runtime-p4` stage selector, which overrides the baked-in CLI:
 
-1. **Mount the host binary** (recommended) — uncomment the `volumes` entry in `docker-compose.yml` (or run with `-v "$(command -v p4):/usr/local/bin/p4:ro"`):
+```bash
+cp "$(command -v p4)" p4
+docker build --build-arg P4_RUNTIME=runtime-p4 -t p4hub:latest .
+```
 
-   ```yaml
-   volumes:
-     - /usr/local/bin/p4:/usr/local/bin/p4:ro
-   ```
+(`docker-compose.yml` exposes the same selector under `build.args`.)
 
-2. **Bake it into the image** — copy the binary to `./p4` in the repository root and build with the `P4_RUNTIME=runtime-p4` stage selector:
+### Live p4d sandbox (PoC)
 
-   ```bash
-   cp "$(command -v p4)" p4
-   docker build --build-arg P4_RUNTIME=runtime-p4 -t p4hub:latest .
-   ```
+A one-command sandbox stack runs p4hub against a live, license-free `p4d` commit server seeded from the Perforce **Sample Depot**:
 
-   (`docker-compose.yml` exposes the same selector under `build.args`.)
+```bash
+docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d --build
+./p4-sandbox/smoke-test.sh
+```
+
+The overlay (`docker-compose.sandbox.yml`) brings up:
+
+- **`p4-commit-01`** — a license-free `p4d` 2025.2 commit server on port `1666` (built from `p4-sandbox/Dockerfile.p4d`), seeded from the Perforce Sample Depot with `bruno` as the `super` user (no password required). Depot data persists in the `p4-commit-01-data` volume.
+- **`p4-sandbox-trim`** — a one-shot job that trims the Sample Depot to the Helix Core free-tier budgets (`<= 5` users, `<= 20` clients) while keeping `bruno` super.
+- **`p4hub`** — switched to `P4HUB_PROVIDER=cli` with `P4PORT=p4-commit-01:1666` and `P4USER=bruno`; it starts only after the server is healthy and the depot has been trimmed.
+
+First boot takes a minute or two (checkpoint restore + schema upgrade). `./p4-sandbox/smoke-test.sh` then verifies the stack end to end: user/client budgets, `bruno` super access, `provider: "cli"` health, and live `topology`/`depots`/`streams` API data. It needs the `p4` CLI and `curl` on the host (override locations with `P4_BIN` / `P4HUB_URL` / `P4PORT`).
+
+Tear down with `docker compose -f docker-compose.yml -f docker-compose.sandbox.yml down` (add `-v` to also delete the persisted depot).
 
 ## Local Configuration
 
