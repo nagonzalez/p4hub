@@ -1,0 +1,175 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildTopologyForest,
+  countDescendants,
+  filterTopologyForest,
+  getParentChain,
+  nodeMatchesFilters,
+  uniqueRegions,
+} from './topologyTree';
+import type { ServerNode, ServerRole } from './types';
+
+function server(
+  id: string,
+  overrides: Partial<ServerNode> & { role: ServerRole; parentId: string | null },
+): ServerNode {
+  return {
+    id,
+    name: id,
+    region: 'us-west',
+    address: `${id}:1666`,
+    version: 'P4D 2025.1',
+    status: 'healthy',
+    replicationLagMs: 0,
+    activeUsers: 0,
+    activeCommands: 0,
+    uptimeSeconds: 3600,
+    cpuPercent: 10,
+    memoryPercent: 20,
+    ...overrides,
+  };
+}
+
+const commit = server('commit-us', { role: 'commit-server', parentId: null, region: 'us-west' });
+const edge = server('edge-ap', {
+  role: 'edge-server',
+  parentId: 'commit-us',
+  region: 'ap-southeast',
+});
+const replica1 = server('replica-a', {
+  role: 'forwarding-replica',
+  parentId: 'edge-ap',
+  region: 'ap-southeast',
+});
+const replica2 = server('replica-b', {
+  role: 'build-replica',
+  parentId: 'replica-a',
+});
+const lone = server('commit-eu', { role: 'commit-server', parentId: null, region: 'eu-central' });
+
+describe('buildTopologyForest', () => {
+  it('roots the forest at commit servers with nested descendants', () => {
+    const roots = buildTopologyForest([commit, edge, replica1, replica2, lone]);
+    expect(roots.map((root) => root.node.id)).toEqual(['commit-us', 'commit-eu']);
+
+    const us = roots[0]!;
+    expect(us.children.map((child) => child.node.id)).toEqual(['edge-ap']);
+    expect(us.children[0]!.children.map((child) => child.node.id)).toEqual(['replica-a']);
+    expect(us.children[0]!.children[0]!.children.map((child) => child.node.id)).toEqual([
+      'replica-b',
+    ]);
+  });
+
+  it('preserves sibling order under each parent', () => {
+    const edge2 = server('edge-eu', { role: 'edge-server', parentId: 'commit-us' });
+    const roots = buildTopologyForest([commit, edge, edge2]);
+    expect(roots[0]!.children.map((child) => child.node.id)).toEqual(['edge-ap', 'edge-eu']);
+  });
+
+  it('treats nodes with unknown parents as roots', () => {
+    const orphan = server('edge-orphan', { role: 'edge-server', parentId: 'ghost' });
+    const roots = buildTopologyForest([orphan]);
+    expect(roots.map((root) => root.node.id)).toEqual(['edge-orphan']);
+  });
+
+  it('breaks parent cycles by promoting cycle members to roots', () => {
+    const a = server('cycle-a', { role: 'edge-server', parentId: 'cycle-b' });
+    const b = server('cycle-b', { role: 'edge-server', parentId: 'cycle-a' });
+    const roots = buildTopologyForest([a, b]);
+    // Every node must remain visible exactly once.
+    const flat = (function walk(nodes: typeof roots): string[] {
+      return nodes.flatMap((node) => [node.node.id, ...walk(node.children)]);
+    })(roots);
+    expect(flat.sort()).toEqual(['cycle-a', 'cycle-b']);
+  });
+
+  it('ignores self-referencing parents', () => {
+    const selfish = server('self', { role: 'edge-server', parentId: 'self' });
+    const roots = buildTopologyForest([selfish]);
+    expect(roots.map((root) => root.node.id)).toEqual(['self']);
+    expect(roots[0]!.children).toHaveLength(0);
+  });
+
+  it('returns an empty forest for an empty server list', () => {
+    expect(buildTopologyForest([])).toEqual([]);
+  });
+});
+
+describe('countDescendants', () => {
+  it('counts nested replicas at any depth', () => {
+    const roots = buildTopologyForest([commit, edge, replica1, replica2]);
+    expect(countDescendants(roots[0]!)).toBe(3);
+  });
+
+  it('returns zero for childless roots', () => {
+    const roots = buildTopologyForest([lone]);
+    expect(countDescendants(roots[0]!)).toBe(0);
+  });
+});
+
+describe('getParentChain', () => {
+  it('returns ancestors ordered from the top of the chain down', () => {
+    const servers = [commit, edge, replica1, replica2];
+    expect(getParentChain(servers, replica2).map((node) => node.id)).toEqual([
+      'commit-us',
+      'edge-ap',
+      'replica-a',
+    ]);
+  });
+
+  it('returns an empty chain for root commit servers', () => {
+    expect(getParentChain([commit], commit)).toEqual([]);
+  });
+
+  it('stops safely at missing parents and cycles', () => {
+    const servers = [commit, edge, replica1];
+    expect(getParentChain(servers, edge).map((node) => node.id)).toEqual(['commit-us']);
+
+    const a = server('cycle-a', { role: 'edge-server', parentId: 'cycle-b' });
+    const b = server('cycle-b', { role: 'edge-server', parentId: 'cycle-a' });
+    expect(getParentChain([a, b], b).map((node) => node.id)).toEqual(['cycle-a']);
+  });
+});
+
+describe('filterTopologyForest', () => {
+  const servers = [commit, edge, replica1, replica2, lone];
+
+  it('returns the full forest when no filters are active', () => {
+    const roots = filterTopologyForest(servers, { region: 'all', role: 'all' });
+    expect(roots.map((root) => root.node.id)).toEqual(['commit-us', 'commit-eu']);
+  });
+
+  it('filters by region and re-roots surviving children', () => {
+    // Only the ap-southeast edge survives; its parent commit server is dropped,
+    // so the edge (with its nested replica) becomes a root.
+    const roots = filterTopologyForest(servers, { region: 'ap-southeast', role: 'all' });
+    expect(roots.map((root) => root.node.id)).toEqual(['edge-ap']);
+    expect(roots[0]!.children.map((child) => child.node.id)).toEqual(['replica-a']);
+  });
+
+  it('filters by role', () => {
+    const roots = filterTopologyForest(servers, { region: 'all', role: 'build-replica' });
+    expect(roots.map((root) => root.node.id)).toEqual(['replica-b']);
+  });
+
+  it('combines region and role filters', () => {
+    const roots = filterTopologyForest(servers, {
+      region: 'ap-southeast',
+      role: 'forwarding-replica',
+    });
+    expect(roots.map((root) => root.node.id)).toEqual(['replica-a']);
+  });
+
+  it('matches nodes against filters', () => {
+    expect(nodeMatchesFilters(commit, { region: 'all', role: 'all' })).toBe(true);
+    expect(nodeMatchesFilters(edge, { region: 'ap-southeast', role: 'all' })).toBe(true);
+    expect(nodeMatchesFilters(edge, { region: 'eu-central', role: 'all' })).toBe(false);
+    expect(nodeMatchesFilters(edge, { region: 'all', role: 'commit-server' })).toBe(false);
+  });
+});
+
+describe('uniqueRegions', () => {
+  it('returns distinct sorted regions', () => {
+    expect(uniqueRegions([commit, edge, lone])).toEqual(['ap-southeast', 'eu-central', 'us-west']);
+  });
+});

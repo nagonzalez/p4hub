@@ -1,13 +1,27 @@
-import { Activity, Cpu, Database, RefreshCw, Server, Terminal, Users } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import {
+  Activity,
+  ArrowLeftRight,
+  Cpu,
+  Database,
+  Hammer,
+  MapPin,
+  RefreshCw,
+  Server,
+  Terminal,
+  Users,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import DepotsStreamsView from './DepotsStreamsView';
-import type {
-  CommitServerGroup,
-  HealthStatus,
-  ServerNode,
-  TopologySnapshot,
-} from './types';
+import type { HealthStatus, ServerNode, ServerRole, TopologySnapshot } from './types';
 import { formatLag, formatRole, formatUptime } from './utils';
+import {
+  countDescendants,
+  filterTopologyForest,
+  getParentChain,
+  uniqueRegions,
+  type TopologyTreeNode,
+} from './topologyTree';
 
 const STATUS_BADGE: Record<HealthStatus, string> = {
   healthy: 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30',
@@ -22,91 +36,265 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'depots', label: 'Depots & Streams' },
 ];
 
-function MetricBar({ label, value }: { label: string; value: number }) {
-  const tone =
-    value >= 80 ? 'bg-amber-400' : value >= 65 ? 'bg-sky-400' : 'bg-emerald-400';
+const ROLES: ServerRole[] = [
+  'commit-server',
+  'edge-server',
+  'forwarding-replica',
+  'build-replica',
+];
+
+const ROLE_ICON: Record<ServerRole, typeof Server> = {
+  'commit-server': Database,
+  'edge-server': Server,
+  'forwarding-replica': ArrowLeftRight,
+  'build-replica': Hammer,
+};
+
+const ROLE_TONE: Record<ServerRole, string> = {
+  'commit-server': 'text-violet-400',
+  'edge-server': 'text-indigo-400',
+  'forwarding-replica': 'text-sky-400',
+  'build-replica': 'text-amber-400',
+};
+
+const STATUS_DOT: Record<HealthStatus, string> = {
+  healthy: 'bg-emerald-400',
+  degraded: 'bg-amber-400',
+  offline: 'bg-rose-400',
+};
+
+function TreeConnector({ children }: { children: React.ReactNode }) {
   return (
-    <div className="space-y-1">
-      <div className="flex justify-between text-xs text-slate-400">
-        <span>{label}</span>
-        <span className="font-mono text-slate-200">{value.toFixed(1)}%</span>
-      </div>
-      <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-        <div className={`h-full rounded-full ${tone}`} style={{ width: `${Math.min(value, 100)}%` }} />
-      </div>
-    </div>
+    <li className="relative before:pointer-events-none before:absolute before:-left-5 before:top-[1.1rem] before:w-5 before:bg-slate-700/60 before:h-px">
+      {children}
+    </li>
   );
 }
 
-function ServerCard({ node, highlight = false }: { node: ServerNode; highlight?: boolean }) {
-  return (
-    <div
-      className={`rounded-xl border bg-slate-900/70 p-5 shadow-lg transition hover:border-slate-700 ${
-        highlight ? 'border-indigo-500/40 ring-1 ring-indigo-500/20' : 'border-slate-800'
+function TreeNodeView({
+  treeNode,
+  selectedId,
+  onSelect,
+  isChild = false,
+}: {
+  treeNode: TopologyTreeNode;
+  selectedId: string | null;
+  onSelect: (node: ServerNode) => void;
+  isChild?: boolean;
+}) {
+  const { node, children } = treeNode;
+  const Icon = ROLE_ICON[node.role];
+  const isSelected = selectedId === node.id;
+
+  const button = (
+    <button
+      type="button"
+      onClick={() => onSelect(node)}
+      aria-pressed={isSelected}
+      title={`Inspect ${node.name}`}
+      className={`group flex w-full items-center gap-3 rounded-lg border px-3.5 py-2.5 text-left transition ${
+        isSelected
+          ? 'border-indigo-500/50 bg-indigo-500/10 ring-1 ring-indigo-500/30'
+          : 'border-slate-800 bg-slate-900/70 hover:border-slate-600'
       }`}
     >
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <Server className="h-4 w-4 text-indigo-400" />
-            <h3 className="font-semibold text-slate-100">{node.name}</h3>
-          </div>
-          <p className="mt-1 text-xs text-slate-400">
-            {formatRole(node.role)} · <span className="font-mono">{node.region}</span>
-          </p>
-        </div>
-        <span className={`rounded-full px-2.5 py-0.5 text-xs font-medium capitalize ${STATUS_BADGE[node.status]}`}>
-          {node.status}
+      <Icon className={`h-4 w-4 shrink-0 ${ROLE_TONE[node.role]}`} />
+      <span className="min-w-0 flex-1">
+        <span className="flex items-center gap-2">
+          <span className="truncate font-mono text-sm font-semibold text-slate-100">{node.name}</span>
+          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${STATUS_DOT[node.status]}`} />
+        </span>
+        <span className="mt-0.5 block truncate text-xs text-slate-400">
+          {formatRole(node.role)} · <span className="font-mono">{node.region}</span>
+        </span>
+      </span>
+      <span className="shrink-0 font-mono text-[11px] text-slate-500">{formatLag(node.replicationLagMs)}</span>
+    </button>
+  );
+
+  if (!isChild) return button;
+
+  return (
+    <TreeConnector>
+      {button}
+      {children.length > 0 && (
+        <ul className="ml-4 space-y-2 border-l border-slate-700/60 pl-5">
+          {children.map((child) => (
+            <TreeNodeView
+              key={child.node.id}
+              treeNode={child}
+              selectedId={selectedId}
+              onSelect={onSelect}
+              isChild
+            />
+          ))}
+        </ul>
+      )}
+    </TreeConnector>
+  );
+}
+
+function CommitGroupTree({
+  root,
+  selectedId,
+  onSelect,
+}: {
+  root: TopologyTreeNode;
+  selectedId: string | null;
+  onSelect: (node: ServerNode) => void;
+}) {
+  const descendantCount = countDescendants(root);
+  return (
+    <section className="rounded-xl border border-slate-800 bg-slate-900/40 p-5">
+      <div className="mb-4 flex flex-wrap items-center gap-3">
+        <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-400">
+          Commit Group · {root.node.name}
+        </h2>
+        <span className="rounded-full bg-slate-800 px-2.5 py-0.5 text-xs text-slate-400">
+          {descendantCount} downstream {descendantCount === 1 ? 'server' : 'servers'}
         </span>
       </div>
+      <ul className="space-y-2">
+        <TreeNodeView treeNode={root} selectedId={selectedId} onSelect={onSelect} />
+      </ul>
+    </section>
+  );
+}
 
-      <p className="mt-3 truncate font-mono text-xs text-slate-500" title={node.address}>
-        {node.address}
-      </p>
+function FilterPills({
+  label,
+  options,
+  value,
+  onChange,
+}: {
+  label: string;
+  options: string[];
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const pill = (option: string, selected: boolean) => (
+    <button
+      key={option}
+      type="button"
+      onClick={() => onChange(option)}
+      aria-pressed={selected}
+      className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+        selected
+          ? 'bg-indigo-500/20 text-indigo-300 ring-1 ring-indigo-500/40'
+          : 'bg-slate-800/80 text-slate-400 hover:text-slate-200'
+      }`}
+    >
+      {option === 'all' ? `All ${label}` : formatRole(option as ServerRole)}
+    </button>
+  );
 
-      <div className="mt-4 grid grid-cols-3 gap-2 rounded-lg bg-slate-950/60 p-3 text-center">
-        <div>
-          <div className="text-[11px] text-slate-400">Lag</div>
-          <div className={`font-mono text-sm font-semibold ${node.replicationLagMs >= 1000 ? 'text-amber-300' : 'text-slate-100'}`}>
-            {formatLag(node.replicationLagMs)}
-          </div>
-        </div>
-        <div>
-          <div className="text-[11px] text-slate-400">Users</div>
-          <div className="font-mono text-sm font-semibold text-slate-100">{node.activeUsers}</div>
-        </div>
-        <div>
-          <div className="text-[11px] text-slate-400">Uptime</div>
-          <div className="font-mono text-sm font-semibold text-slate-100">{formatUptime(node.uptimeSeconds)}</div>
-        </div>
-      </div>
-
-      <div className="mt-4 space-y-2.5">
-        <MetricBar label="CPU" value={node.cpuPercent} />
-        <MetricBar label="Memory" value={node.memoryPercent} />
-      </div>
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <span className="mr-1 text-xs font-medium uppercase tracking-wider text-slate-500">{label}</span>
+      {pill('all', value === 'all')}
+      {options.map((option) => pill(option, value === option))}
     </div>
   );
 }
 
-function CommitGroupSection({ group }: { group: CommitServerGroup }) {
+function DetailRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <section className="space-y-4">
-      <div className="flex items-center gap-3">
-        <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-400">
-          Commit Group · {group.commitServer.name}
-        </h2>
-        <span className="rounded-full bg-slate-800 px-2.5 py-0.5 text-xs text-slate-400">
-          {group.memberCount} downstream {group.memberCount === 1 ? 'server' : 'servers'}
-        </span>
-      </div>
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-        <ServerCard node={group.commitServer} highlight />
-        {group.members.map((member) => (
-          <ServerCard key={member.id} node={member} />
-        ))}
-      </div>
-    </section>
+    <div className="flex items-start justify-between gap-4 border-b border-slate-800/80 py-2.5 last:border-b-0">
+      <dt className="shrink-0 text-xs font-medium uppercase tracking-wider text-slate-500">{label}</dt>
+      <dd className="min-w-0 text-right text-sm text-slate-200">{children}</dd>
+    </div>
+  );
+}
+
+function NodeDetailDrawer({
+  node,
+  servers,
+  onClose,
+  onSelect,
+}: {
+  node: ServerNode;
+  servers: ServerNode[];
+  onClose: () => void;
+  onSelect: (node: ServerNode) => void;
+}) {
+  const chain = getParentChain(servers, node);
+  const Icon = ROLE_ICON[node.role];
+
+  return (
+    <div className="fixed inset-0 z-50" role="dialog" aria-modal="true" aria-label={`${node.name} details`}>
+      <div className="absolute inset-0 bg-slate-950/60 backdrop-blur-sm" onClick={onClose} aria-hidden="true" />
+      <aside className="absolute right-0 top-0 flex h-full w-full max-w-md flex-col overflow-y-auto border-l border-slate-800 bg-slate-900 shadow-2xl">
+        <div className="flex items-start justify-between gap-3 border-b border-slate-800 p-5">
+          <div className="flex items-center gap-3">
+            <div className={`flex h-10 w-10 items-center justify-center rounded-lg bg-slate-800 ring-1 ring-slate-700 ${ROLE_TONE[node.role]}`}>
+              <Icon className="h-5 w-5" />
+            </div>
+            <div>
+              <h2 className="font-mono text-base font-bold text-slate-100">{node.name}</h2>
+              <p className="text-xs text-slate-400">{formatRole(node.role)}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close details"
+            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <dl className="flex-1 px-5 py-2">
+          <DetailRow label="Status">
+            <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium capitalize ${STATUS_BADGE[node.status]}`}>
+              <span className={`h-1.5 w-1.5 rounded-full ${STATUS_DOT[node.status]}`} />
+              {node.status}
+            </span>
+          </DetailRow>
+          <DetailRow label="Region">
+            <span className="inline-flex items-center gap-1.5">
+              <MapPin className="h-3.5 w-3.5 text-slate-500" />
+              <span className="font-mono">{node.region}</span>
+            </span>
+          </DetailRow>
+          <DetailRow label="Address">
+            <span className="break-all font-mono text-xs">{node.address}</span>
+          </DetailRow>
+          <DetailRow label="Helix version">
+            <span className="font-mono text-xs">{node.version}</span>
+          </DetailRow>
+          <DetailRow label="Parent chain">
+            {chain.length === 0 ? (
+              <span className="text-xs text-slate-500">Root (no parent)</span>
+            ) : (
+              <span className="flex flex-wrap justify-end gap-1">
+                {chain.map((parent, index) => (
+                  <span key={parent.id} className="inline-flex items-center gap-1">
+                    {index > 0 && <span className="text-slate-600">→</span>}
+                    <button
+                      type="button"
+                      onClick={() => onSelect(parent)}
+                      className="rounded-md bg-slate-800 px-2 py-0.5 font-mono text-xs text-slate-300 transition hover:bg-slate-700 hover:text-slate-100"
+                    >
+                      {parent.name}
+                    </button>
+                  </span>
+                ))}
+              </span>
+            )}
+          </DetailRow>
+          <DetailRow label="Replication lag">
+            <span className="font-mono text-xs">{formatLag(node.replicationLagMs)}</span>
+          </DetailRow>
+          <DetailRow label="Active users">
+            <span className="font-mono text-xs">{node.activeUsers}</span>
+          </DetailRow>
+          <DetailRow label="Uptime">
+            <span className="font-mono text-xs">{formatUptime(node.uptimeSeconds)}</span>
+          </DetailRow>
+        </dl>
+      </aside>
+    </div>
   );
 }
 
@@ -114,6 +302,9 @@ function TopologyView() {
   const [snapshot, setSnapshot] = useState<TopologySnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [regionFilter, setRegionFilter] = useState('all');
+  const [roleFilter, setRoleFilter] = useState<ServerRole | 'all'>('all');
+  const [selectedNode, setSelectedNode] = useState<ServerNode | null>(null);
 
   const loadTopology = useCallback(async () => {
     setLoading(true);
@@ -133,6 +324,18 @@ function TopologyView() {
   useEffect(() => {
     void loadTopology();
   }, [loadTopology]);
+
+  const regions = useMemo(
+    () => (snapshot ? uniqueRegions(snapshot.servers) : []),
+    [snapshot],
+  );
+  const forest = useMemo(
+    () =>
+      snapshot
+        ? filterTopologyForest(snapshot.servers, { region: regionFilter, role: roleFilter })
+        : [],
+    [snapshot, regionFilter, roleFilter],
+  );
 
   return (
     <div className="space-y-8">
@@ -217,23 +420,43 @@ function TopologyView() {
             </div>
           </section>
 
-          {snapshot.groups.length > 0 ? (
-            snapshot.groups.map((group) => (
-              <CommitGroupSection key={group.commitServer.id} group={group} />
+          <div className="flex flex-col gap-2">
+            <FilterPills
+              label="region"
+              options={regions}
+              value={regionFilter}
+              onChange={setRegionFilter}
+            />
+            <FilterPills
+              label="role"
+              options={ROLES}
+              value={roleFilter}
+              onChange={(value) => setRoleFilter(value as ServerRole | 'all')}
+            />
+          </div>
+
+          {forest.length > 0 ? (
+            forest.map((root) => (
+              <CommitGroupTree
+                key={root.node.id}
+                root={root}
+                selectedId={selectedNode?.id ?? null}
+                onSelect={setSelectedNode}
+              />
             ))
           ) : (
-            <section className="space-y-4">
-              <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-400">
-                Servers
-              </h2>
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-                {snapshot.servers.map((node) => (
-                  <ServerCard key={node.id} node={node} />
-                ))}
-              </div>
-            </section>
+            <p className="text-sm text-slate-500">No servers match the current filters.</p>
           )}
         </>
+      )}
+
+      {selectedNode && (
+        <NodeDetailDrawer
+          node={selectedNode}
+          servers={snapshot?.servers ?? []}
+          onClose={() => setSelectedNode(null)}
+          onSelect={setSelectedNode}
+        />
       )}
     </div>
   );
