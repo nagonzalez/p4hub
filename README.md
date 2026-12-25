@@ -22,11 +22,37 @@ The initial milestone (v0.1) focuses on visibility and a solid foundation:
 docker compose up -d --build
 ```
 
-The service listens on [http://localhost:3001](http://localhost:3001) and includes a Docker healthcheck against `/api/v1/health`. By default it runs with `P4HUB_PROVIDER=mock` (no live Perforce server required). To talk to real Helix Core servers, set the environment before starting (e.g. in a `.env` file next to `docker-compose.yml`):
+The service listens on [http://localhost:3001](http://localhost:3001) and includes a Docker healthcheck against `/api/v1/health`. By default it runs with `P4HUB_PROVIDER=mock` (no live Perforce server required).
+
+### Connecting to live Helix Core servers
+
+To talk to real `p4d` servers, switch the provider to `cli` and supply the connection details (e.g. in a `.env` file next to `docker-compose.yml`, or inline):
 
 ```bash
-P4HUB_PROVIDER=cli P4PORT=1666:root docker compose up -d --build
+P4HUB_PROVIDER=cli P4PORT=1666:root P4USER=p4admin docker compose up -d --build
 ```
+
+- `P4PORT` — one or more comma-separated server addresses (e.g. `1666:root,1667:edge`). p4hub discovers the commit/edge topology by running `p4 -ztag servers` against each port, falling back to `p4 -ztag info` when the servers list is unavailable.
+- `P4USER` — optional Perforce user passed to the CLI (`p4 -u`).
+- `P4_BIN` — optional path to the `p4` binary inside the container (defaults to `p4` on `PATH`).
+
+The runtime image does not ship the `p4` CLI. Make it available to the container in one of two ways:
+
+1. **Mount the host binary** (recommended) — uncomment the `volumes` entry in `docker-compose.yml` (or run with `-v "$(command -v p4):/usr/local/bin/p4:ro"`):
+
+   ```yaml
+   volumes:
+     - /usr/local/bin/p4:/usr/local/bin/p4:ro
+   ```
+
+2. **Bake it into the image** — copy the binary to `./p4` in the repository root and build with the `P4_RUNTIME=runtime-p4` stage selector:
+
+   ```bash
+   cp "$(command -v p4)" p4
+   docker build --build-arg P4_RUNTIME=runtime-p4 -t p4hub:latest .
+   ```
+
+   (`docker-compose.yml` exposes the same selector under `build.args`.)
 
 ## Development & Software Factory
 
