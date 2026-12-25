@@ -54,6 +54,19 @@ The runtime image does not ship the `p4` CLI. Make it available to the container
 
    (`docker-compose.yml` exposes the same selector under `build.args`.)
 
+## Local Configuration
+
+Default configuration values live in [`.env.schema`](.env.schema) using generic `localhost` endpoints so you can prototype out of the box. To override hostnames or supply secrets for local or LAN prototyping, create a gitignored `.env.local` in the repository root:
+
+```bash
+# .env.local (gitignored)
+BASALT_OPENAI_BASE_URL=http://your-host.local:8080/v1
+BASALT_API_KEY=your-api-key
+P4HUB_PUBLIC_URL=http://your-host.local:3001
+```
+
+`.env.local` is never committed to git. You can also symlink it to a local secrets file (for example `~/.config/p4hub/secrets.env`) or populate secrets via a vault backend.
+
 ## Development & Software Factory
 
 `p4hub` is built with a lightweight "software factory": well-scoped GitHub Issues are implemented by autonomous coding agents, verified, and proposed as pull requests.
