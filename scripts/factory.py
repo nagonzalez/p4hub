@@ -165,13 +165,53 @@ def run_verification_gate(worktree: Path) -> tuple[bool, str]:
     if scripts_dir.is_dir():
         py_files = sorted(scripts_dir.glob("*.py"))
         if py_files:
+            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
             res = run(
                 ["python3", "-m", "py_compile", *[str(p) for p in py_files]],
                 cwd=worktree,
                 check=False,
+                env=env,
             )
             if res.returncode != 0:
                 errors.append(f"py_compile failed:\n{res.stderr or res.stdout}")
+
+    # 3. Backend (Rust) + Frontend (React/Vite) verification inside worker container
+    gate_cmd = (
+        "set -e; "
+        "if [ -f backend/Cargo.toml ]; then "
+        "  (cd backend && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test); "
+        "fi; "
+        "if [ -f frontend/package.json ]; then "
+        "  (cd frontend && pnpm install --silent --store-dir /pnpm-store && pnpm run typecheck && pnpm run test && pnpm run build); "
+        "fi"
+    )
+    res = run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--entrypoint",
+            "bash",
+            "-e",
+            "CI=true",
+            "-e",
+            "CARGO_TARGET_DIR=/cargo-target",
+            "-v",
+            "p4hub-cargo-registry:/usr/local/cargo/registry",
+            "-v",
+            "p4hub-cargo-target:/cargo-target",
+            "-v",
+            "p4hub-pnpm-store:/pnpm-store",
+            "-v",
+            f"{worktree}:/workspace",
+            WORKER_IMAGE,
+            "-lc",
+            gate_cmd,
+        ],
+        check=False,
+    )
+    if res.returncode != 0:
+        errors.append(f"Container verification gate failed:\n{(res.stderr or res.stdout)[-2000:]}")
 
     if errors:
         return False, "\n".join(errors)
@@ -222,6 +262,12 @@ def process_issue(issue: dict) -> bool:
                     "--rm",
                     "-e",
                     "BASALT_API_KEY",
+                    "-e",
+                    "CARGO_TARGET_DIR=/cargo-target",
+                    "-v",
+                    "p4hub-cargo-registry:/usr/local/cargo/registry",
+                    "-v",
+                    "p4hub-cargo-target:/cargo-target",
                     "-v",
                     f"{worktree}:/workspace",
                     WORKER_IMAGE,

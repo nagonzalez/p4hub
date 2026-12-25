@@ -1,0 +1,125 @@
+use axum::{extract::State, Json};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::api::AppState;
+
+#[derive(Debug, Deserialize)]
+pub struct JsonRpcRequest {
+    pub jsonrpc: String,
+    pub id: Option<Value>,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JsonRpcResponse {
+    pub jsonrpc: &'static str,
+    pub id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<Value>,
+}
+
+impl JsonRpcResponse {
+    fn ok(id: Value, result: Value) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    fn err(id: Value, code: i32, message: impl Into<String>) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(json!({ "code": code, "message": message.into() })),
+        }
+    }
+}
+
+pub async fn handle_mcp(
+    State(state): State<AppState>,
+    Json(req): Json<JsonRpcRequest>,
+) -> Json<JsonRpcResponse> {
+    let id = req.id.unwrap_or(Value::Null);
+    if req.jsonrpc != "2.0" {
+        return Json(JsonRpcResponse::err(id, -32600, "Invalid JSON-RPC version"));
+    }
+
+    match req.method.as_str() {
+        "initialize" => Json(JsonRpcResponse::ok(
+            id,
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "p4hub",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+        )),
+        "tools/list" => Json(JsonRpcResponse::ok(
+            id,
+            json!({
+                "tools": [
+                    {
+                        "name": "p4_get_health",
+                        "description": "Return p4hub server health and active Perforce provider metadata.",
+                        "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+                    },
+                    {
+                        "name": "p4_get_topology",
+                        "description": "Return the Perforce commit/edge/replica topology snapshot with replication lag, load, and health metrics.",
+                        "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+                    }
+                ]
+            }),
+        )),
+        "tools/call" => {
+            let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
+            match name {
+                "p4_get_health" => {
+                    let payload = json!({
+                        "status": "ok",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "provider": state.p4.provider_name()
+                    });
+                    Json(JsonRpcResponse::ok(
+                        id,
+                        json!({
+                            "content": [{ "type": "text", "text": payload.to_string() }]
+                        }),
+                    ))
+                }
+                "p4_get_topology" => match state.p4.get_topology().await {
+                    Ok(snapshot) => {
+                        let text = serde_json::to_string_pretty(&snapshot).unwrap_or_default();
+                        Json(JsonRpcResponse::ok(
+                            id,
+                            json!({
+                                "content": [{ "type": "text", "text": text }]
+                            }),
+                        ))
+                    }
+                    Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                },
+                other => Json(JsonRpcResponse::err(
+                    id,
+                    -32601,
+                    format!("Unknown MCP tool: {other}"),
+                )),
+            }
+        }
+        other => Json(JsonRpcResponse::err(
+            id,
+            -32601,
+            format!("Unsupported MCP method: {other}"),
+        )),
+    }
+}

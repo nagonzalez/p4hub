@@ -4,6 +4,14 @@
 .env.*.local
 !.env.schema
 
+# Rust
+backend/target/
+
+# Frontend / Node
+frontend/node_modules/
+frontend/dist/
+.pnpm-store/
+
 # Python
 __pycache__/
 *.pyc
