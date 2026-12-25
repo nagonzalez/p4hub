@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import socket
 import sys
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,19 @@ UNLICENSED_MAX_USERS = 5
 UNLICENSED_MAX_CLIENTS = 20
 
 SERVICE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
+
+# (topology section, host port key) for every service that publishes a port.
+HOST_PORT_SECTIONS = (
+    ("commits", "port"),
+    ("edges", "port"),
+    ("replicas", "port"),
+    ("proxies", "port"),
+    ("brokers", "port"),
+    ("swarm", "httpPort"),
+)
+
+DEFAULT_PROBE_HOST = "127.0.0.1"
+MAX_PORT = 65535
 
 
 class TopologyError(ValueError):
@@ -320,6 +334,108 @@ def _yaml_quote(value: str) -> str:
     return f'"{escaped}"'
 
 
+def port_env_var(service_id: str) -> str:
+    """Derive the overridable host-port env var name for a service id.
+
+    Example: 'p4-commit-01' -> 'P4_COMMIT_01_PORT'.
+    """
+    normalized = re.sub(r"[^A-Za-z0-9]", "_", service_id).upper()
+    return f"{normalized}_PORT"
+
+
+def resolve_host_ports(
+    topology: dict[str, Any], base_port: int | None = None
+) -> dict[str, int]:
+    """Map every service id to its effective host port.
+
+    When ``base_port`` is given, the entire topology is shifted so the
+    lowest configured host port becomes ``base_port``.
+    """
+    host_ports: dict[str, int] = {}
+    for section, key in HOST_PORT_SECTIONS:
+        for item in topology.get(section, []):
+            if isinstance(item, dict) and "id" in item and key in item:
+                host_ports[item["id"].strip()] = item[key]
+
+    if base_port is not None and host_ports:
+        delta = base_port - min(host_ports.values())
+        if delta != 0:
+            shifted: dict[str, int] = {}
+            for sid, port in host_ports.items():
+                new_port = port + delta
+                if not (1 <= new_port <= MAX_PORT):
+                    raise TopologyError(
+                        f"--base-port {base_port} would shift '{sid}' port {port} "
+                        f"to {new_port}, outside the valid port range 1-{MAX_PORT}"
+                    )
+                shifted[sid] = new_port
+            host_ports = shifted
+    return host_ports
+
+
+def host_port_mapping(service_id: str, host_port: int, container_port: int) -> str:
+    """Render an overridable Docker Compose port mapping.
+
+    Example: '${P4_COMMIT_01_PORT:-1666}:1666'
+    """
+    return f"${{{port_env_var(service_id)}:-{host_port}}}:{container_port}"
+
+
+def port_is_available(host: str = DEFAULT_PROBE_HOST, port: int = 0) -> bool:
+    """Probe whether a TCP port is free by attempting to connect to it."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.5)
+        try:
+            sock.connect((host, port))
+        except OSError:
+            return True
+        return False
+
+
+def next_available_port(
+    start: int, host: str = DEFAULT_PROBE_HOST, max_port: int = MAX_PORT
+) -> int | None:
+    """Return the first free port at or after ``start``, or None if none found."""
+    for candidate in range(max(1, start), max_port + 1):
+        if port_is_available(host, candidate):
+            return candidate
+    return None
+
+
+def check_host_ports(
+    topology: dict[str, Any],
+    base_port: int | None = None,
+    host: str = DEFAULT_PROBE_HOST,
+) -> tuple[list[str], list[str]]:
+    """Probe each configured host port and report availability.
+
+    Returns (conflict_warnings, report_lines). Each conflict warning suggests
+    the next available port and the env var override to use.
+    """
+    host_ports = resolve_host_ports(topology, base_port)
+    warnings: list[str] = []
+    report: list[str] = []
+    for sid, port in host_ports.items():
+        if port_is_available(host, port):
+            report.append(f"{sid}: port {port} on {host} is free")
+            continue
+        nxt = next_available_port(port + 1, host)
+        if nxt is None:
+            suggestion = "no free port found above it"
+        else:
+            suggestion = (
+                f"suggest port {nxt} "
+                f"(or override with {port_env_var(sid)}={nxt})"
+            )
+        warnings.append(
+            f"{sid}: host port {port} is already in use on {host}; {suggestion}"
+        )
+        report.append(
+            f"{sid}: port {port} on {host} is already in use; {suggestion}"
+        )
+    return warnings, report
+
+
 def _append_service_common(
     lines: list[str],
     service_id: str,
@@ -351,9 +467,17 @@ def _append_service_common(
     lines.append("    restart: unless-stopped")
 
 
-def generate_compose(topology: dict[str, Any]) -> str:
-    """Validate topology and render a Docker Compose YAML string."""
+def generate_compose(
+    topology: dict[str, Any], base_port: int | None = None
+) -> str:
+    """Validate topology and render a Docker Compose YAML string.
+
+    Host ports are emitted as overridable expressions
+    (e.g. '${P4_COMMIT_01_PORT:-1666}:1666'); ``base_port`` shifts the
+    entire topology so the lowest host port becomes ``base_port``.
+    """
     validate_topology(topology)
+    host_ports = resolve_host_ports(topology, base_port)
 
     service_ports: dict[str, int] = {}
     commit_versions: dict[str, str] = {}
@@ -383,7 +507,7 @@ def generate_compose(topology: dict[str, Any]) -> str:
             lines,
             service_id=sid,
             image=f"perforce/helix-p4d:{version}",
-            ports=[f"{port}:{port}"],
+            ports=[host_port_mapping(sid, host_ports[sid], port)],
             env={
                 "P4_SERVER_ROLE": "commit",
                 "P4_SERVER_ID": sid,
@@ -409,7 +533,7 @@ def generate_compose(topology: dict[str, Any]) -> str:
             lines,
             service_id=sid,
             image=f"perforce/helix-p4d:{version}",
-            ports=[f"{port}:{port}"],
+            ports=[host_port_mapping(sid, host_ports[sid], port)],
             depends_on=[parent],
             env={
                 "P4_SERVER_ROLE": "edge",
@@ -434,7 +558,7 @@ def generate_compose(topology: dict[str, Any]) -> str:
             lines,
             service_id=sid,
             image=f"perforce/helix-p4d:{version}",
-            ports=[f"{port}:{port}"],
+            ports=[host_port_mapping(sid, host_ports[sid], port)],
             depends_on=[upstream],
             env={
                 "P4_SERVER_ROLE": "replica",
@@ -458,7 +582,7 @@ def generate_compose(topology: dict[str, Any]) -> str:
             lines,
             service_id=sid,
             image=f"perforce/helix-p4p:{default_p4d_version}",
-            ports=[f"{port}:{port}"],
+            ports=[host_port_mapping(sid, host_ports[sid], port)],
             depends_on=[target],
             env={
                 "P4_SERVER_ROLE": "proxy",
@@ -478,7 +602,7 @@ def generate_compose(topology: dict[str, Any]) -> str:
             lines,
             service_id=sid,
             image=f"perforce/helix-p4broker:{default_p4d_version}",
-            ports=[f"{port}:{port}"],
+            ports=[host_port_mapping(sid, host_ports[sid], port)],
             depends_on=[target],
             env={
                 "P4_SERVER_ROLE": "broker",
@@ -498,7 +622,7 @@ def generate_compose(topology: dict[str, Any]) -> str:
             lines,
             service_id=sid,
             image="perforce/helix-swarm:latest",
-            ports=[f"{http_port}:80"],
+            ports=[host_port_mapping(sid, host_ports[sid], 80)],
             depends_on=[target_id],
             env={
                 "P4_SERVER_ROLE": "swarm",
@@ -545,6 +669,28 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Validate topology without emitting Docker Compose YAML",
     )
+    parser.add_argument(
+        "--check-ports",
+        action="store_true",
+        help=(
+            "Probe each configured host port on 127.0.0.1 and report whether "
+            "it is free or already in use, suggesting the next available port"
+        ),
+    )
+    parser.add_argument(
+        "--base-port",
+        type=int,
+        default=None,
+        help=(
+            "Shift all host ports so the lowest configured port becomes this "
+            "value (useful for multi-commit deployments on busy machines)"
+        ),
+    )
+    parser.add_argument(
+        "--no-port-check",
+        action="store_true",
+        help="Skip the automatic host port availability probe",
+    )
     return parser
 
 
@@ -555,9 +701,23 @@ def main(argv: list[str] | None = None) -> int:
         warnings = validate_topology(topology)
         for warning in warnings:
             print(f"WARNING: {warning}", file=sys.stderr)
+        if args.base_port is not None and not (1 <= args.base_port <= MAX_PORT):
+            raise TopologyError(
+                f"--base-port must be between 1 and {MAX_PORT}"
+            )
+        if not args.no_port_check:
+            port_warnings, report = check_host_ports(
+                topology, base_port=args.base_port
+            )
+            for warning in port_warnings:
+                print(f"WARNING: {warning}", file=sys.stderr)
+            if args.check_ports:
+                for line in report:
+                    print(line)
+                return 1 if port_warnings else 0
         if args.validate_only:
             return 0
-        compose_yaml = generate_compose(topology)
+        compose_yaml = generate_compose(topology, base_port=args.base_port)
         if args.output is not None:
             args.output.write_text(compose_yaml, encoding="utf-8")
         else:
