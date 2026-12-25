@@ -32,7 +32,7 @@ This document describes the lightweight, hybrid **software factory** for buildin
             nagonzalez + [ready])     |
                                       v
   ===========================================================================
-  3. ON-PREM ORCHESTRATOR HOST (mini1.noeg.ai -- Always On)
+  3. ON-PREM ORCHESTRATOR HOST (<orchestrator-host> -- Always On)
   ===========================================================================
      +---------------------------------------------------------------------+
      | A. POLLER DAEMON (launchd / cron, every 60s)                        |
@@ -54,7 +54,7 @@ This document describes the lightweight, hybrid **software factory** for buildin
      |    2. `pi` edits code & runs tools inside /workspace                |
      |       <--------------------------->                                 |
      |       HTTP API (LAN)                                                |
-     |       [4. ON-PREM INFERENCE SERVER: basalt.noeg.ai:8080]            |
+     |       [4. ON-PREM INFERENCE SERVER: <llm-host>:8080]                |
      |       Runs `qwen4` (131k ctx, 2 concurrent slots)                   |
      |                                                                     |
      |    3. Verification Gate (inside container, cached Cargo + pnpm):    |
@@ -87,15 +87,15 @@ This document describes the lightweight, hybrid **software factory** for buildin
      -> `main` updated, branch deleted, Issue #N auto-closed!
 ```
 
-### On-Prem Always-On Checklist (`mini1.noeg.ai` & `basalt.noeg.ai`)
+### On-Prem Always-On Checklist (`<orchestrator-host>` & `<llm-host>`)
 
-Zero inbound internet ports are required because `mini1.noeg.ai` polls GitHub outbound over HTTPS:
+Zero inbound internet ports are required because `<orchestrator-host>` polls GitHub outbound over HTTPS. Endpoint defaults live in [.env.schema](../.env.schema) (LLM inference at `http://localhost:8080/v1`, p4hub API/MCP at `http://localhost:3001`); contributors point them at their own LAN hosts via a gitignored `.env.local`:
 
-- **Inference server (`basalt.noeg.ai:8080`):** Always on, serving `qwen4` (2 concurrent slots).
-- **OrbStack / Docker (`mini1.noeg.ai`):** Running to execute sandboxed `p4hub-worker` containers.
-- **Poller (`launchd` / `cron` on `mini1.noeg.ai`):** Runs `varlock run -- python3 scripts/factory.py` on a 60s interval with a lockfile to prevent overlapping runs.
+- **Inference server (`<llm-host>:8080`):** Always on, serving `qwen4` (2 concurrent slots). `.env.schema` defaults to `http://localhost:8080/v1`; override `BASALT_OPENAI_BASE_URL` / `BASALT_ANTHROPIC_BASE_URL` in `.env.local` for your own host.
+- **OrbStack / Docker (`<orchestrator-host>`):** Running to execute sandboxed `p4hub-worker` containers.
+- **Poller (`launchd` / `cron` on `<orchestrator-host>`):** Runs `varlock run -- python3 scripts/factory.py` on a 60s interval with a lockfile to prevent overlapping runs.
 - **Unattended secrets:** Stored in a prompt-free backend (`chmod 600` local file outside git or Google Cloud Secret Manager) so background runs never stall on interactive Keychain prompts.
-- **Power settings:** `mini1.noeg.ai` configured not to sleep when the display is off.
+- **Power settings:** `<orchestrator-host>` configured not to sleep when the display is off.
 
 ---
 
@@ -117,7 +117,7 @@ Zero inbound internet ports are required because `mini1.noeg.ai` polls GitHub ou
 
 4. **Local Execution Worker — `pi` (`pi-coding-agent`)**
    - Minimal, open-source terminal coding agent (`read`, `write`, `edit`, `bash`) with headless JSON/print/RPC support.
-   - Configured against `http://basalt.noeg.ai:8080/v1` (OpenAI-compatible) or `http://basalt.noeg.ai:8080` (Anthropic-compatible) using `qwen4` (`131072` context).
+   - Configured via `BASALT_OPENAI_BASE_URL` / `BASALT_ANTHROPIC_BASE_URL` from [.env.schema](../.env.schema) (e.g. `http://<llm-host>:8080/v1`), with per-machine overrides in `.env.local`; uses `qwen4` (`131072` context).
    - Launched via `varlock run` so secrets are injected at runtime and redacted from logs.
 
 5. **Verification Gate (Backpressure)**
@@ -203,6 +203,7 @@ Consequence for contributors and factory workers: any observability requirement 
 ## Configuration & Secrets (Varlock)
 
 - [.env.schema](../.env.schema) is tracked in git and defines all non-sensitive defaults (`BASALT_OPENAI_BASE_URL`, `BASALT_ANTHROPIC_BASE_URL`, `BASALT_MODEL`, `BASALT_CONTEXT_LENGTH`, `BASALT_MAX_CONCURRENCY`) plus `@sensitive` secret declarations (`BASALT_API_KEY`).
+- Defaults target local/LAN endpoints (LLM inference at `http://localhost:8080/v1`, p4hub API/MCP at `http://localhost:3001`). To use your own hosts (e.g. `http://<llm-host>:8080`), override the variables in a gitignored `.env.local` — never in `.env.schema`.
 - Actual secret values are never committed to git.
 - For **unattended local factory execution**, secrets must be accessible without interactive password prompts (e.g., macOS Keychain with "Always Allow" for Varlock's helper, a gitignored `.env.local` with `chmod 600`, or Google Cloud Secret Manager via a service account / ADC).
 
@@ -210,8 +211,8 @@ Consequence for contributors and factory workers: any observability requirement 
 
 ## Phased Rollout
 
-1. **Phase 0 (Current):** DNS (`basalt.noeg.ai`), Varlock setup, and factory architecture doc.
+1. **Phase 0 (Current):** DNS & inference-server setup (`<llm-host>`), Varlock setup, and factory architecture doc.
 2. **Phase 1 — `p4hub` Foundation & Verification Gate:** Choose `p4hub` tech stack, scaffold repo, and establish the fast automated verification gate (`lint`, `typecheck`, `test`, `build`).
-3. **Phase 2 — Single Local Worker:** Install `pi`, wire it to `basalt.noeg.ai`, and validate end-to-end execution on a real issue in a `git worktree`.
+3. **Phase 2 — Single Local Worker:** Install `pi`, wire it to `<llm-host>` (via `.env.schema` defaults + `.env.local` overrides), and validate end-to-end execution on a real issue in a `git worktree`.
 4. **Phase 3 — Lightweight Orchestrator:** Add the in-repo orchestrator to watch `ready` GitHub Issues, run up to 2 parallel `pi` workers, and open PRs via `gh`.
 5. **Phase 4 — Hybrid Escalation & Burst:** Connect retry escalation to **Gemini Neon** and optional backlog bursting to **Gemini Helium**. Escalation is wired through the `FACTORY_ESCALATE_CMD` hook (disabled by default); observability stays outside the product via the OTel/Grafana/Loki boundary.
