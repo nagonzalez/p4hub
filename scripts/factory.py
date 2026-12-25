@@ -1707,12 +1707,20 @@ def apply_cloud_review_escalation(pr: dict, issue: dict | None, verdict: dict, r
             log(f"[PR #{num}] Cloud escalation fix error: {output[:300]}")
             return "failed"
 
+        # Check for actual changes BEFORE spending a full verification cycle:
+        # either a working-tree diff exists, or `agy --mode auto` already
+        # committed its verified fix locally inside the sandboxed worktree.
+        diff = run(["git", "status", "--porcelain"], cwd=worktree).stdout.strip()
+        head_sha = run(["git", "rev-parse", "HEAD"], cwd=worktree).stdout.strip()
+        if not diff and (not head_sha or head_sha == base_sha):
+            log(f"[PR #{num}] Cloud escalation produced no changes.")
+            return "failed"
+
         ok, gate_msg = run_verification_gate(worktree)
         if not ok:
             log(f"[PR #{num}] Verification gate failed on cloud escalation fixes: {gate_msg[:300]}")
             return "failed"
 
-        diff = run(["git", "status", "--porcelain"], cwd=worktree).stdout.strip()
         if diff:
             run(["git", "add", "-A"], cwd=worktree)
             run(
@@ -1722,10 +1730,6 @@ def apply_cloud_review_escalation(pr: dict, issue: dict | None, verdict: dict, r
         else:
             # Working tree is clean: the fix is only usable if `agy` already
             # committed it locally inside the worktree.
-            head_sha = run(["git", "rev-parse", "HEAD"], cwd=worktree).stdout.strip()
-            if not head_sha or head_sha == base_sha:
-                log(f"[PR #{num}] Cloud escalation produced no changes.")
-                return "failed"
             log(
                 f"[PR #{num}] Cloud escalation already committed locally "
                 f"({head_sha[:12]}); pushing the existing commit instead of "
@@ -2045,7 +2049,7 @@ def review_open_prs() -> bool:
                         results.append(False)
         finally:
             save_pr_review_state(state)
-        all_ok = all(results)
+        all_ok = all_ok and all(results)
     else:
         for pr in candidates:
             if not review_single_pr(pr, state):
@@ -2116,8 +2120,8 @@ def dispatch_ready_issues(args: argparse.Namespace) -> bool:
     Basalt batch + Gemini burst overflow), in parallel per issue. Returns True
     when every dispatched issue completed successfully.
 
-    Designed to run concurrently with review_open_prs() so basalt.noeg.ai
-    stays busy on new issues while Gemini Neon reviews existing PRs.
+    Designed to run concurrently with review_open_prs() so local Basalt stays
+    busy on new issues while Gemini Neon reviews existing PRs.
     """
     issues = fetch_ready_issues(issue_number=args.issue)
     if not issues:
@@ -2215,7 +2219,7 @@ def main() -> int:
         recover_failed_prs()
 
         # Run Neon PR reviews CONCURRENTLY with local Basalt issue dispatch so
-        # basalt.noeg.ai stays busy on new `ready` issues while the ~3-minute
+        # local Basalt stays busy on new `ready` issues while the ~3-minute
         # Gemini reviews run on cloud quota (parallelize-first factory rule).
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             review_future = pool.submit(review_open_prs)
