@@ -196,10 +196,19 @@ first_boot_init_studio() {
   # 1. Initialize an empty depot and register the commit ServerID.
   p4d -r "$P4ROOT" -J "$JOURNAL_FILE" -xD "$P4_SERVER_ID"
 
-  # 2. Schema upgrade + security=0 for local passwordless bruno super access.
+  # 2. Schema upgrade + one brief startup to complete 2026.1+ startup upgrades
+  #    (which otherwise bump security to 4), then set security=0 for local PoC
+  #    passwordless bruno super access.
   log "running schema upgrade (p4d -xu)"
   p4d -r "$P4ROOT" -J "$JOURNAL_FILE" -xu
-  p4d -r "$P4ROOT" -J "$JOURNAL_FILE" "-cset security=0"
+
+  log "running one-time startup upgrade pass before setting security=0"
+  p4d -r "$P4ROOT" -J "$JOURNAL_FILE" -p "$P4_LISTEN" &
+  local upgrade_pid=$!
+  wait_for_p4d "$CLIENT_PORT" || true
+  kill "$upgrade_pid" 2>/dev/null || true
+  wait "$upgrade_pid" 2>/dev/null || true
+  p4d -r "$P4ROOT" "-cset security=0"
 
   # 3. Temporary p4d for seeding the studio depot, then stop it.
   log "starting temporary p4d on ${P4_LISTEN} for studio seeding"
