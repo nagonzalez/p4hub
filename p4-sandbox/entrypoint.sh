@@ -103,12 +103,19 @@ first_boot_init() {
     err "no Sample Depot checkpoint found under ${P4_SAMPLE_DIR}; starting with an empty depot"
   fi
 
-  # 2. Schema upgrade + PoC local security=0 (allows passwordless bruno super access).
+  # 2. Schema upgrade + one brief startup to complete 2026.1+ startup upgrades,
+  #    then set security=0 for local PoC passwordless bruno super access.
   log "running schema upgrade (p4d -xu)"
   p4d -r "$P4ROOT" -J "$JOURNAL_FILE" -xu
-  log "configuring local PoC security=0 and ServerID=${P4_SERVER_ID}"
-  p4d -r "$P4ROOT" "-cset security=0"
   p4d -r "$P4ROOT" -xD "$P4_SERVER_ID"
+
+  log "running one-time startup upgrade pass before setting security=0"
+  p4d -r "$P4ROOT" -J "$JOURNAL_FILE" -p "$P4_LISTEN" &
+  local upgrade_pid=$!
+  wait_for_p4d "$CLIENT_PORT" || true
+  kill "$upgrade_pid" 2>/dev/null || true
+  wait "$upgrade_pid" 2>/dev/null || true
+  p4d -r "$P4ROOT" "-cset security=0"
 
   # 3. Temporary p4d for trimming, then stop it.
   log "starting temporary p4d on ${P4_LISTEN} for depot trimming"
