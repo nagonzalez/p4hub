@@ -28,7 +28,7 @@ services:
       dockerfile: p4-sandbox/Dockerfile.p4d
     image: p4d-sandbox:latest
     ports:
-      - "1666:1666"
+      - "${P4_SANDBOX_PORT:-1666}:1666"
     volumes:
       - p4-commit-01-data:/p4root
     healthcheck:

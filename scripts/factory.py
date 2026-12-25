@@ -44,6 +44,7 @@ WORKER_IMAGE = os.environ.get("FACTORY_WORKER_IMAGE", "p4hub-worker")
 BASALT_MODEL = os.environ.get("BASALT_MODEL", "qwen4")
 MAX_CONCURRENCY = int(os.environ.get("BASALT_MAX_CONCURRENCY", "2"))
 MAX_RETRIES = int(os.environ.get("FACTORY_MAX_RETRIES", "2"))
+WORKER_TIMEOUT_SECONDS = int(os.environ.get("FACTORY_WORKER_TIMEOUT_SECONDS", "900"))
 # Phase 4 hybrid escalation: optional shell command that hands an issue off to
 # a cloud engine (e.g. Antigravity `agy` + Gemini Neon). Empty = disabled.
 # Receives FACTORY_ISSUE_NUMBER, FACTORY_WORKTREE, FACTORY_PROMPT_FILE in env.
@@ -101,6 +102,7 @@ def run(
     check: bool = True,
     capture: bool = True,
     env: dict[str, str] | None = None,
+    timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
@@ -109,6 +111,7 @@ def run(
         text=True,
         capture_output=capture,
         env=env,
+        timeout=timeout,
     )
 
 
@@ -356,20 +359,25 @@ def run_gemini_burst(issue: dict, worktree: Path, prompt: str) -> tuple[bool, st
     """Run an overflow issue on Gemini via `agy -p`. Returns (ok, output, quota_exhausted)."""
     num = issue["number"]
     log(f"[#{num}] Bursting to Antigravity ({BURST_MODEL})...")
-    res = run(
-        [
-            AGY_BIN,
-            "--mode",
-            "auto",
-            "--sandbox",
-            "--model",
-            BURST_MODEL,
-            "-p",
-            prompt,
-        ],
-        cwd=worktree,
-        check=False,
-    )
+    try:
+        res = run(
+            [
+                AGY_BIN,
+                "--mode",
+                "auto",
+                "--sandbox",
+                "--model",
+                BURST_MODEL,
+                "-p",
+                prompt,
+            ],
+            cwd=worktree,
+            check=False,
+            timeout=WORKER_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        log(f"[#{num}] Gemini burst timed out after {WORKER_TIMEOUT_SECONDS}s.")
+        return False, f"Gemini burst timed out after {WORKER_TIMEOUT_SECONDS}s.", False
     combined = f"{res.stdout or ''}\n{res.stderr or ''}".strip()
     if res.returncode != 0:
         if is_quota_error(combined):
@@ -494,35 +502,45 @@ def process_issue(issue: dict) -> bool:
             for attempt in range(1, MAX_RETRIES + 1):
                 print(f"[#{num}] Running pi worker (attempt {attempt}/{MAX_RETRIES})...")
                 prompt = build_prompt(issue, retry_error=retry_error)
-                worker_res = run(
-                    [
-                        "docker",
-                        "run",
-                        "--rm",
-                        "-e",
-                        "BASALT_API_KEY",
-                        "-e",
-                        "BASALT_OPENAI_BASE_URL",
-                        "-e",
-                        "CARGO_TARGET_DIR=/cargo-target",
-                        "-v",
-                        "p4hub-cargo-registry:/usr/local/cargo/registry",
-                        "-v",
-                        "p4hub-cargo-target:/cargo-target",
-                        "-v",
-                        f"{worktree}:/workspace",
-                        WORKER_IMAGE,
-                        "--offline",
-                        "--no-session",
-                        "--provider",
-                        "basalt",
-                        "--model",
-                        BASALT_MODEL,
-                        "-p",
-                        prompt,
-                    ],
-                    check=False,
-                )
+                container_name = f"p4hub-worker-issue-{num}-a{attempt}"
+                try:
+                    worker_res = run(
+                        [
+                            "docker",
+                            "run",
+                            "--rm",
+                            "--name",
+                            container_name,
+                            "-e",
+                            "BASALT_API_KEY",
+                            "-e",
+                            "BASALT_OPENAI_BASE_URL",
+                            "-e",
+                            "CARGO_TARGET_DIR=/cargo-target",
+                            "-v",
+                            "p4hub-cargo-registry:/usr/local/cargo/registry",
+                            "-v",
+                            "p4hub-cargo-target:/cargo-target",
+                            "-v",
+                            f"{worktree}:/workspace",
+                            WORKER_IMAGE,
+                            "--offline",
+                            "--no-session",
+                            "--provider",
+                            "basalt",
+                            "--model",
+                            BASALT_MODEL,
+                            "-p",
+                            prompt,
+                        ],
+                        check=False,
+                        timeout=WORKER_TIMEOUT_SECONDS,
+                    )
+                except subprocess.TimeoutExpired:
+                    run(["docker", "rm", "-f", container_name], check=False)
+                    retry_error = f"Worker timed out after {WORKER_TIMEOUT_SECONDS}s."
+                    log(f"[#{num}] {retry_error}")
+                    continue
                 last_summary = (worker_res.stdout or "").strip()
                 if worker_res.returncode != 0:
                     retry_error = (worker_res.stderr or worker_res.stdout or "Worker exited non-zero").strip()
@@ -911,35 +929,45 @@ def recover_failed_prs() -> bool:
                 prompt = build_recovery_prompt(
                     pr, ci_log, linked_issue_number(pr), attempt, retry_error=retry_error
                 )
-                worker_res = run(
-                    [
-                        "docker",
-                        "run",
-                        "--rm",
-                        "-e",
-                        "BASALT_API_KEY",
-                        "-e",
-                        "BASALT_OPENAI_BASE_URL",
-                        "-e",
-                        "CARGO_TARGET_DIR=/cargo-target",
-                        "-v",
-                        "p4hub-cargo-registry:/usr/local/cargo/registry",
-                        "-v",
-                        "p4hub-cargo-target:/cargo-target",
-                        "-v",
-                        f"{worktree}:/workspace",
-                        WORKER_IMAGE,
-                        "--offline",
-                        "--no-session",
-                        "--provider",
-                        "basalt",
-                        "--model",
-                        BASALT_MODEL,
-                        "-p",
-                        prompt,
-                    ],
-                    check=False,
-                )
+                container_name = f"p4hub-worker-issue-{num}-a{attempt}"
+                try:
+                    worker_res = run(
+                        [
+                            "docker",
+                            "run",
+                            "--rm",
+                            "--name",
+                            container_name,
+                            "-e",
+                            "BASALT_API_KEY",
+                            "-e",
+                            "BASALT_OPENAI_BASE_URL",
+                            "-e",
+                            "CARGO_TARGET_DIR=/cargo-target",
+                            "-v",
+                            "p4hub-cargo-registry:/usr/local/cargo/registry",
+                            "-v",
+                            "p4hub-cargo-target:/cargo-target",
+                            "-v",
+                            f"{worktree}:/workspace",
+                            WORKER_IMAGE,
+                            "--offline",
+                            "--no-session",
+                            "--provider",
+                            "basalt",
+                            "--model",
+                            BASALT_MODEL,
+                            "-p",
+                            prompt,
+                        ],
+                        check=False,
+                        timeout=WORKER_TIMEOUT_SECONDS,
+                    )
+                except subprocess.TimeoutExpired:
+                    run(["docker", "rm", "-f", container_name], check=False)
+                    retry_error = f"Worker timed out after {WORKER_TIMEOUT_SECONDS}s."
+                    log(f"[#{num}] {retry_error}")
+                    continue
                 if worker_res.returncode != 0:
                     retry_error = (
                         worker_res.stderr or worker_res.stdout or "Worker exited non-zero"
