@@ -143,3 +143,29 @@ export interface Changelist {
   /** Multiline-safe changelist description. */
   description: string;
 }
+
+/**
+ * One license entry reported by `p4 -ztag license -o` (licensed feature
+ * detail) or `p4 -ztag license -u` (per-user/client seat usage) on a commit
+ * server via `GET /api/v1/license`.
+ */
+export interface License {
+  /** Identifier of the commit server reporting this license entry (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this license entry's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server reporting this license entry. */
+  serverId: string;
+  /** License feature name (e.g. `osdc`, `stream`, `swarm`). */
+  feature: string;
+  /** License type as reported by p4 (`fixed`, `floating`, ...); `null` when not reported. */
+  featureType: string | null;
+  /** Raw expiration string as reported by p4; `null` for permanent licenses or when omitted. */
+  expiration: string | null;
+  /** Licensed seat count; `null` when not reported. */
+  seats: number | null;
+  /** User consuming a license seat (`p4 -ztag license -u`); `null` on feature-detail entries. */
+  user: string | null;
+  /** Client workspace of the consuming user; `null` on feature-detail entries. */
+  client: string | null;
+}

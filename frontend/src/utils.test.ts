@@ -8,10 +8,11 @@ import {
   formatRole,
   formatTimestamp,
   formatUptime,
+  licenseMatchesQuery,
   streamKind,
   uniqueCommitServers,
 } from './utils';
-import type { Changelist, Stream } from './types';
+import type { Changelist, License, Stream } from './types';
 
 describe('formatters', () => {
   it('formats uptime across minutes, hours, and days', () => {
@@ -131,6 +132,53 @@ describe('changeMatchesQuery', () => {
     const sparse = change({ path: null, changeType: null, description: '' });
     expect(changeMatchesQuery(sparse, '48231')).toBe(true);
     expect(changeMatchesQuery(sparse, '//game')).toBe(false);
+  });
+});
+
+describe('licenseMatchesQuery', () => {
+  const license = (overrides: Partial<License> = {}): License => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    feature: 'stream',
+    featureType: 'fixed',
+    expiration: '2027/06/30',
+    seats: 1,
+    user: 'alice',
+    client: 'alice_game_ws',
+    ...overrides,
+  });
+
+  it('matches every license when the query is empty or blank', () => {
+    expect(licenseMatchesQuery(license(), '')).toBe(true);
+    expect(licenseMatchesQuery(license(), '   ')).toBe(true);
+  });
+
+  it('matches feature, type, expiration, user, and client case-insensitively', () => {
+    const entry = license();
+    expect(licenseMatchesQuery(entry, 'stream')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'FIXED')).toBe(true);
+    expect(licenseMatchesQuery(entry, '2027')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'ALICE')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'game_ws')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(licenseMatchesQuery(license(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates feature-detail entries with missing optional fields', () => {
+    // `p4 -ztag license -o` feature details carry no user/client and may omit
+    // type/seats/expiration entirely.
+    const sparse = license({
+      featureType: null,
+      expiration: null,
+      seats: null,
+      user: null,
+      client: null,
+    });
+    expect(licenseMatchesQuery(sparse, 'stream')).toBe(true);
+    expect(licenseMatchesQuery(sparse, 'alice')).toBe(false);
   });
 });
 

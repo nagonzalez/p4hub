@@ -4,7 +4,7 @@ use tokio::process::Command;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     stamp_commit_groups, summarize_servers, validate_depot_name, Changelist, Depot, HealthStatus,
-    P4Client, P4Error, ServerNode, ServerRole, Stream, TopologySnapshot,
+    License, P4Client, P4Error, ServerNode, ServerRole, Stream, TopologySnapshot,
 };
 use async_trait::async_trait;
 
@@ -260,6 +260,37 @@ impl CliP4Client {
                 })
                 .collect(),
         }
+    }
+
+    /// Reads license feature details (`p4 -ztag license -o`) and per-user /
+    /// client seat usage (`p4 -ztag license -u`) from one connection.
+    ///
+    /// Both commands are strictly read-only and independent, so they are
+    /// probed concurrently (Parallelize-First). `p4 license` is
+    /// `super`/`admin`-gated on most servers: a permission or availability
+    /// failure on either probe is logged and treated as "no entries from this
+    /// probe" instead of failing the whole license fan-out.
+    async fn licenses_for_port(&self, port: Option<&str>) -> (Vec<License>, Vec<License>) {
+        let (features_result, usage_result) = tokio::join!(
+            self.run_ztag(port, &["license", "-o"]),
+            self.run_ztag(port, &["license", "-u"])
+        );
+
+        let map = |result: Result<Vec<HashMap<String, String>>, P4Error>| match result {
+            Ok(records) => records
+                .iter()
+                .filter_map(license_from_record)
+                .collect::<Vec<License>>(),
+            Err(err) => {
+                tracing::warn!(
+                    port = port.unwrap_or("<default>"),
+                    %err,
+                    "p4 -ztag license failed; skipping license entries for this commit server"
+                );
+                Vec::new()
+            }
+        };
+        (map(features_result), map(usage_result))
     }
 
     /// Checks whether one commit server hosts a depot before `p4 changes` is
@@ -717,6 +748,35 @@ pub fn changelist_from_record(record: &HashMap<String, String>) -> Option<Change
     })
 }
 
+/// Maps one `p4 -ztag license` record onto a typed [`License`], preserving
+/// every field reported by real `p4 -ztag license -o` (licensed feature
+/// detail) and `p4 -ztag license -u` (per-user/client seat usage) output.
+///
+/// `p4` spells license fields inconsistently across commands and versions
+/// (`Feature` vs `feature`, `Seats` vs `Count`, ...), so every known alias is
+/// accepted. Records without a `Feature` name are skipped. Expiration stays a
+/// raw string (`permanent` licenses omit it); [`License::commit_server`] is
+/// stamped by the multi-commit fan-out in
+/// [`P4Client::list_licenses`](super::P4Client::list_licenses).
+pub fn license_from_record(record: &HashMap<String, String>) -> Option<License> {
+    let feature = ztag_field(record, &["Feature", "feature"])
+        .map(str::trim)
+        .filter(|feature| !feature.is_empty())?;
+    Some(License {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        feature: feature.to_string(),
+        feature_type: ztag_field(record, &["Type", "type"]).map(str::to_string),
+        expiration: ztag_field(record, &["Expiration", "expiration", "Expire", "expire"])
+            .map(str::to_string),
+        seats: ztag_field(record, &["Seats", "seats", "Count", "count"])
+            .and_then(|seats| seats.trim().parse::<i64>().ok()),
+        user: ztag_field(record, &["User", "user"]).map(str::to_string),
+        client: ztag_field(record, &["Client", "client"]).map(str::to_string),
+    })
+}
+
 /// True when `version` carries a real server version rather than the
 /// `"unknown"` placeholder (or an empty value) reported before a
 /// `p4 -ztag info` enrichment ran.
@@ -908,12 +968,56 @@ impl P4Client for CliP4Client {
         changes.truncate(limit);
         Ok(changes)
     }
+
+    async fn list_licenses(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<License>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected = Self::selected_targets(&targets, commit_servers);
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each port sequentially. Completion order is
+        // arbitrary, so results are re-ordered by target index to keep merged
+        // output deterministic (feature details before usage rows per server).
+        let mut probes = tokio::task::JoinSet::new();
+        // Targets are moved into the probes by value so the fan-out never
+        // borrows the resolved target list across await points.
+        for (index, target) in selected.into_iter().cloned().enumerate() {
+            let client = self.clone();
+            probes.spawn(async move {
+                let port = target.port.clone();
+                let (features, usage) = client.licenses_for_port(port.as_deref()).await;
+                let mut licenses = Vec::with_capacity(features.len() + usage.len());
+                for mut license in features.into_iter().chain(usage) {
+                    license.commit_server.clone_from(&target.id);
+                    license.commit_group.clone_from(&target.commit_group);
+                    license.server_id.clone_from(&target.id);
+                    licenses.push(license);
+                }
+                (index, licenses)
+            });
+        }
+        let mut ordered: Vec<(usize, Vec<License>)> = Vec::with_capacity(probes.len());
+        while let Some(probed) = probes.join_next().await {
+            ordered.push(probed.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 license probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _)| *index);
+
+        let mut licenses = Vec::new();
+        for (_, mut entries) in ordered {
+            licenses.append(&mut entries);
+        }
+        Ok(licenses)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        changelist_from_record, depot_from_record, node_from_info, parse_ztag,
+        changelist_from_record, depot_from_record, license_from_record, node_from_info, parse_ztag,
         server_node_from_record, server_role_from_service_token, server_role_from_services,
         server_role_from_type, stream_from_record, HealthStatus, ServerRole,
     };
@@ -1293,6 +1397,125 @@ Reviewed-by: QA. Fixes #4812.
 
         record.insert("change".to_string(), "not-a-number".to_string());
         assert!(changelist_from_record(&record).is_none());
+    }
+
+    /// Realistic `p4 -ztag license -o` reference output: back-to-back
+    /// licensed feature records (record boundaries are detected by the
+    /// repeated `feature` key, as with every other `p4 -ztag` command), a
+    /// fully populated record with an `expiration` date, and a permanent
+    /// feature omitting `expiration` entirely.
+    const LICENSE_FEATURES_FIXTURE: &str = "\
+... feature osdc
+... type fixed
+... seats 100
+... expiration 2027/06/30
+... feature stream
+... type fixed
+... seats 1
+... feature swarm
+... type fixed
+... seats 5
+... expiration 2027/06/30
+";
+
+    /// Realistic `p4 -ztag license -u` reference output: back-to-back
+    /// per-user/client seat usage records.
+    const LICENSE_USAGE_FIXTURE: &str = "\
+... feature stream
+... user alice
+... client alice_game_ws
+... seats 1
+... feature swarm
+... user erin
+... client erin_game_ws
+... seats 1
+";
+
+    #[test]
+    fn parse_ztag_license_fixtures_map_full_field_set() {
+        let records = parse_ztag(LICENSE_FEATURES_FIXTURE);
+        assert_eq!(
+            records.len(),
+            3,
+            "blank lines between license records must not split or drop entries"
+        );
+
+        let osdc = license_from_record(&records[0]).expect("osdc feature");
+        assert_eq!(osdc.feature, "osdc");
+        assert_eq!(osdc.feature_type.as_deref(), Some("fixed"));
+        assert_eq!(osdc.seats, Some(100));
+        assert_eq!(osdc.expiration.as_deref(), Some("2027/06/30"));
+        // `license -o` feature records carry no consuming user/client.
+        assert_eq!(osdc.user, None);
+        assert_eq!(osdc.client, None);
+        // Commit server attribution is stamped by the fan-out, not the record.
+        assert_eq!(osdc.commit_server, "");
+        assert_eq!(osdc.commit_group, "");
+        assert_eq!(osdc.server_id, "");
+
+        // A permanent feature omits `Expiration` entirely.
+        let stream = license_from_record(&records[1]).expect("stream feature");
+        assert_eq!(stream.feature, "stream");
+        assert_eq!(stream.seats, Some(1));
+        assert_eq!(stream.expiration, None);
+
+        // Back-to-back records with the same key set stay separate.
+        let swarm = license_from_record(&records[2]).expect("swarm feature");
+        assert_eq!(swarm.feature, "swarm");
+        assert_eq!(swarm.feature_type.as_deref(), Some("fixed"));
+        assert_eq!(swarm.seats, Some(5));
+        assert_eq!(swarm.expiration.as_deref(), Some("2027/06/30"));
+
+        let usage = parse_ztag(LICENSE_USAGE_FIXTURE);
+        assert_eq!(usage.len(), 2);
+
+        let alice = license_from_record(&usage[0]).expect("alice usage");
+        assert_eq!(alice.feature, "stream");
+        assert_eq!(alice.user.as_deref(), Some("alice"));
+        assert_eq!(alice.client.as_deref(), Some("alice_game_ws"));
+        assert_eq!(alice.seats, Some(1));
+        assert_eq!(alice.feature_type, None);
+        assert_eq!(alice.expiration, None);
+
+        let erin = license_from_record(&usage[1]).expect("erin usage");
+        assert_eq!(erin.feature, "swarm");
+        assert_eq!(erin.user.as_deref(), Some("erin"));
+        assert_eq!(erin.client.as_deref(), Some("erin_game_ws"));
+        assert_eq!(erin.seats, Some(1));
+    }
+
+    #[test]
+    fn license_from_record_maps_missing_optional_fields_to_none() {
+        // A bare feature record keeps `Type`, `Seats`, and `Expiration`
+        // optional, and usage fields stay absent. Capitalized spellings are
+        // accepted alongside the lowercase keys `p4 -ztag` reports.
+        let record = HashMap::from([("Feature".to_string(), "p4verify".to_string())]);
+        let license = license_from_record(&record).expect("minimal license");
+        assert_eq!(license.feature, "p4verify");
+        assert_eq!(license.feature_type, None);
+        assert_eq!(license.seats, None);
+        assert_eq!(license.expiration, None);
+        assert_eq!(license.user, None);
+        assert_eq!(license.client, None);
+
+        // Unparseable seat counts stay `None` instead of failing the record.
+        let broken = HashMap::from([
+            ("Feature".to_string(), "archive".to_string()),
+            ("Seats".to_string(), "many".to_string()),
+        ]);
+        let license = license_from_record(&broken).expect("license with odd seats");
+        assert_eq!(license.feature, "archive");
+        assert_eq!(license.seats, None);
+    }
+
+    #[test]
+    fn license_from_record_skips_records_without_a_feature_name() {
+        let record = HashMap::from([("User".to_string(), "alice".to_string())]);
+        assert!(license_from_record(&record).is_none());
+
+        let mut blank = HashMap::from([("Feature".to_string(), "  ".to_string())]);
+        blank.insert("Seats".to_string(), "1".to_string());
+        assert!(license_from_record(&blank).is_none());
     }
 
     /// Realistic `p4 -ztag servers` fixture: one commit server, one edge, one
@@ -2798,6 +3021,146 @@ esac"#,
                 .await
                 .expect("server name filter");
             assert_eq!(depot_names(&depots), vec!["//game"]);
+        }
+
+        /// `p4` stub modelling a two-commit-server deployment whose licenses
+        /// are readable on both ports: every connection reports its own
+        /// `ServerID` through `p4 -ztag info`, its own `p4 -ztag license -o`
+        /// feature details, and its own `p4 -ztag license -u` seat usage.
+        const MULTI_COMMIT_LICENSE_BODY: &str = r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*"-ztag license -o"*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... feature osdc' '... type fixed' '... seats 100' \
+    '... feature stream' '... type fixed' '... seats 1' '... expiration 2027/06/30' ;;
+  *) printf '%s\n' \
+    '... feature osdc' '... type fixed' '... seats 50' \
+    '... feature swarm' '... type fixed' '... seats 2' '... expiration 2027/03/31' ;;
+  esac
+  ;;
+*"-ztag license -u"*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... feature stream' '... user alice' '... client alice_game_ws' '... seats 1' ;;
+  *) printf '%s\n' \
+    '... feature swarm' '... user franz' '... client franz_tools_ws' '... seats 1' ;;
+  esac
+  ;;
+esac"#;
+
+        /// Licenses fan out across every configured commit server: feature
+        /// details (`license -o`) precede seat usage (`license -u`) per
+        /// server, servers keep configuration order, every entry carries the
+        /// composite `(commitGroup, serverId)` identity, and only the strictly
+        /// read-only `license -o` / `license -u` commands are invoked.
+        #[tokio::test]
+        async fn list_licenses_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let args_file = std::env::temp_dir().join("p4hub-fake-p4-license-args.txt");
+            let _ = std::fs::remove_file(&args_file);
+            let args_path = args_file.to_string_lossy();
+            // Quoted so temp paths with spaces cannot break the shell command.
+            let binary = write_fake_p4(
+                "license-args",
+                &format!("printf '%s\\n' \"$*\" >> '{args_path}'\n{MULTI_COMMIT_LICENSE_BODY}"),
+            );
+            let client = multi_commit_client(binary);
+
+            let licenses = client.list_licenses(None).await.expect("licenses");
+            let entries: Vec<(&str, Option<&str>, &str)> = licenses
+                .iter()
+                .map(|license| {
+                    (
+                        license.commit_server.as_str(),
+                        license.user.as_deref(),
+                        license.feature.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                entries,
+                vec![
+                    ("commit-a", None, "osdc"),
+                    ("commit-a", None, "stream"),
+                    ("commit-a", Some("alice"), "stream"),
+                    ("commit-b", None, "osdc"),
+                    ("commit-b", None, "swarm"),
+                    ("commit-b", Some("franz"), "swarm"),
+                ]
+            );
+            for license in &licenses {
+                assert_eq!(license.commit_group, license.commit_server);
+                assert_eq!(license.server_id, license.commit_server);
+            }
+
+            // Only the read-only license probes were issued; the arg log also
+            // contains the `info` attribution probes.
+            let args = std::fs::read_to_string(&args_file).expect("read captured args");
+            assert!(args.contains("-ztag license -o"), "{args}");
+            assert!(args.contains("-ztag license -u"), "{args}");
+            // Strictly read-only: no mutating or interactive license flags.
+            for flag in ["-i ", "-f ", "--update", "commit"] {
+                assert!(
+                    !args
+                        .lines()
+                        .any(|line| line.contains("license") && line.contains(flag)),
+                    "license invocation carries a non-read-only flag {flag:?}: {args}"
+                );
+            }
+
+            let _ = std::fs::remove_file(&args_file);
+        }
+
+        /// A commit server whose user lacks `super`/`admin` permission for
+        /// `p4 license` contributes no entries instead of failing the whole
+        /// fan-out: the other commit server's licenses still come back.
+        #[tokio::test]
+        async fn list_licenses_skips_servers_denied_license_access() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "license-denied-one-server",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*"-ztag license -o"*)
+  case "$*" in
+  *p4a*) echo 'User not authorized to run "p4 license".' >&2; exit 1 ;;
+  *) printf '%s\n' '... feature osdc' '... type fixed' '... seats 50' ;;
+  esac
+  ;;
+*"-ztag license -u"*)
+  case "$*" in
+  *p4a*) echo 'User not authorized to run "p4 license".' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let licenses = client.list_licenses(None).await.expect("licenses");
+            let entries: Vec<(&str, &str)> = licenses
+                .iter()
+                .map(|license| (license.commit_server.as_str(), license.feature.as_str()))
+                .collect();
+            // commit-a was denied but never broke the fan-out.
+            assert_eq!(entries, vec![("commit-b", "osdc")]);
+
+            // `commitServer` filters narrow the license fan-out as well.
+            let filtered = client
+                .list_licenses(Some(&filters("commit-a")))
+                .await
+                .expect("filtered licenses");
+            assert!(filtered.is_empty());
         }
     }
 }

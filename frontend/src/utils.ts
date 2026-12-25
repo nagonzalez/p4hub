@@ -1,4 +1,4 @@
-import type { Changelist, ServerRole, Stream } from './types';
+import type { Changelist, License, ServerRole, Stream } from './types';
 
 export function formatUptime(seconds: number): string {
   if (seconds <= 0) return '0m';
@@ -47,6 +47,20 @@ export function changeMatchesQuery(change: Changelist, query: string): boolean {
     change.client.toLowerCase().includes(needle) ||
     (change.path?.toLowerCase().includes(needle) ?? false) ||
     change.description.toLowerCase().includes(needle)
+  );
+}
+
+/** Case-insensitive license search across feature, type, expiration, user, and client. */
+export function licenseMatchesQuery(license: License, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    license.feature.toLowerCase().includes(needle) ||
+    (license.featureType?.toLowerCase().includes(needle) ?? false) ||
+    (license.expiration?.toLowerCase().includes(needle) ?? false) ||
+    (license.user?.toLowerCase().includes(needle) ?? false) ||
+    (license.client?.toLowerCase().includes(needle) ?? false)
   );
 }
 

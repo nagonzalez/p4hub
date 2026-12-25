@@ -24,6 +24,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/depots", get(api::depots))
         .route("/api/v1/streams", get(api::streams))
         .route("/api/v1/changes", get(api::changes))
+        .route("/api/v1/license", get(api::license))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -298,7 +299,7 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 6);
 
         let call_req = Request::builder()
             .method("POST")
@@ -1030,7 +1031,12 @@ mod tests {
         let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
         let body_json: Value = serde_json::from_slice(&body).unwrap();
         let tools = body_json["result"]["tools"].as_array().unwrap();
-        for name in ["p4_list_depots", "p4_list_streams", "p4_list_changes"] {
+        for name in [
+            "p4_list_depots",
+            "p4_list_streams",
+            "p4_list_changes",
+            "p4_get_license",
+        ] {
             let tool = tools
                 .iter()
                 .find(|tool| tool["name"] == name)
@@ -1044,5 +1050,182 @@ mod tests {
                 "{name} must advertise the commitGroup filter"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn license_endpoint_returns_mock_licenses_with_full_field_set() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/license")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let licenses = json.as_array().unwrap();
+        // 6 license entries per commit server across both mock servers.
+        assert_eq!(licenses.len(), 12);
+
+        // `p4 -ztag license -o` feature detail: permanent `osdc` omits the
+        // expiration and carries no consuming user/client.
+        let osdc = licenses
+            .iter()
+            .find(|license| license["feature"] == "osdc" && license["user"].is_null())
+            .expect("osdc feature");
+        assert_eq!(osdc["featureType"], "fixed");
+        assert!(osdc["seats"].is_number());
+        assert!(osdc["expiration"].is_null());
+        assert_eq!(osdc["commitServer"], "commit-us-west");
+        assert_eq!(osdc["commitGroup"], "commit-us-west");
+        assert_eq!(osdc["serverId"], "commit-us-west");
+
+        // `p4 -ztag license -u` seat usage: the consuming user and client
+        // workspace accompany the consumed feature.
+        let usage = licenses
+            .iter()
+            .find(|license| license["user"] == "alice")
+            .expect("alice usage");
+        assert_eq!(usage["feature"], "stream");
+        assert_eq!(usage["client"], "alice_game_ws");
+
+        // An expiring feature keeps the raw p4 expiration string.
+        let expiring = licenses
+            .iter()
+            .find(|license| license["expiration"].is_string())
+            .expect("expiring feature");
+        assert!(!expiring["expiration"].as_str().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn license_endpoint_supports_commit_server_filter() {
+        let single = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/license?commitServer=commit-eu-central")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(single.status(), StatusCode::OK);
+        let body = to_bytes(single.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let licenses = json.as_array().unwrap();
+        assert_eq!(licenses.len(), 6);
+        assert!(licenses
+            .iter()
+            .all(|license| license["commitServer"] == "commit-eu-central"));
+
+        // The `commitGroup` parameter filters exactly like `commitServer`.
+        let by_group = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/license?commitGroup=commit-us-west")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = to_bytes(by_group.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let licenses = json.as_array().unwrap();
+        assert_eq!(licenses.len(), 6);
+
+        // An unknown commit server simply matches nothing.
+        let unknown = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/license?commitServer=commit-nowhere")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::OK);
+        let body = to_bytes(unknown.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn mcp_p4_get_license_tool_works() {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "p4_get_license", "arguments": {} }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
+        let licenses: Value = serde_json::from_str(text).unwrap();
+        let licenses = licenses.as_array().unwrap();
+        assert_eq!(licenses.len(), 12);
+        assert!(text.contains("osdc"));
+        assert!(text.contains("franz_tools_ws"));
+
+        // A comma-separated commitServer filter aggregates both servers.
+        let filtered_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_get_license",
+                        "arguments": { "commitServer": "commit-eu-central" }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(filtered_req).await.unwrap();
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
+        let licenses: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(licenses.as_array().unwrap().len(), 6);
+
+        // A non-string commitServer must be rejected, not silently dropped.
+        let invalid_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_get_license",
+                        "arguments": { "commitServer": 123 }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(invalid_req).await.unwrap();
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body_json["error"]["code"], -32602);
+        assert!(body_json["result"].is_null());
     }
 }

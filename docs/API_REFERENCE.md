@@ -420,6 +420,74 @@ curl "http://localhost:8080/api/v1/changes?commitServer=commit-eu-central"
 
 ---
 
+## `GET /api/v1/license`
+
+Lists Perforce license feature details (backed by `p4 -ztag license -o`) and
+per-user/client seat usage (backed by `p4 -ztag license -u`) across every
+configured commit server. Both commands are strictly read-only. A commit
+server whose connected user lacks `super`/`admin` permission for `p4 license`
+contributes no entries instead of failing the whole fan-out, so one
+under-privileged server never breaks the others.
+
+**Query parameters**
+
+| Parameter      | Type   | Required | Description                                                              |
+|----------------|--------|----------|--------------------------------------------------------------------------|
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
+| `commitGroup`  | string | no       | Commit group filter. Matches an entry's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+
+**Example request**
+
+```bash
+curl "http://localhost:8080/api/v1/license"
+curl "http://localhost:8080/api/v1/license?commitServer=commit-eu-central"
+```
+
+**Example response** — `200 OK`
+
+```json
+[
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "feature": "osdc",
+    "featureType": "fixed",
+    "expiration": "2027-06-30",
+    "seats": 100,
+    "user": null,
+    "client": null
+  },
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "feature": "stream",
+    "featureType": null,
+    "expiration": null,
+    "seats": 1,
+    "user": "alice",
+    "client": "alice_game_ws"
+  }
+]
+```
+
+`License` fields:
+
+| Field         | Type            | Description                                                        |
+|---------------|-----------------|--------------------------------------------------------------------|
+| `commitServer`| string          | Identifier of the commit server reporting the license entry.        |
+| `commitGroup` | string          | Commit group (commit root `ServerID`) the entry's commit server belongs to. |
+| `serverId`    | string          | `ServerID` of the commit server reporting the entry.                |
+| `feature`     | string          | License feature name (e.g. `osdc`, `stream`, `swarm`).              |
+| `featureType` | string \| null  | License type as reported by p4 (`fixed`, `floating`, ...); `null` when not reported. |
+| `expiration`  | string \| null  | Raw expiration string as reported by p4; `null` for permanent licenses or when omitted. |
+| `seats`       | integer \| null | Licensed seat count; `null` when not reported.                      |
+| `user`        | string \| null  | User consuming a license seat (`p4 -ztag license -u`); `null` on feature-detail entries. |
+| `client`      | string \| null  | Client workspace of the consuming user; `null` on feature-detail entries. |
+
+---
+
 ## Endpoint summary
 
 | Method | Path                 | Description                                  |
@@ -429,3 +497,4 @@ curl "http://localhost:8080/api/v1/changes?commitServer=commit-eu-central"
 | GET    | `/api/v1/depots`     | Depots across all commit servers, with `?commitServer=` filter. |
 | GET    | `/api/v1/streams`    | Streams, with `?depot=` and `?commitServer=` filters. |
 | GET    | `/api/v1/changes`    | Recent changelists, with `?limit=`, `?depot=`, and `?commitServer=` filters. |
+| GET    | `/api/v1/license`    | Read-only license features and seat usage, with `?commitServer=` filter. |

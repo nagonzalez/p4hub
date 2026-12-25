@@ -128,6 +128,26 @@ number) across commit servers before `limit` is applied.
 Non-string `depot` or `commitServer` arguments are rejected with JSON-RPC error
 `-32602` (invalid params).
 
+### `p4_get_license`
+
+Read Perforce license feature details (`p4 -ztag license -o`) and per-user /
+client seat usage (`p4 -ztag license -u`) across every configured commit
+server, each entry attributed to its commit server. Strictly read-only. A
+commit server whose user lacks `super`/`admin` permission for `p4 license`
+contributes no entries instead of failing the whole fan-out.
+
+- **Input schema:**
+
+  | Argument | Type | Required | Description |
+  | --- | --- | --- | --- |
+  | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit license entries to those commit servers. |
+  | `commitGroup` | string | no | Optional commit group identifier(s) to limit entries to those commit groups; may be combined with `commitServer`. |
+
+- **Output:** JSON array of license entries, each with `commitServer`, `feature`, `featureType` (`null` when not reported), `expiration` (`null` for permanent licenses or when omitted), `seats` (`null` when not reported), and `user` / `client` (`null` on feature-detail entries, populated on `license -u` seat-usage entries).
+
+Non-string `commitServer` or `commitGroup` arguments are rejected with JSON-RPC
+error `-32602` (invalid params).
+
 ## Example `curl` requests
 
 Replace `localhost:3001` with your p4hub host/port if different.
@@ -265,6 +285,35 @@ curl -s http://localhost:3001/mcp \
     "id": 8,
     "method": "tools/call",
     "params": { "name": "p4_list_changes", "arguments": { "limit": 10, "depot": "game" } }
+  }'
+```
+
+### Call `p4_get_license` (filtered by commit server)
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 10,
+    "method": "tools/call",
+    "params": {
+      "name": "p4_get_license",
+      "arguments": { "commitServer": "commit-eu-central" }
+    }
+  }'
+```
+
+### Call `p4_get_license`
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 11,
+    "method": "tools/call",
+    "params": { "name": "p4_get_license", "arguments": {} }
   }'
 ```
 

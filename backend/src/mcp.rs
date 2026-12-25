@@ -170,6 +170,18 @@ pub async fn handle_mcp(
                             },
                             "additionalProperties": false
                         }
+                    },
+                    {
+                        "name": "p4_get_license",
+                        "description": "Read Perforce license feature details (p4 -ztag license -o) and per-user/client seat usage (p4 -ztag license -u) across every configured commit server, each entry attributed to its commit server. Strictly read-only. A commit server whose user lacks super/admin permission for p4 license contributes no entries instead of failing the whole fan-out.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
                     }
                 ]
             }),
@@ -331,6 +343,29 @@ pub async fn handle_mcp(
                             },
                             err.to_string(),
                         )),
+                    }
+                }
+                "p4_get_license" => {
+                    let commit_servers =
+                        match commit_server_argument(req.params.get("arguments")) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state.p4.list_licenses(commit_servers.as_deref()).await {
+                        Ok(licenses) => {
+                            let text = serde_json::to_string_pretty(&licenses).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
                     }
                 }
                 other => Json(JsonRpcResponse::err(

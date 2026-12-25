@@ -2,8 +2,8 @@ use async_trait::async_trait;
 
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
-    summarize_servers, validate_depot_name, Changelist, Depot, HealthStatus, P4Client, P4Error,
-    ServerNode, ServerRole, Stream, TopologySnapshot,
+    summarize_servers, validate_depot_name, Changelist, Depot, HealthStatus, License, P4Client,
+    P4Error, ServerNode, ServerRole, Stream, TopologySnapshot,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -398,6 +398,153 @@ fn mock_changes() -> Vec<Changelist> {
     ]
 }
 
+/// License entries mirroring `p4 -ztag license -o` feature details and
+/// `p4 -ztag license -u` per-user/client seat usage across both mock commit
+/// servers. Feature-detail entries leave `user`/`client` unset; usage entries
+/// carry the consuming user and client workspace alongside the feature they
+/// consume. Each entry is attributed to the `ServerID` of the commit server
+/// that reports it.
+fn mock_licenses() -> Vec<License> {
+    vec![
+        // `commit-us-west` feature details (`p4 -ztag license -o`).
+        License {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            feature: "osdc".into(),
+            feature_type: Some("fixed".into()),
+            expiration: None,
+            seats: Some(100),
+            user: None,
+            client: None,
+        },
+        License {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            feature: "stream".into(),
+            feature_type: Some("fixed".into()),
+            expiration: Some("2027/06/30".into()),
+            seats: Some(1),
+            user: None,
+            client: None,
+        },
+        License {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            feature: "swarm".into(),
+            feature_type: Some("fixed".into()),
+            expiration: Some("2027/06/30".into()),
+            seats: Some(5),
+            user: None,
+            client: None,
+        },
+        License {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            feature: "redundant-server".into(),
+            feature_type: Some("fixed".into()),
+            expiration: None,
+            seats: Some(1),
+            user: None,
+            client: None,
+        },
+        // `commit-us-west` seat usage (`p4 -ztag license -u`).
+        License {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            feature: "stream".into(),
+            feature_type: None,
+            expiration: None,
+            seats: Some(1),
+            user: Some("alice".into()),
+            client: Some("alice_game_ws".into()),
+        },
+        License {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            feature: "swarm".into(),
+            feature_type: None,
+            expiration: None,
+            seats: Some(1),
+            user: Some("erin".into()),
+            client: Some("erin_game_ws".into()),
+        },
+        // `commit-eu-central` feature details (`p4 -ztag license -o`).
+        License {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            feature: "osdc".into(),
+            feature_type: Some("fixed".into()),
+            expiration: None,
+            seats: Some(50),
+            user: None,
+            client: None,
+        },
+        License {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            feature: "stream".into(),
+            feature_type: Some("fixed".into()),
+            expiration: Some("2027/03/31".into()),
+            seats: Some(1),
+            user: None,
+            client: None,
+        },
+        License {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            feature: "swarm".into(),
+            feature_type: Some("fixed".into()),
+            expiration: Some("2027/03/31".into()),
+            seats: Some(2),
+            user: None,
+            client: None,
+        },
+        License {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            feature: "p4verify".into(),
+            feature_type: Some("fixed".into()),
+            expiration: None,
+            seats: Some(1),
+            user: None,
+            client: None,
+        },
+        // `commit-eu-central` seat usage (`p4 -ztag license -u`).
+        License {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            feature: "swarm".into(),
+            feature_type: None,
+            expiration: None,
+            seats: Some(1),
+            user: Some("franz".into()),
+            client: Some("franz_tools_ws".into()),
+        },
+        License {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            feature: "stream".into(),
+            feature_type: None,
+            expiration: None,
+            seats: Some(1),
+            user: Some("carol".into()),
+            client: Some("carol_tools_ws".into()),
+        },
+    ]
+}
+
 #[async_trait]
 impl P4Client for MockP4Client {
     fn provider_name(&self) -> &'static str {
@@ -460,6 +607,16 @@ impl P4Client for MockP4Client {
         sort_changelists_newest_first(&mut changes);
         changes.truncate(limit);
         Ok(changes)
+    }
+
+    async fn list_licenses(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<License>, P4Error> {
+        Ok(mock_licenses()
+            .into_iter()
+            .filter(|license| mock_commit_server_matches(&license.commit_server, commit_servers))
+            .collect())
     }
 
     async fn get_topology(&self) -> Result<TopologySnapshot, P4Error> {
@@ -832,5 +989,61 @@ mod tests {
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].change, 48_231);
         assert_eq!(limited[0].commit_server, COMMIT_US_WEST);
+    }
+
+    /// Every mock license entry is attributed to one of the two mock commit
+    /// servers: feature details (`license -o`) carry no user/client, usage
+    /// entries (`license -u`) carry both, and `commitServer` filters narrow
+    /// the list by either the `ServerID` or the `p4` server name.
+    #[tokio::test]
+    async fn mock_licenses_are_attributed_and_filterable() {
+        let client = MockP4Client;
+        let licenses = client.list_licenses(None).await.expect("licenses");
+        assert_eq!(licenses.len(), 12);
+        for license in &licenses {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == license.commit_server),
+                "unattributed license entry {}",
+                license.feature
+            );
+            assert_eq!(license.commit_group, license.commit_server);
+            assert_eq!(license.server_id, license.commit_server);
+        }
+
+        // Feature details never carry usage fields; usage entries always do.
+        let us_west: Vec<&License> = licenses
+            .iter()
+            .filter(|license| license.commit_server == COMMIT_US_WEST)
+            .collect();
+        assert_eq!(us_west.len(), 6);
+        assert!(us_west
+            .iter()
+            .take(4)
+            .all(|l| l.user.is_none() && l.client.is_none()));
+        assert!(us_west
+            .iter()
+            .skip(4)
+            .all(|l| l.user.is_some() && l.client.is_some()));
+
+        // The `p4` server name spelling filters exactly like the `ServerID`.
+        let eu = client
+            .list_licenses(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("eu licenses");
+        assert_eq!(eu.len(), 6);
+        assert!(eu
+            .iter()
+            .all(|license| license.commit_server == COMMIT_EU_CENTRAL));
+
+        // An unknown commit server matches nothing; an empty filter list
+        // matches nothing either.
+        assert!(client
+            .list_licenses(filters(Some("commit-nowhere")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(client.list_licenses(Some(&[])).await.unwrap().is_empty());
     }
 }
