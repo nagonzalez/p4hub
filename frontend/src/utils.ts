@@ -15,6 +15,15 @@ export function formatLag(ms: number): string {
   return `${ms} ms`;
 }
 
+/** Formats unix epoch seconds (as reported by `p4 -ztag` timestamps) as a short date. */
+export function formatEpoch(seconds: number): string {
+  return new Date(seconds * 1000).toLocaleDateString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
 export function formatRole(role: ServerRole): string {
   switch (role) {
     case 'commit-server':

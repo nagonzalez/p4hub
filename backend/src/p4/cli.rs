@@ -144,31 +144,83 @@ impl CliP4Client {
     }
 }
 
-/// Parses `p4 -ztag` records (`... key value` lines separated by blank lines).
+/// Parses `p4 -ztag` output into records.
+///
+/// Real `-ztag` output does not reliably separate records with blank lines:
+/// multiline fields such as `desc` may contain embedded *and* trailing blank
+/// lines, so splitting purely on blank lines chops a single record in half.
+/// Instead, a new record starts when a **repeated key** is encountered (every
+/// record re-reports its identifying fields, e.g. `name` for depots or
+/// `Stream` for streams). Lines that do not start with `... ` (blank lines and
+/// continuation text) are appended to the most recent key's value, which keeps
+/// multiline `desc` content intact.
+///
+/// Trailing whitespace (including accumulated blank lines) is trimmed from
+/// every value so callers never see phantom trailing newlines.
 pub fn parse_ztag(input: &str) -> Vec<HashMap<String, String>> {
     let mut records = Vec::new();
     let mut current = HashMap::new();
+    let mut last_key: Option<String> = None;
 
-    for line in input.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            if !current.is_empty() {
+    for raw in input.lines() {
+        let line = raw.trim_end();
+        if let Some(rest) = line.trim_start().strip_prefix("... ") {
+            let (key, value) = match rest.split_once(char::is_whitespace) {
+                Some((key, value)) => (key, value.trim().to_string()),
+                None => (rest, String::new()),
+            };
+            // A repeated key means the previous record is complete.
+            if current.contains_key(key) {
                 records.push(std::mem::take(&mut current));
             }
+            current.insert(key.to_string(), value);
+            last_key = Some(key.to_string());
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("... ") {
-            if let Some((key, value)) = rest.split_once(' ') {
-                current.insert(key.to_string(), value.trim().to_string());
-            } else {
-                current.insert(rest.to_string(), String::new());
+
+        // Non-tag line (blank line or continuation text): extend the most
+        // recent multiline field instead of ending the record.
+        if let Some(value) = last_key.as_deref().and_then(|key| current.get_mut(key)) {
+            if !value.is_empty() {
+                value.push('\n');
             }
+            value.push_str(line.trim());
         }
     }
     if !current.is_empty() {
         records.push(current);
     }
+
+    // Drop blank lines accumulated at the end of multiline values.
+    for record in &mut records {
+        for value in record.values_mut() {
+            let trimmed = value.trim_end().to_string();
+            *value = trimmed;
+        }
+    }
+
     records
+}
+
+/// Returns the first non-empty value among the given `-ztag` key spellings.
+///
+/// `p4` spells fields inconsistently across commands and versions (for example
+/// `desc` vs `Description`, `type` vs `Type`, `name` vs `Depot`), so callers
+/// pass every known alias for a field.
+fn ztag_field<'a>(record: &'a HashMap<String, String>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .filter_map(|key| record.get(*key).map(String::as_str))
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+}
+
+/// Parses a `-ztag` boolean flag (`true`/`false`, case-insensitive).
+fn ztag_bool(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
 }
 
 /// Ensures a Perforce path uses the canonical `//depot/...` form.
@@ -183,19 +235,25 @@ fn canonical_path(value: &str) -> String {
     }
 }
 
-/// Maps one `p4 -ztag depots` record onto a typed [`Depot`].
+/// Maps one `p4 -ztag depots` record onto a typed [`Depot`], preserving every
+/// field reported by real `p4 -ztag depots` output.
 pub fn depot_from_record(record: &HashMap<String, String>) -> Depot {
     Depot {
-        name: canonical_path(record.get("Depot").map(String::as_str).unwrap_or("")),
-        depot_type: record
-            .get("Type")
-            .cloned()
-            .unwrap_or_else(|| "local".to_string()),
-        map: record.get("Map").cloned().unwrap_or_default(),
-        description: record.get("Description").cloned().unwrap_or_default(),
-        stream_depth: record
-            .get("StreamDepth")
+        name: canonical_path(ztag_field(record, &["name", "Depot"]).unwrap_or("")),
+        time: ztag_field(record, &["time", "Time"]).and_then(|time| time.parse::<i64>().ok()),
+        depot_type: ztag_field(record, &["type", "Type"])
+            .unwrap_or("local")
+            .to_string(),
+        extra: ztag_field(record, &["extra", "Extra"]).map(str::to_string),
+        map: ztag_field(record, &["map", "Map"])
+            .unwrap_or_default()
+            .to_string(),
+        description: ztag_field(record, &["desc", "Description"])
+            .unwrap_or_default()
+            .to_string(),
+        stream_depth: ztag_field(record, &["streamDepth", "StreamDepth", "streamdepth"])
             .and_then(|depth| depth.parse::<u32>().ok()),
+        spec_map: ztag_field(record, &["specMap", "SpecMap"]).map(str::to_string),
     }
 }
 
@@ -278,44 +336,66 @@ pub fn server_node_from_record(record: &HashMap<String, String>) -> Option<Serve
     })
 }
 
-/// Maps one `p4 -ztag streams` record onto a typed [`Stream`].
+/// Maps one `p4 -ztag streams` record onto a typed [`Stream`], preserving every
+/// field reported by real `p4 -ztag streams` output.
+///
+/// Unpublished streams report `Parent none` (or omit the field); both map to
+/// [`Stream::parent`] `None`.
 pub fn stream_from_record(record: &HashMap<String, String>) -> Stream {
-    let raw_stream = record
-        .get("Stream")
-        .or_else(|| record.get("Name"))
-        .map(String::as_str)
-        .unwrap_or("");
+    let raw_stream = ztag_field(record, &["Stream", "stream"]).unwrap_or("");
     let stream = canonical_path(raw_stream);
-    let depot = match record.get("Depot").map(String::as_str) {
-        Some(depot) if !depot.is_empty() => depot.to_string(),
-        _ => stream
+    let depot = match ztag_field(record, &["Depot", "depot"]) {
+        Some(depot) => depot.to_string(),
+        None => stream
             .trim_start_matches("//")
             .split('/')
             .next()
             .unwrap_or_default()
             .to_string(),
     };
-    let name = record
-        .get("Name")
-        .cloned()
-        .unwrap_or_else(|| stream.rsplit('/').next().unwrap_or_default().to_string());
-    let stream_type = match record.get("StreamType").map(String::as_str) {
-        Some(value) if !value.is_empty() => value.to_string(),
-        _ => "unpublished".to_string(),
-    };
-    let parent = record
-        .get("Parent")
-        .map(String::as_str)
-        .filter(|parent| !parent.is_empty())
-        .map(canonical_path);
+    let name = ztag_field(record, &["Name", "name"])
+        .unwrap_or_else(|| stream.rsplit('/').next().unwrap_or_default())
+        .to_string();
+    let stream_type = ztag_field(record, &["Type", "StreamType", "streamType"])
+        .unwrap_or("unpublished")
+        .to_string();
+    let parent = ztag_field(record, &["Parent", "parent"]).and_then(|parent| {
+        let normalized = parent.trim().to_ascii_lowercase();
+        if normalized == "none" || normalized == "//none" {
+            None
+        } else {
+            Some(canonical_path(parent))
+        }
+    });
     Stream {
         stream,
+        update: ztag_field(record, &["Update", "update"])
+            .and_then(|update| update.parse::<i64>().ok()),
+        access: ztag_field(record, &["Access", "access"])
+            .and_then(|access| access.parse::<i64>().ok()),
+        owner: ztag_field(record, &["Owner", "owner"])
+            .unwrap_or_default()
+            .to_string(),
         name,
         depot,
-        stream_type,
         parent,
-        owner: record.get("Owner").cloned().unwrap_or_default(),
-        description: record.get("Description").cloned().unwrap_or_default(),
+        stream_type,
+        description: ztag_field(record, &["desc", "Description"])
+            .unwrap_or_default()
+            .to_string(),
+        options: ztag_field(record, &["Options", "options"]).map(str::to_string),
+        firmer_than_parent: ztag_field(record, &["firmerThanParent", "FirmerThanParent"])
+            .map(str::to_string),
+        change_flows_to_parent: ztag_bool(ztag_field(
+            record,
+            &["changeFlowsToParent", "ChangeFlowsToParent"],
+        )),
+        change_flows_from_parent: ztag_bool(ztag_field(
+            record,
+            &["changeFlowsFromParent", "ChangeFlowsFromParent"],
+        )),
+        base_parent: ztag_field(record, &["baseParent", "BaseParent"]).map(str::to_string),
+        parent_view: ztag_field(record, &["ParentView", "parentView"]).map(str::to_string),
     }
 }
 
@@ -408,26 +488,33 @@ mod tests {
 ... Description Core game content
 ... Map //game/...
 ... StreamDepth 2
+... Time 1700000000
 
 ... Depot spec
 ... Type spec
 ... Map //spec/...
+... SpecMap //spec/forms/...
 ";
         let records = parse_ztag(sample);
         assert_eq!(records.len(), 2);
 
         let game = depot_from_record(&records[0]);
         assert_eq!(game.name, "//game");
+        assert_eq!(game.time, Some(1_700_000_000));
         assert_eq!(game.depot_type, "stream");
+        assert_eq!(game.extra, None);
         assert_eq!(game.map, "//game/...");
         assert_eq!(game.description, "Core game content");
         assert_eq!(game.stream_depth, Some(2));
+        assert_eq!(game.spec_map, None);
 
         let spec = depot_from_record(&records[1]);
         assert_eq!(spec.name, "//spec");
+        assert_eq!(spec.time, None);
         assert_eq!(spec.depot_type, "spec");
         assert_eq!(spec.description, "");
         assert_eq!(spec.stream_depth, None);
+        assert_eq!(spec.spec_map.as_deref(), Some("//spec/forms/..."));
     }
 
     #[test]
@@ -458,11 +545,188 @@ mod tests {
         assert_eq!(main.stream_type, "unpublished");
         assert_eq!(main.parent, None);
         assert_eq!(main.owner, "gamedevs");
+        assert_eq!(main.update, None);
+        assert_eq!(main.access, None);
+        assert_eq!(main.options, None);
 
         let dev = stream_from_record(&records[1]);
         assert_eq!(dev.stream, "//game/dev");
         assert_eq!(dev.stream_type, "development");
         assert_eq!(dev.parent.as_deref(), Some("//game/main"));
+    }
+
+    /// Exact `p4 -ztag depots` reference output from a real p4d 2026.2 server.
+    /// The first record's `desc` is followed by trailing blank lines before the
+    /// next record starts.
+    const DEPOTS_FIXTURE: &str = "\
+... name HR
+... time 1297219747
+... type stream
+... map HR/...
+... desc Stream depot for Doc review
+
+
+... name Perforce
+... time 1163031536
+... type remote
+... extra public.perforce.com:1666
+... map //public/perforce/...
+... desc Perforce Public Depot.
+";
+
+    /// Exact `p4 -ztag streams` reference output from a real p4d 2026.2 server.
+    /// Note the blank line INSIDE a single stream record right after `desc`!
+    /// Splitting records purely on blank lines chops every stream record in half.
+    const STREAMS_FIXTURE: &str = "\
+... Stream //HR/draft
+... Update 1305748644
+... Access 1297219748
+... Owner bruno
+... Name draft
+... Parent //HR/review
+... Type development
+... desc HR docs in draft
+
+... Options allsubmit unlocked toparent fromparent mergedown
+... firmerThanParent false
+... changeFlowsToParent true
+... changeFlowsFromParent true
+... baseParent //HR/review
+... ParentView inherit
+";
+
+    #[test]
+    fn parse_ztag_depots_fixture_has_no_phantom_records_or_empty_names() {
+        let records = parse_ztag(DEPOTS_FIXTURE);
+        assert_eq!(
+            records.len(),
+            2,
+            "trailing blank lines inside desc must not split or duplicate records"
+        );
+
+        // Zero empty depot names.
+        for record in &records {
+            let depot = depot_from_record(record);
+            assert!(!depot.name.is_empty(), "phantom depot record: {record:?}");
+        }
+
+        let hr = depot_from_record(&records[0]);
+        assert_eq!(hr.name, "//HR");
+        assert_eq!(hr.time, Some(1_297_219_747));
+        assert_eq!(hr.depot_type, "stream");
+        assert_eq!(hr.extra, None);
+        assert_eq!(hr.map, "HR/...");
+        assert_eq!(hr.description, "Stream depot for Doc review");
+
+        let perforce = depot_from_record(&records[1]);
+        assert_eq!(perforce.name, "//Perforce");
+        assert_eq!(perforce.time, Some(1_163_031_536));
+        assert_eq!(perforce.depot_type, "remote");
+        assert_eq!(perforce.extra.as_deref(), Some("public.perforce.com:1666"));
+        assert_eq!(perforce.map, "//public/perforce/...");
+        assert_eq!(perforce.description, "Perforce Public Depot.");
+    }
+
+    #[test]
+    fn parse_ztag_streams_fixture_keeps_one_record_per_stream() {
+        let records = parse_ztag(STREAMS_FIXTURE);
+        assert_eq!(
+            records.len(),
+            1,
+            "the blank line after desc must not split the stream record in half"
+        );
+
+        // Zero phantom blank stream records.
+        for record in &records {
+            let stream = stream_from_record(record);
+            assert!(
+                !stream.stream.is_empty(),
+                "phantom stream record: {record:?}"
+            );
+        }
+
+        let draft = &records[0];
+        assert_eq!(draft.get("Stream").map(String::as_str), Some("//HR/draft"));
+        assert_eq!(
+            draft.get("desc").map(String::as_str),
+            Some("HR docs in draft")
+        );
+        // Fields after the embedded blank line belong to the same record.
+        assert_eq!(
+            draft.get("Options").map(String::as_str),
+            Some("allsubmit unlocked toparent fromparent mergedown")
+        );
+        assert_eq!(
+            draft.get("baseParent").map(String::as_str),
+            Some("//HR/review")
+        );
+        assert_eq!(draft.get("ParentView").map(String::as_str), Some("inherit"));
+    }
+
+    #[test]
+    fn stream_from_record_maps_full_real_streams_fixture() {
+        let records = parse_ztag(STREAMS_FIXTURE);
+        let draft = stream_from_record(&records[0]);
+
+        assert_eq!(draft.stream, "//HR/draft");
+        assert_eq!(draft.update, Some(1_305_748_644));
+        assert_eq!(draft.access, Some(1_297_219_748));
+        assert_eq!(draft.owner, "bruno");
+        assert_eq!(draft.name, "draft");
+        assert_eq!(draft.depot, "HR");
+        assert_eq!(draft.parent.as_deref(), Some("//HR/review"));
+        assert_eq!(draft.stream_type, "development");
+        assert_eq!(draft.description, "HR docs in draft");
+        assert_eq!(
+            draft.options.as_deref(),
+            Some("allsubmit unlocked toparent fromparent mergedown")
+        );
+        assert_eq!(draft.firmer_than_parent.as_deref(), Some("false"));
+        assert_eq!(draft.change_flows_to_parent, Some(true));
+        assert_eq!(draft.change_flows_from_parent, Some(true));
+        assert_eq!(draft.base_parent.as_deref(), Some("//HR/review"));
+        assert_eq!(draft.parent_view.as_deref(), Some("inherit"));
+    }
+
+    #[test]
+    fn parse_ztag_preserves_embedded_blank_lines_in_multiline_desc() {
+        let sample = "\
+... name embedded
+... desc line one
+
+line three
+... name next
+... desc other
+";
+        let records = parse_ztag(sample);
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records[0].get("desc").map(String::as_str),
+            Some("line one\n\nline three")
+        );
+        assert_eq!(records[1].get("desc").map(String::as_str), Some("other"));
+    }
+
+    #[test]
+    fn stream_parent_none_values_map_to_none() {
+        let mut record = HashMap::from([
+            ("Stream".to_string(), "//game/main".to_string()),
+            ("Parent".to_string(), "none".to_string()),
+            ("Type".to_string(), "unpublished".to_string()),
+        ]);
+        let stream = stream_from_record(&record);
+        assert_eq!(stream.parent, None);
+        assert_eq!(stream.stream_type, "unpublished");
+
+        record.insert("Parent".to_string(), "//none".to_string());
+        assert_eq!(stream_from_record(&record).parent, None);
+
+        // A real parent path is still canonicalized.
+        record.insert("Parent".to_string(), "game/main".to_string());
+        assert_eq!(
+            stream_from_record(&record).parent.as_deref(),
+            Some("//game/main")
+        );
     }
 
     /// Realistic `p4 -ztag servers` fixture: one commit server, one edge, one

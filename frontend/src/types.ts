@@ -49,18 +49,36 @@ export interface TopologySnapshot {
 
 export interface Depot {
   name: string;
+  /** Last modification time (unix epoch seconds) reported by `p4 -ztag depots`. */
+  time: number | null;
   depotType: string;
+  /** Remote server reference (e.g. `public.perforce.com:1666`) for remote depots. */
+  extra: string | null;
   map: string;
   description: string;
   streamDepth: number | null;
+  /** Spec mapping for spec-type depots. */
+  specMap: string | null;
 }
 
 export interface Stream {
   stream: string;
+  /** Last update time (unix epoch seconds) reported by `p4 -ztag streams`. */
+  update: number | null;
+  /** Last access time (unix epoch seconds) reported by `p4 -ztag streams`. */
+  access: number | null;
+  owner: string;
   name: string;
   depot: string;
-  streamType: string;
   parent: string | null;
-  owner: string;
+  streamType: string;
   description: string;
+  /** Space-separated stream options (e.g. `allsubmit unlocked`). */
+  options: string | null;
+  /** Raw `firmerThanParent` flag as reported by p4 (`true`/`false`). */
+  firmerThanParent: string | null;
+  changeFlowsToParent: boolean | null;
+  changeFlowsFromParent: boolean | null;
+  baseParent: string | null;
+  parentView: string | null;
 }

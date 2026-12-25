@@ -74,23 +74,41 @@ pub struct CommitServerGroup {
 #[serde(rename_all = "camelCase")]
 pub struct Depot {
     pub name: String,
+    /// Last modification time reported by `p4 -ztag depots` (`time`).
+    pub time: Option<i64>,
     pub depot_type: String,
+    /// Remote server reference (e.g. `public.perforce.com:1666`) for remote depots.
+    pub extra: Option<String>,
     pub map: String,
     pub description: String,
     /// Maximum stream depth; only present for stream-type depots.
     pub stream_depth: Option<u32>,
+    /// Spec mapping for spec-type depots (`specMap`).
+    pub spec_map: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Stream {
     pub stream: String,
+    /// Last update time reported by `p4 -ztag streams` (`update`).
+    pub update: Option<i64>,
+    /// Last access time reported by `p4 -ztag streams` (`access`).
+    pub access: Option<i64>,
+    pub owner: String,
     pub name: String,
     pub depot: String,
-    pub stream_type: String,
     pub parent: Option<String>,
-    pub owner: String,
+    pub stream_type: String,
     pub description: String,
+    /// Space-separated stream options (e.g. `allsubmit unlocked`).
+    pub options: Option<String>,
+    /// Raw `firmerThanParent` flag as reported by p4 (`true`/`false`).
+    pub firmer_than_parent: Option<String>,
+    pub change_flows_to_parent: Option<bool>,
+    pub change_flows_from_parent: Option<bool>,
+    pub base_parent: Option<String>,
+    pub parent_view: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
