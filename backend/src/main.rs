@@ -1068,37 +1068,37 @@ mod tests {
         let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
         let json: Value = serde_json::from_slice(&body).unwrap();
         let licenses = json.as_array().unwrap();
-        // 6 license entries per commit server across both mock servers.
-        assert_eq!(licenses.len(), 12);
+        // One merged license entry per commit server across both mock servers.
+        assert_eq!(licenses.len(), 2);
 
-        // `p4 -ztag license -o` feature detail: permanent `osdc` omits the
-        // expiration and carries no consuming user/client.
-        let osdc = licenses
+        // Licensed server: the merged `p4 -ztag license -o` spec fields and
+        // `p4 -ztag license -u` usage fields both come through.
+        let licensed = licenses
             .iter()
-            .find(|license| license["feature"] == "osdc" && license["user"].is_null())
-            .expect("osdc feature");
-        assert_eq!(osdc["featureType"], "fixed");
-        assert!(osdc["seats"].is_number());
-        assert!(osdc["expiration"].is_null());
-        assert_eq!(osdc["commitServer"], "commit-us-west");
-        assert_eq!(osdc["commitGroup"], "commit-us-west");
-        assert_eq!(osdc["serverId"], "commit-us-west");
+            .find(|license| license["commitServer"] == "commit-us-west")
+            .expect("licensed server entry");
+        assert_eq!(licensed["license"], "osdc");
+        assert_eq!(licensed["licenseExpires"], "2027-06-30");
+        assert_eq!(licensed["customer"], "Acme Game Studios");
+        assert!(!licensed["capabilities"].as_array().unwrap().is_empty());
+        assert_eq!(licensed["isLicensed"], true);
+        assert!(licensed["userCount"].is_number());
+        assert!(licensed["userLimit"].is_number());
+        assert_eq!(licensed["commitServer"], "commit-us-west");
+        assert_eq!(licensed["commitGroup"], "commit-us-west");
+        assert_eq!(licensed["serverId"], "commit-us-west");
 
-        // `p4 -ztag license -u` seat usage: the consuming user and client
-        // workspace accompany the consumed feature.
-        let usage = licenses
+        // Unlicensed server: `license -o` failed, so the spec fields are
+        // null, but the `license -u` usage fields still report the limits.
+        let unlicensed = licenses
             .iter()
-            .find(|license| license["user"] == "alice")
-            .expect("alice usage");
-        assert_eq!(usage["feature"], "stream");
-        assert_eq!(usage["client"], "alice_game_ws");
-
-        // An expiring feature keeps the raw p4 expiration string.
-        let expiring = licenses
-            .iter()
-            .find(|license| license["expiration"].is_string())
-            .expect("expiring feature");
-        assert!(!expiring["expiration"].as_str().unwrap().is_empty());
+            .find(|license| license["commitServer"] == "commit-eu-central")
+            .expect("unlicensed server entry");
+        assert_eq!(unlicensed["isLicensed"], false);
+        assert!(unlicensed["license"].is_null());
+        assert!(unlicensed["licenseExpires"].is_null());
+        assert_eq!(unlicensed["userLimit"], 5);
+        assert!(unlicensed["capabilities"].as_array().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1116,7 +1116,7 @@ mod tests {
         let body = to_bytes(single.into_body(), usize::MAX).await.unwrap();
         let json: Value = serde_json::from_slice(&body).unwrap();
         let licenses = json.as_array().unwrap();
-        assert_eq!(licenses.len(), 6);
+        assert_eq!(licenses.len(), 1);
         assert!(licenses
             .iter()
             .all(|license| license["commitServer"] == "commit-eu-central"));
@@ -1134,7 +1134,7 @@ mod tests {
         let body = to_bytes(by_group.into_body(), usize::MAX).await.unwrap();
         let json: Value = serde_json::from_slice(&body).unwrap();
         let licenses = json.as_array().unwrap();
-        assert_eq!(licenses.len(), 6);
+        assert_eq!(licenses.len(), 1);
 
         // An unknown commit server simply matches nothing.
         let unknown = test_app()
@@ -1175,9 +1175,9 @@ mod tests {
         let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
         let licenses: Value = serde_json::from_str(text).unwrap();
         let licenses = licenses.as_array().unwrap();
-        assert_eq!(licenses.len(), 12);
+        assert_eq!(licenses.len(), 2);
         assert!(text.contains("osdc"));
-        assert!(text.contains("franz_tools_ws"));
+        assert!(text.contains("Acme Game Studios"));
 
         // A comma-separated commitServer filter aggregates both servers.
         let filtered_req = Request::builder()
@@ -1202,7 +1202,7 @@ mod tests {
         let body_json: Value = serde_json::from_slice(&body).unwrap();
         let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
         let licenses: Value = serde_json::from_str(text).unwrap();
-        assert_eq!(licenses.as_array().unwrap().len(), 6);
+        assert_eq!(licenses.as_array().unwrap().len(), 1);
 
         // A non-string commitServer must be rejected, not silently dropped.
         let invalid_req = Request::builder()

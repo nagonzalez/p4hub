@@ -140,12 +140,27 @@ describe('licenseMatchesQuery', () => {
     commitServer: 'commit-us-west',
     commitGroup: 'commit-us-west',
     serverId: 'commit-us-west',
-    feature: 'stream',
-    featureType: 'fixed',
-    expiration: '2027/06/30',
-    seats: 1,
-    user: 'alice',
-    client: 'alice_game_ws',
+    license: 'osdc',
+    licenseExpires: '2027/06/30',
+    supportExpires: '2027/06/30',
+    customer: 'Acme Game Studios',
+    application: 'p4d',
+    ipAddress: 'any',
+    platform: 'linux-x64 2023/2',
+    users: '100',
+    clients: '200',
+    files: '500000',
+    capabilities: ['Perforce', 'PerforceApplication'],
+    isLicensed: true,
+    userCount: 4,
+    userLimit: 100,
+    clientCount: 12,
+    clientLimit: 200,
+    fileCount: 35000,
+    fileLimit: 500000,
+    repoCount: 2,
+    repoLimit: 10,
+    licenseTimeRemaining: '2027/06/30',
     ...overrides,
   });
 
@@ -154,31 +169,42 @@ describe('licenseMatchesQuery', () => {
     expect(licenseMatchesQuery(license(), '   ')).toBe(true);
   });
 
-  it('matches feature, type, expiration, user, and client case-insensitively', () => {
+  it('matches spec, usage, and capability fields case-insensitively', () => {
     const entry = license();
-    expect(licenseMatchesQuery(entry, 'stream')).toBe(true);
-    expect(licenseMatchesQuery(entry, 'FIXED')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'osdc')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'ACME')).toBe(true);
     expect(licenseMatchesQuery(entry, '2027')).toBe(true);
-    expect(licenseMatchesQuery(entry, 'ALICE')).toBe(true);
-    expect(licenseMatchesQuery(entry, 'game_ws')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'LINUX-X64')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'perforceapplication')).toBe(true);
+    expect(licenseMatchesQuery(entry, '500000')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'true')).toBe(true);
   });
 
   it('returns false for non-matching queries', () => {
     expect(licenseMatchesQuery(license(), 'zzz')).toBe(false);
   });
 
-  it('tolerates feature-detail entries with missing optional fields', () => {
-    // `p4 -ztag license -o` feature details carry no user/client and may omit
-    // type/seats/expiration entirely.
-    const sparse = license({
-      featureType: null,
-      expiration: null,
-      seats: null,
-      user: null,
-      client: null,
+  it('tolerates unlicensed entries whose spec fields are null', () => {
+    // An unlicensed server fails `p4 -ztag license -o`, so its spec fields
+    // are null and only the `license -u` usage fields are populated.
+    const unlicensed = license({
+      license: null,
+      licenseExpires: null,
+      supportExpires: null,
+      customer: null,
+      application: null,
+      ipAddress: null,
+      platform: null,
+      users: null,
+      clients: null,
+      files: null,
+      capabilities: [],
+      isLicensed: false,
+      licenseTimeRemaining: null,
     });
-    expect(licenseMatchesQuery(sparse, 'stream')).toBe(true);
-    expect(licenseMatchesQuery(sparse, 'alice')).toBe(false);
+    expect(licenseMatchesQuery(unlicensed, 'osdc')).toBe(false);
+    expect(licenseMatchesQuery(unlicensed, 'false')).toBe(true);
+    expect(licenseMatchesQuery(unlicensed, '5')).toBe(true);
   });
 });
 

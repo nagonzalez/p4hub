@@ -422,12 +422,16 @@ curl "http://localhost:8080/api/v1/changes?commitServer=commit-eu-central"
 
 ## `GET /api/v1/license`
 
-Lists Perforce license feature details (backed by `p4 -ztag license -o`) and
-per-user/client seat usage (backed by `p4 -ztag license -u`) across every
-configured commit server. Both commands are strictly read-only. A commit
-server whose connected user lacks `super`/`admin` permission for `p4 license`
-contributes no entries instead of failing the whole fan-out, so one
-under-privileged server never breaks the others.
+Lists Perforce license details across every configured commit server as one
+merged entry per server: the license spec from `p4 -ztag license -o` (license
+name, expirations, customer, application, IP address, platform, licensed
+counts, capabilities) merged with the server usage/limit detail from
+`p4 -ztag license -u` (`isLicensed`, user/client/file/repository counts and
+limits, license time remaining). Both commands are strictly read-only. An
+unlicensed server fails `license -o` but still reports its `license -u`
+usage; only a server where both probes fail (e.g. the connected user lacks
+`super`/`admin` permission for `p4 license`) is skipped instead of breaking
+the whole fan-out.
 
 **Query parameters**
 
@@ -451,40 +455,88 @@ curl "http://localhost:8080/api/v1/license?commitServer=commit-eu-central"
     "commitServer": "commit-us-west",
     "commitGroup": "commit-us-west",
     "serverId": "commit-us-west",
-    "feature": "osdc",
-    "featureType": "fixed",
-    "expiration": "2027-06-30",
-    "seats": 100,
-    "user": null,
-    "client": null
+    "license": "osdc",
+    "licenseExpires": "2027-06-30",
+    "supportExpires": "2027-06-30",
+    "customer": "Acme Game Studios",
+    "application": "p4d",
+    "ipAddress": "any",
+    "platform": "linux-x64 2023/2",
+    "users": "100",
+    "clients": "200",
+    "files": "500000",
+    "capabilities": ["Perforce", "PerforceApplication"],
+    "isLicensed": true,
+    "userCount": 4,
+    "userLimit": 100,
+    "clientCount": 12,
+    "clientLimit": 200,
+    "fileCount": 35000,
+    "fileLimit": 500000,
+    "repoCount": 2,
+    "repoLimit": 10,
+    "licenseTimeRemaining": "2027-06-30"
   },
   {
-    "commitServer": "commit-us-west",
-    "commitGroup": "commit-us-west",
-    "serverId": "commit-us-west",
-    "feature": "stream",
-    "featureType": null,
-    "expiration": null,
-    "seats": 1,
-    "user": "alice",
-    "client": "alice_game_ws"
+    "commitServer": "commit-eu-central",
+    "commitGroup": "commit-eu-central",
+    "serverId": "commit-eu-central",
+    "license": null,
+    "licenseExpires": null,
+    "supportExpires": null,
+    "customer": null,
+    "application": null,
+    "ipAddress": null,
+    "platform": null,
+    "users": null,
+    "clients": null,
+    "files": null,
+    "capabilities": [],
+    "isLicensed": false,
+    "userCount": 3,
+    "userLimit": 5,
+    "clientCount": 4,
+    "clientLimit": 20,
+    "fileCount": 1200,
+    "fileLimit": 50000,
+    "repoCount": 1,
+    "repoLimit": 1,
+    "licenseTimeRemaining": null
   }
 ]
 ```
 
-`License` fields:
+`License` fields — one merged entry per commit server. Spec fields come from
+`p4 -ztag license -o` and usage fields from `p4 -ztag license -u`; each is
+`null` (or an empty `capabilities` array) when p4 does not report it, which is
+the normal shape for an **unlicensed** server whose `license -o` probe failed.
 
-| Field         | Type            | Description                                                        |
-|---------------|-----------------|--------------------------------------------------------------------|
-| `commitServer`| string          | Identifier of the commit server reporting the license entry.        |
-| `commitGroup` | string          | Commit group (commit root `ServerID`) the entry's commit server belongs to. |
-| `serverId`    | string          | `ServerID` of the commit server reporting the entry.                |
-| `feature`     | string          | License feature name (e.g. `osdc`, `stream`, `swarm`).              |
-| `featureType` | string \| null  | License type as reported by p4 (`fixed`, `floating`, ...); `null` when not reported. |
-| `expiration`  | string \| null  | Raw expiration string as reported by p4; `null` for permanent licenses or when omitted. |
-| `seats`       | integer \| null | Licensed seat count; `null` when not reported.                      |
-| `user`        | string \| null  | User consuming a license seat (`p4 -ztag license -u`); `null` on feature-detail entries. |
-| `client`      | string \| null  | Client workspace of the consuming user; `null` on feature-detail entries. |
+| Field                  | Type              | Description                                                        |
+|------------------------|-------------------|----------------------------------------------------------------------|
+| `commitServer`         | string            | Identifier of the commit server reporting the license entry.        |
+| `commitGroup`          | string            | Commit group (commit root `ServerID`) the entry's commit server belongs to. |
+| `serverId`             | string            | `ServerID` of the commit server reporting the entry.                |
+| `license`              | string \| null   | License name reported by p4 (`License`), e.g. `osdc`; `null` when unlicensed. |
+| `licenseExpires`       | string \| null   | Raw license expiration (`License-Expires` / `licenseExpires`); `null` for permanent licenses or when omitted. |
+| `supportExpires`       | string \| null   | Raw support expiration (`Support-Expires` / `supportExpires`); `null` when omitted. |
+| `customer`             | string \| null   | Customer name reported by p4 (`Customer`); `null` when unlicensed.  |
+| `application`          | string \| null   | Application name reported by p4 (`Application`); `null` when unlicensed. |
+| `ipAddress`            | string \| null   | Licensed IP address reported by p4 (`IPaddress`), e.g. `any`; `null` when unlicensed. |
+| `platform`             | string \| null   | Licensed platform reported by p4 (`Platform`), e.g. `linux-x64`; `null` when unlicensed. |
+| `users`                | string \| null   | Raw licensed user count reported by p4 (`Users`); `null` when unlicensed. |
+| `clients`              | string \| null   | Raw licensed client count reported by p4 (`Clients`); `null` when unlicensed. |
+| `files`                | string \| null   | Raw licensed file count reported by p4 (`Files`); `null` when unlicensed. |
+| `capabilities`         | string[]          | Licensed capabilities reported by p4 (`Capabilities*`); empty when unlicensed. |
+| `isLicensed`           | boolean \| null  | Whether the server is licensed (`p4 -ztag license -u` `isLicensed`); `null` when not reported. |
+| `userCount`            | integer \| null  | Current user count reported by p4 (`userCount`); `null` when not reported. |
+| `userLimit`            | integer \| null  | User limit reported by p4 (`userLimit`); `null` when not reported.  |
+| `clientCount`          | integer \| null  | Current client workspace count reported by p4 (`clientCount`); `null` when not reported. |
+| `clientLimit`          | integer \| null  | Client workspace limit reported by p4 (`clientLimit`); `null` when not reported. |
+| `fileCount`            | integer \| null  | Current filed file count reported by p4 (`fileCount`); `null` when not reported. |
+| `fileLimit`            | integer \| null  | File limit reported by p4 (`fileLimit`); `null` when not reported.  |
+| `repoCount`            | integer \| null  | Current repository count reported by p4 (`repoCount`); `null` when not reported. |
+| `repoLimit`            | integer \| null  | Repository limit reported by p4 (`repoLimit`); `null` when not reported. |
+| `licenseTimeRemaining` | string \| null   | Raw license time remaining (`licenseTimeRemaining`); `null` when omitted. |
 
 ---
 
@@ -497,4 +549,4 @@ curl "http://localhost:8080/api/v1/license?commitServer=commit-eu-central"
 | GET    | `/api/v1/depots`     | Depots across all commit servers, with `?commitServer=` filter. |
 | GET    | `/api/v1/streams`    | Streams, with `?depot=` and `?commitServer=` filters. |
 | GET    | `/api/v1/changes`    | Recent changelists, with `?limit=`, `?depot=`, and `?commitServer=` filters. |
-| GET    | `/api/v1/license`    | Read-only license features and seat usage, with `?commitServer=` filter. |
+| GET    | `/api/v1/license`    | Read-only merged license spec and usage per commit server, with `?commitServer=` filter. |

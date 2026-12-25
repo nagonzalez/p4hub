@@ -4,81 +4,93 @@ import CommitServerFilter, { CommitServerBadge } from './CommitServerFilter';
 import type { License } from './types';
 import { commitServerMatches, licenseMatchesQuery, uniqueCommitServers } from './utils';
 
-const FEATURE_BADGE =
-  'bg-indigo-500/10 text-indigo-700 ring-1 ring-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300';
+const UNLICENSED_BADGE =
+  'bg-amber-500/10 text-amber-700 ring-1 ring-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300';
 
-const FEATURE_TYPE_BADGE =
-  'bg-emerald-500/10 text-emerald-700 ring-1 ring-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300';
+const PERMANENT_BADGE =
+  'bg-indigo-500/10 text-indigo-700 ring-1 ring-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300';
 
 function EmptyCell() {
   return <span className="text-slate-400 dark:text-slate-500">—</span>;
 }
 
+/** Renders a `current / limit` usage pair, falling back to an em dash. */
+function UsageCell({ current, limit }: { current: number | null; limit: number | null }) {
+  if (current === null && limit === null) return <EmptyCell />;
+  return (
+    <span className="font-mono text-sm text-slate-900 dark:text-slate-100">
+      {current ?? '—'}
+      <span className="text-slate-400 dark:text-slate-500"> / {limit ?? '∞'}</span>
+    </span>
+  );
+}
+
 function LicenseRow({ license }: { license: License }) {
-  // Usage rows (`p4 -ztag license -u`) carry the consuming user/client;
-  // feature-detail rows (`p4 -ztag license -o`) do not.
-  const isUsage = license.user !== null || license.client !== null;
+  // One merged entry per commit server: `p4 -ztag license -o` spec fields and
+  // `p4 -ztag license -u` usage fields. An unlicensed server fails `license
+  // -o`, so its spec fields are null while the usage fields still report.
   return (
     <tr className="border-b border-slate-200 last:border-b-0 dark:border-slate-800/80">
       <td className="whitespace-nowrap px-4 py-3">
         <span
           className="inline-flex items-center gap-1.5 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100"
-          title={isUsage ? `License seat consumed by ${license.user ?? 'unknown'}` : license.feature}
+          title={
+            license.customer
+              ? `${license.license ?? 'unlicensed'} — ${license.customer}`
+              : (license.license ?? 'unlicensed')
+          }
         >
           <KeyRound className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
-          <span className="max-w-48 truncate">{license.feature}</span>
+          <span className="max-w-48 truncate">{license.license ?? 'unlicensed'}</span>
         </span>
-      </td>
-      <td className="whitespace-nowrap px-4 py-3">
-        {license.featureType ? (
-          <span
-            className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-medium capitalize ${FEATURE_TYPE_BADGE}`}
-          >
-            {license.featureType}
-          </span>
-        ) : (
-          <EmptyCell />
-        )}
       </td>
       <td className="whitespace-nowrap px-4 py-3">
         <CommitServerBadge commitServer={license.commitServer} />
       </td>
+      <td className="whitespace-nowrap px-4 py-3 text-sm text-slate-700 dark:text-slate-300">
+        {license.customer ?? <EmptyCell />}
+      </td>
       <td className="whitespace-nowrap px-4 py-3">
-        {license.seats !== null ? (
-          <span
-            className="font-mono text-sm font-semibold text-slate-900 dark:text-slate-100"
-            title="Licensed seat count"
-          >
-            {license.seats}
+        {license.isLicensed === null ? (
+          <EmptyCell />
+        ) : license.isLicensed ? (
+          <span className="inline-flex rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-700 ring-1 ring-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300">
+            licensed
           </span>
         ) : (
-          <EmptyCell />
+          <span
+            className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-medium ${UNLICENSED_BADGE}`}
+            title="p4 -ztag license -o failed: this server runs without a license"
+          >
+            unlicensed
+          </span>
         )}
       </td>
       <td className="whitespace-nowrap px-4 py-3">
-        {license.expiration !== null ? (
+        <UsageCell current={license.userCount} limit={license.userLimit} />
+      </td>
+      <td className="whitespace-nowrap px-4 py-3">
+        <UsageCell current={license.clientCount} limit={license.clientLimit} />
+      </td>
+      <td className="whitespace-nowrap px-4 py-3">
+        <UsageCell current={license.fileCount} limit={license.fileLimit} />
+      </td>
+      <td className="whitespace-nowrap px-4 py-3">
+        <UsageCell current={license.repoCount} limit={license.repoLimit} />
+      </td>
+      <td className="whitespace-nowrap px-4 py-3">
+        {license.licenseExpires !== null ? (
           <span className="font-mono text-xs text-slate-700 dark:text-slate-300">
-            {license.expiration}
+            {license.licenseExpires}
           </span>
-        ) : (
+        ) : license.isLicensed === true ? (
+          // Only a licensed server without a reported expiration is permanent;
+          // unlicensed/unknown rows must never claim a permanent license.
           <span
-            className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-medium ${FEATURE_BADGE}`}
+            className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-medium ${PERMANENT_BADGE}`}
             title="Permanent license (no expiration reported)"
           >
             permanent
-          </span>
-        )}
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 text-sm text-slate-700 dark:text-slate-300">
-        {license.user || <EmptyCell />}
-      </td>
-      <td className="whitespace-nowrap px-4 py-3">
-        {license.client ? (
-          <span
-            className="inline-block max-w-40 truncate rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300"
-            title={license.client}
-          >
-            {license.client}
           </span>
         ) : (
           <EmptyCell />
@@ -100,7 +112,7 @@ export default function LicenseView() {
     setLoading(true);
     setError(null);
     try {
-      // License data is tiny (a handful of features per server), so one
+      // License data is tiny (one merged entry per commit server), so one
       // unfiltered fetch keeps filtering entirely client-side and never
       // collapses the commit server pills when a single server is selected.
       const res = await fetch('/api/v1/license');
@@ -149,7 +161,7 @@ export default function LicenseView() {
             type="search"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search feature, user, client…"
+            placeholder="Search license, customer, platform…"
             aria-label="Search licenses"
             className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500/50 focus:outline-none focus:ring-1 focus:ring-indigo-500/30 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-100 dark:placeholder:text-slate-500"
           />
@@ -197,19 +209,21 @@ export default function LicenseView() {
               <table className="w-full min-w-[56rem] border-collapse text-left">
                 <thead>
                   <tr className="border-b border-slate-200 text-xs uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                    <th scope="col" className="px-4 py-3 font-medium">Feature</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Type</th>
+                    <th scope="col" className="px-4 py-3 font-medium">License</th>
                     <th scope="col" className="px-4 py-3 font-medium">Commit Server</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Seats</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Expiration</th>
-                    <th scope="col" className="px-4 py-3 font-medium">User</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Client</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Customer</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Status</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Users</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Clients</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Files</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Repos</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Expires</th>
                   </tr>
                 </thead>
                 <tbody>
                   {filtered.map((license) => (
                     <LicenseRow
-                      key={`${license.commitServer}:${license.feature}:${license.user ?? ''}`}
+                      key={`${license.commitGroup}:${license.serverId}`}
                       license={license}
                     />
                   ))}

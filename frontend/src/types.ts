@@ -145,9 +145,11 @@ export interface Changelist {
 }
 
 /**
- * One license entry reported by `p4 -ztag license -o` (licensed feature
- * detail) or `p4 -ztag license -u` (per-user/client seat usage) on a commit
- * server via `GET /api/v1/license`.
+ * One license entry for a commit server via `GET /api/v1/license`, merging
+ * the license spec reported by `p4 -ztag license -o` with the server
+ * usage/limit detail reported by `p4 -ztag license -u`. An unlicensed server
+ * fails `license -o`, so its spec fields stay `null` while the usage fields
+ * still report the free-tier limits.
  */
 export interface License {
   /** Identifier of the commit server reporting this license entry (`ServerID`). */
@@ -156,16 +158,46 @@ export interface License {
   commitGroup: string;
   /** `ServerID` of the commit server reporting this license entry. */
   serverId: string;
-  /** License feature name (e.g. `osdc`, `stream`, `swarm`). */
-  feature: string;
-  /** License type as reported by p4 (`fixed`, `floating`, ...); `null` when not reported. */
-  featureType: string | null;
-  /** Raw expiration string as reported by p4; `null` for permanent licenses or when omitted. */
-  expiration: string | null;
-  /** Licensed seat count; `null` when not reported. */
-  seats: number | null;
-  /** User consuming a license seat (`p4 -ztag license -u`); `null` on feature-detail entries. */
-  user: string | null;
-  /** Client workspace of the consuming user; `null` on feature-detail entries. */
-  client: string | null;
+  /** License name reported by `p4 -ztag license -o` (`License`), e.g. `osdc`; `null` when unlicensed. */
+  license: string | null;
+  /** Raw license expiration as reported by p4 (`License-Expires` / `licenseExpires`); `null` when permanent or omitted. */
+  licenseExpires: string | null;
+  /** Raw support expiration as reported by p4 (`Support-Expires` / `supportExpires`); `null` when omitted. */
+  supportExpires: string | null;
+  /** Customer name reported by p4 (`Customer`); `null` when unlicensed. */
+  customer: string | null;
+  /** Application name reported by p4 (`Application`); `null` when unlicensed. */
+  application: string | null;
+  /** Licensed IP address reported by p4 (`IPaddress`), e.g. `any`; `null` when unlicensed. */
+  ipAddress: string | null;
+  /** Licensed platform reported by p4 (`Platform`), e.g. `linux-x64`; `null` when unlicensed. */
+  platform: string | null;
+  /** Raw licensed user count reported by p4 (`Users`); `null` when unlicensed. */
+  users: string | null;
+  /** Raw licensed client count reported by p4 (`Clients`); `null` when unlicensed. */
+  clients: string | null;
+  /** Raw licensed file count reported by p4 (`Files`); `null` when unlicensed. */
+  files: string | null;
+  /** Licensed capabilities reported by p4 (`Capabilities*`); empty when unlicensed. */
+  capabilities: string[];
+  /** Whether the server is licensed (`p4 -ztag license -u` `isLicensed`); `null` when not reported. */
+  isLicensed: boolean | null;
+  /** Current user count reported by p4 (`userCount`); `null` when not reported. */
+  userCount: number | null;
+  /** User limit reported by p4 (`userLimit`); `null` when not reported. */
+  userLimit: number | null;
+  /** Current client workspace count reported by p4 (`clientCount`); `null` when not reported. */
+  clientCount: number | null;
+  /** Client workspace limit reported by p4 (`clientLimit`); `null` when not reported. */
+  clientLimit: number | null;
+  /** Current filed file count reported by p4 (`fileCount`); `null` when not reported. */
+  fileCount: number | null;
+  /** File limit reported by p4 (`fileLimit`); `null` when not reported. */
+  fileLimit: number | null;
+  /** Current repository count reported by p4 (`repoCount`); `null` when not reported. */
+  repoCount: number | null;
+  /** Repository limit reported by p4 (`repoLimit`); `null` when not reported. */
+  repoLimit: number | null;
+  /** Raw license time remaining as reported by p4 (`licenseTimeRemaining`); `null` when omitted. */
+  licenseTimeRemaining: string | null;
 }

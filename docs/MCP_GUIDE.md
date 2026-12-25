@@ -130,11 +130,16 @@ Non-string `depot` or `commitServer` arguments are rejected with JSON-RPC error
 
 ### `p4_get_license`
 
-Read Perforce license feature details (`p4 -ztag license -o`) and per-user /
-client seat usage (`p4 -ztag license -u`) across every configured commit
-server, each entry attributed to its commit server. Strictly read-only. A
-commit server whose user lacks `super`/`admin` permission for `p4 license`
-contributes no entries instead of failing the whole fan-out.
+Read Perforce license details across every configured commit server as one
+merged entry per server, combining the license spec (`p4 -ztag license -o`:
+license name, expirations, customer, application, IP address, platform, and
+capabilities) with server usage/limit detail (`p4 -ztag license -u`:
+`isLicensed`, user/client/file/repository counts and limits, and license time
+remaining). Strictly read-only. Each entry is attributed to its commit server
+via `commitServer`, `commitGroup`, and `serverId`. An **unlicensed** server
+still reports its `license -u` usage; only a server where both probes fail
+(e.g. the user lacks `super`/`admin` permission for `p4 license`) is skipped
+instead of failing the whole fan-out.
 
 - **Input schema:**
 
@@ -143,7 +148,7 @@ contributes no entries instead of failing the whole fan-out.
   | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit license entries to those commit servers. |
   | `commitGroup` | string | no | Optional commit group identifier(s) to limit entries to those commit groups; may be combined with `commitServer`. |
 
-- **Output:** JSON array of license entries, each with `commitServer`, `feature`, `featureType` (`null` when not reported), `expiration` (`null` for permanent licenses or when omitted), `seats` (`null` when not reported), and `user` / `client` (`null` on feature-detail entries, populated on `license -u` seat-usage entries).
+- **Output:** JSON array of license entries — one merged entry per commit server. Each entry carries the composite identity `commitServer`, `commitGroup`, and `serverId`, plus spec fields from `p4 -ztag license -o` (`license`, `licenseExpires`, `supportExpires`, `customer`, `application`, `ipAddress`, `platform`, `users`, `clients`, `files`, `capabilities`) and usage fields from `p4 -ztag license -u` (`isLicensed`, `userCount` / `userLimit`, `clientCount` / `clientLimit`, `fileCount` / `fileLimit`, `repoCount` / `repoLimit`, `licenseTimeRemaining`). Fields are `null` (or an empty `capabilities` array) when p4 does not report them — for example, an unlicensed server has `license: null` but still populates its usage fields.
 
 Non-string `commitServer` or `commitGroup` arguments are rejected with JSON-RPC
 error `-32602` (invalid params).

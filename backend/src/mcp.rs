@@ -173,7 +173,7 @@ pub async fn handle_mcp(
                     },
                     {
                         "name": "p4_get_license",
-                        "description": "Read Perforce license feature details (p4 -ztag license -o) and per-user/client seat usage (p4 -ztag license -u) across every configured commit server, each entry attributed to its commit server. Strictly read-only. A commit server whose user lacks super/admin permission for p4 license contributes no entries instead of failing the whole fan-out.",
+                        "description": "Read Perforce license details across every configured commit server as one merged entry per server, combining the license spec (p4 -ztag license -o: license, licenseExpires, supportExpires, customer, application, ipAddress, platform, users, clients, files, capabilities) with server usage/limit detail (p4 -ztag license -u: isLicensed, userCount/userLimit, clientCount/clientLimit, fileCount/fileLimit, repoCount/repoLimit, licenseTimeRemaining). Each entry is attributed to its commit server via commitServer, commitGroup, and serverId. Strictly read-only. An unlicensed server still reports its license -u usage; only a server where both probes fail (e.g. the user lacks super/admin permission) is skipped instead of failing the whole fan-out.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
