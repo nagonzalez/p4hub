@@ -32,6 +32,16 @@ See [docs/SOFTWARE_FACTORY.md](docs/SOFTWARE_FACTORY.md) for the full software f
 
 ---
 
+## Observability Boundary
+
+**Do not build custom telemetry, metrics storage, or alerting UI inside `p4hub`.**
+
+- p4hub emits standard observability primitives only (structured logs and OpenTelemetry OTel spans/metrics from its services).
+- Telemetry, logs, dashboards, and alerts integrate with off-the-shelf tools: **OpenTelemetry (OTel)**, **Grafana**, and **Loki**.
+- No in-app analytics endpoints, home-grown metrics stores, or bespoke alerting UIs are acceptable; any observability requirement must be satisfied by configuring/exporting to OTel/Grafana/Loki instead.
+
+---
+
 ## Tech Stack
 
 - **Backend (`backend/`):** Rust (`axum`, `tokio`, `serde`) exposing REST API (`/api/v1/*`), JSON-RPC 2.0 MCP (`/mcp`), and `P4Client` trait (`mock` + official `p4 -ztag` CLI runner).
