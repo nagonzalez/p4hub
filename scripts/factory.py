@@ -17,11 +17,21 @@ green, Gemini Neon (XHigh) reviews it read-only in a fresh `agy` context
 (AGENTS.md + linked issue + PR diff only). APPROVE arms GitHub auto-merge;
 REQUEST_CHANGES is sent back to the local `pi` (qwen4) worker to fix, capped
 via FACTORY_MAX_REVIEW_ROUNDS and tracked in FACTORY_REVIEW_STATE_FILE. Open
-PRs are reviewed concurrently (FACTORY_REVIEW_CONCURRENCY) and in parallel
-with local Basalt issue dispatch; when the local round cap is exhausted, one
+PRs are reviewed concurrently (FACTORY_REVIEW_CONCURRENCY, enforced across
+overlapping ticks via live "review"-tagged pr-<N>.lock counting) and in
+parallel with local Basalt issue dispatch; when the local round cap is
+exhausted, one
 final fix round is escalated to the cloud (FACTORY_REVIEW_ESCALATE_MODEL)
 before labeling needs-human. Set FACTORY_REVIEW_ENABLED=false to keep the old
 immediate auto-merge behavior.
+
+There is no global tick lock: each stage/item takes its own independent
+non-blocking flock under FACTORY_STATE_DIR (deploy.lock, issue-<N>.lock,
+pr-<N>.lock). Overlapping 60s launchd ticks therefore make progress in
+parallel — a slow worker never stalls auto-deploy, Neon reviews, or
+dispatch into newly freed Basalt/burst slots — while live per-tier
+issue-lock counting keeps BASALT_MAX_CONCURRENCY / FACTORY_BURST_CONCURRENCY
+respected across concurrent ticks.
 
 Every dispatch tick also runs a dynamic issue dependency DAG scheduler: an
 issue may be labeled `ready` immediately even when it declares upstream
@@ -55,7 +65,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import copy
+import contextlib
 import fcntl
 import http.client
 import json
@@ -69,6 +79,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from typing import TextIO
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -163,7 +175,16 @@ QUOTA_POOLS = {
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKTREES_DIR = REPO_ROOT.parent / f"{REPO_ROOT.name}-worktrees"
-LOCK_FILE = Path(os.environ.get("FACTORY_LOCK_FILE", "/tmp/p4hub-factory.lock"))
+# Independent per-stage / per-item lock directory. A single global tick lock
+# used to serialize every factory stage behind the slowest worker in a batch;
+# instead each stage/item now takes its own non-blocking flock here:
+#   - deploy.lock     auto-deploy (never waits on workers or reviews)
+#   - issue-<N>.lock  per-issue dispatch guard; contents record the worker
+#                     tier ("basalt" | "burst") for live slot counting
+#   - pr-<N>.lock     per-PR guard shared by CI recovery and the review loop
+# flock lives on the open file descriptor and is released by the kernel on
+# exit/crash, so stale locks clean themselves up without PID tracking.
+STATE_DIR = Path(os.environ.get("FACTORY_STATE_DIR", "/tmp/p4hub-factory"))
 AUTO_DEPLOY = os.environ.get("FACTORY_AUTO_DEPLOY", "true").strip().lower()
 AUTO_MERGE = os.environ.get("FACTORY_AUTO_MERGE", "true").strip().lower() not in (
     "false",
@@ -193,8 +214,10 @@ REVIEW_ENABLED = os.environ.get("FACTORY_REVIEW_ENABLED", "true").strip().lower(
 REVIEW_MODEL = os.environ.get("FACTORY_REVIEW_MODEL", "gemini-4-neon-medium")
 MAX_REVIEW_ROUNDS = int(os.environ.get("FACTORY_MAX_REVIEW_ROUNDS", "2"))
 # Number of open PRs reviewed concurrently (reviews also run in parallel with
-# local Basalt issue dispatch so the GPU is never idle during ~3m Neon reviews).
-REVIEW_CONCURRENCY = int(os.environ.get("FACTORY_REVIEW_CONCURRENCY", "2"))
+# local Basalt issue dispatch so the GPU is never idle during ~3m Neon
+# reviews). Per-PR pr-<N>.lock flocks keep distinct factory ticks from
+# reviewing/fixing the same PR concurrently while distinct PRs overlap.
+REVIEW_CONCURRENCY = int(os.environ.get("FACTORY_REVIEW_CONCURRENCY", "3"))
 # Final-round cloud escalation: when local qwen4 exhausts MAX_REVIEW_ROUNDS on
 # a PR, run one last fix round with a stronger cloud model before needs-human.
 REVIEW_ESCALATE_ENABLED = os.environ.get(
@@ -216,17 +239,177 @@ CLAUDE_ESCALATE_MODEL = os.environ.get(
 PR_REVIEW_STATE_FILE = Path(
     os.environ.get("FACTORY_REVIEW_STATE_FILE", "/tmp/p4hub-pr-reviews.json")
 )
-# Guards PR_REVIEW_STATE_FILE writes AND all mutations/reads of the shared
-# review state dict: review_open_prs() reviews PRs on a ThreadPoolExecutor.
-# Reentrant so a locked state-mutation block can call save_pr_review_state()
-# (which re-acquires the same lock) without deadlocking.
-REVIEW_STATE_LOCK = threading.RLock()
+# Cross-process safety: PR_RECOVERY_STATE_FILE and PR_REVIEW_STATE_FILE are
+# shared by overlapping factory ticks that recover/review DISTINCT PRs
+# concurrently (guarded per item by pr-<N>.lock, never by a global lock). A
+# load-once/overwrite-whole-file pattern would therefore lose updates: the
+# later writer would clobber the other tick's attempt counts, review round
+# counters, approved SHAs, or deferred fix verdicts. Every mutation instead
+# goes through update_pr_recovery_state() / update_pr_review_state() — a
+# short-lived blocking flock on a sidecar lock file + fresh load + mutate +
+# atomic os.replace read-modify-write.
 PR_DIFF_MAX_CHARS = int(os.environ.get("FACTORY_PR_DIFF_MAX_CHARS", "200000"))
 
 
 def log(msg: str) -> None:
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     print(f"[{ts}] {msg}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Independent per-stage / per-item locks (no global batch barrier)
+# ---------------------------------------------------------------------------
+
+
+def try_acquire_stage_lock(name: str, _attempts: int = 5) -> TextIO | None:
+    """Non-blocking flock on STATE_DIR/<name>: return the open file handle
+    (the caller must release_stage_lock() it when done) or None when another
+    factory process already holds the lock. Callers must skip the stage, never
+    wait on it.
+
+    Guards against the classic flock + unlink inode race: a stale-lock prober
+    (_live_stage_locks()) may unlink <name> between our open() and our
+    flock(), leaving us holding the lock on an already-deleted inode while a
+    NEW file sits at <name> — a second acquirer would then flock that new
+    inode and double-acquire the same logical lock (double-dispatching the
+    issue). After every successful flock we therefore verify that the path
+    still resolves to the inode we locked (os.fstat vs os.stat) and retry on
+    a fresh open whenever it does not."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    path = STATE_DIR / name
+    for _ in range(_attempts):
+        fh = open(path, "a+")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fh.close()
+            return None
+        try:
+            locked_ino = os.fstat(fh.fileno()).st_ino
+            path_ino = os.stat(path).st_ino
+        except OSError:
+            locked_ino, path_ino = -1, -2
+        if locked_ino == path_ino:
+            return fh
+        # We raced with a stale-lock cleanup (or the file vanished): drop the
+        # lock on the dead inode and retry against the current path inode.
+        release_stage_lock(fh)
+        time.sleep(0.01)
+    return None
+
+
+def release_stage_lock(fh: TextIO) -> None:
+    """Release a stage lock acquired with try_acquire_stage_lock(). The kernel
+    also drops any flock automatically on process exit/crash, so a crashed
+    worker never leaves a stuck lock behind."""
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    finally:
+        fh.close()
+
+
+@contextlib.contextmanager
+def stage_lock(name: str, metadata: str = "") -> Iterator[bool]:
+    """Context manager around try_acquire_stage_lock(): yields True when this
+    process holds STATE_DIR/<name>, False when another factory process holds
+    it (the body must then skip, never wait). `metadata` is recorded inside
+    the lock file while held (used to tag issue locks with their worker tier).
+    """
+    fh = try_acquire_stage_lock(name)
+    if fh is None:
+        yield False
+        return
+    try:
+        if metadata:
+            fh.seek(0)
+            fh.truncate()
+            fh.write(metadata)
+            fh.flush()
+        yield True
+    finally:
+        release_stage_lock(fh)
+
+
+def _live_stage_locks(pattern: str) -> list[tuple[Path, str]]:
+    """Return (path, recorded metadata) for every STATE_DIR/<pattern> file
+    whose flock is currently held by a live factory process; stale (unheld)
+    lock files are safely removed."""
+    live: list[tuple[Path, str]] = []
+    if not STATE_DIR.exists():
+        return live
+    for path in sorted(STATE_DIR.glob(pattern)):
+        try:
+            fh = open(path, "a+")
+        except OSError:
+            continue
+        try:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                fh.seek(0)
+                live.append((path, fh.read().strip()))
+                continue
+            # Lock was acquirable here: the owning process is gone -> the
+            # metadata file is stale; remove it while still holding the lock.
+            # Re-verify the path still resolves to the inode we hold before
+            # unlinking, so a concurrently replaced lock file is never
+            # deleted by mistake (the acquirer's post-flock inode check in
+            # try_acquire_stage_lock() covers the remaining race).
+            try:
+                if os.fstat(fh.fileno()).st_ino == os.stat(path).st_ino:
+                    path.unlink()
+            except OSError:
+                pass
+        finally:
+            fh.close()
+    return live
+
+
+def live_issue_locks() -> dict[int, str]:
+    """Map issue numbers to their live worker tier ("basalt"/"burst") by
+    probing the issue-<N>.lock flocks currently held across all concurrent
+    factory ticks."""
+    locks: dict[int, str] = {}
+    for path, tier in _live_stage_locks("issue-*.lock"):
+        match = re.fullmatch(r"issue-(\d+)\.lock", path.name)
+        if match:
+            locks[int(match.group(1))] = tier or "basalt"
+    return locks
+
+
+def count_active_issue_locks() -> dict[str, int]:
+    """Live issue-worker counts per tier (local Basalt vs cloud burst) so
+    overlapping ticks can refill a slot freed mid-flight on the very next
+    60s tick without ever exceeding the concurrency caps."""
+    counts = {"basalt": 0, "burst": 0}
+    for tier in live_issue_locks().values():
+        counts[tier if tier in counts else "basalt"] += 1
+    return counts
+
+
+def live_pr_locks() -> dict[int, str]:
+    """Map PR numbers to their recorded lock metadata (e.g. "review" or
+    "recovery") by probing the pr-<N>.lock flocks currently held across all
+    concurrent factory ticks, mirroring live_issue_locks(). review_open_prs()
+    uses this to exclude PRs already locked by another overlapping tick
+    BEFORE applying the review concurrency cap, so unlocked newly opened PRs
+    are never starved behind in-flight locks."""
+    locks: dict[int, str] = {}
+    for path, metadata in _live_stage_locks("pr-*.lock"):
+        match = re.fullmatch(r"pr-(\d+)\.lock", path.name)
+        if match:
+            locks[int(match.group(1))] = metadata
+    return locks
+
+
+def count_active_review_locks() -> int:
+    """Count live pr-<N>.lock flocks tagged "review", so review_open_prs()
+    can cap its per-tick review dispatch to the remaining
+    FACTORY_REVIEW_CONCURRENCY slots ACROSS overlapping ticks (a tick
+    reviewing 3 PRs must stop a second tick from starting 3 more). CI-recovery
+    locks are tagged "recovery" and untagged legacy/other locks never count
+    here."""
+    return sum(1 for meta in live_pr_locks().values() if meta.strip() == "review")
 
 
 def run(
@@ -1276,6 +1459,27 @@ def arm_auto_merge(
 
 
 def process_issue(issue: dict) -> bool:
+    """Dispatch one issue guarded by its own non-blocking per-issue lock
+    (issue-<N>.lock, tagged with the worker tier for live slot counting) so
+    overlapping ticks can never double-dispatch the same issue while
+    unrelated issues run fully concurrently."""
+    num = issue["number"]
+    tier = (
+        "burst"
+        if issue.get("worker_mode") == "gemini_burst" or issue.get("escalate_only")
+        else "basalt"
+    )
+    with stage_lock(f"issue-{num}.lock", metadata=tier) as acquired:
+        if not acquired:
+            log(
+                f"[#{num}] Issue already has a live worker in another factory "
+                "tick (issue lock held); skipping this tick."
+            )
+            return True
+        return _process_issue_locked(issue)
+
+
+def _process_issue_locked(issue: dict) -> bool:
     num = issue["number"]
     title = issue["title"]
     branch = f"factory/issue-{num}"
@@ -1506,22 +1710,68 @@ def process_issue(issue: dict) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def load_pr_recovery_state() -> dict:
-    """Load {"<pr_number>@<head_sha>": attempt_count} from the temp state file."""
-    if not PR_RECOVERY_STATE_FILE.exists():
+def _read_json_dict(state_file: Path) -> dict:
+    """Load a JSON object state file, degrading to {} on any error."""
+    if not state_file.exists():
         return {}
     try:
-        data = json.loads(PR_RECOVERY_STATE_FILE.read_text())
+        data = json.loads(state_file.read_text())
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
-def save_pr_recovery_state(state: dict) -> None:
+def _locked_update_state_file(state_file: Path, mutate: Callable[[dict], None]) -> None:
+    """Cross-process-safe read-modify-write of a shared JSON state file.
+
+    Overlapping factory ticks mutate PR_RECOVERY_STATE_FILE /
+    PR_REVIEW_STATE_FILE concurrently for DISTINCT PRs (per-item pr-<N>.lock
+    guards, never a global lock), so a load-once/overwrite-whole-file pattern
+    would lose updates. Every mutation therefore takes a short-lived
+    BLOCKING flock on a sidecar lock file, freshly loads the state from disk,
+    applies `mutate`, and atomically replaces the state file (temp file in
+    the state file's parent dir + os.replace). The critical section is one
+    tiny JSON file, so blocking here never becomes a batch barrier, and a
+    crash mid-write can never leave a partial file behind.
+    """
     try:
-        PR_RECOVERY_STATE_FILE.write_text(json.dumps(state, indent=2) + "\n")
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = state_file.with_name(state_file.name + ".lock")
+        with open(lock_path, "a+") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                state = _read_json_dict(state_file)
+                mutate(state)
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=str(state_file.parent),
+                    prefix=f".{state_file.name}.",
+                    suffix=".tmp",
+                )
+                try:
+                    with os.fdopen(fd, "w") as fh:
+                        fh.write(json.dumps(state, indent=2) + "\n")
+                    os.replace(tmp_name, state_file)
+                finally:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
     except OSError:
         pass
+
+
+def load_pr_recovery_state() -> dict:
+    """Load {"<pr_number>@<head_sha>": attempt_count} from the temp state file."""
+    return _read_json_dict(PR_RECOVERY_STATE_FILE)
+
+
+def update_pr_recovery_state(mutate: Callable[[dict], None]) -> None:
+    """Apply `mutate` to the recovery state under a cross-process lock (fresh
+    load + atomic replace), so overlapping ticks recovering DIFFERENT PRs can
+    never clobber each other's attempt counters."""
+    _locked_update_state_file(PR_RECOVERY_STATE_FILE, mutate)
 
 
 def fetch_open_factory_prs() -> list[dict]:
@@ -1705,6 +1955,10 @@ def escalate_pr_to_human(pr: dict, reason: str) -> None:
 def recover_failed_prs() -> bool:
     """Post-PR CI auto-recovery: fix open factory PRs failing GitHub Actions.
 
+    Each failing PR is guarded by its own non-blocking pr-<N>.lock (shared
+    with the review loop) so two factory ticks can never recover/review the
+    same PR concurrently, while distinct PRs recover concurrently.
+
     Attempt counts are tracked per PR + head SHA in PR_RECOVERY_STATE_FILE.
     Once FACTORY_MAX_PR_FIX_ATTEMPTS is exhausted for a given head SHA the PR
     is escalated to a human (PR comment + `needs-human` on the linked issue)
@@ -1725,206 +1979,211 @@ def recover_failed_prs() -> bool:
         log(f"PR recovery: {len(prs)} open factory PR(s), no settled CI failures.")
         return True
 
-    state = load_pr_recovery_state()
     all_ok = True
-    touched = False
     for pr in failing:
         num = pr["number"]
-        branch = pr["headRefName"]
-        head_sha = pr.get("headRefOid") or "unknown"
-        key = f"{num}@{head_sha}"
-        attempts = int(state.get(key, 0))
-        url = pr.get("url", "")
-
-        if attempts >= MAX_PR_FIX_ATTEMPTS:
-            escalate_pr_to_human(
-                pr,
-                f"Recovery attempted {attempts} time(s) for head {head_sha[:12]} "
-                f"without producing a green fix.",
-            )
-            touched = True
-            continue
-
-        # Basalt health gate: when the local inference server is offline,
-        # fix commits fall back to a cloud burst (Gemini pool preferred, Claude
-        # pool fallback, if enabled and either quota is available); otherwise
-        # skip this PR cleanly without burning an attempt, until Basalt or
-        # quota comes back.
-        basalt_ok, basalt_msg = check_basalt_available()
-        cloud_fallback_model: str | None = None
-        if not basalt_ok:
-            burst_ok, burst_msg = burst_fallback_enabled()
-            if not burst_ok:
+        with stage_lock(f"pr-{num}.lock", metadata="recovery") as acquired:
+            if not acquired:
                 log(
-                    f"[PR #{num}] Basalt unavailable ({basalt_msg}); skipping CI recovery "
-                    f"({burst_msg}) until Basalt is back online."
+                    f"[PR #{num}] CI recovery already running in another "
+                    "factory tick (PR lock held); skipping this tick."
                 )
                 continue
-            burst_model, quota_msg = select_cloud_model("burst")
-            if burst_model is None:
-                log(
-                    f"[PR #{num}] Basalt unavailable ({basalt_msg}) and cloud burst "
-                    f"unavailable ({quota_msg}); skipping CI recovery until Basalt or "
-                    "quota is available."
+            branch = pr["headRefName"]
+            head_sha = pr.get("headRefOid") or "unknown"
+            key = f"{num}@{head_sha}"
+            attempts = int(load_pr_recovery_state().get(key, 0))
+            url = pr.get("url", "")
+
+            if attempts >= MAX_PR_FIX_ATTEMPTS:
+                escalate_pr_to_human(
+                    pr,
+                    f"Recovery attempted {attempts} time(s) for head {head_sha[:12]} "
+                    f"without producing a green fix.",
                 )
                 continue
-            cloud_fallback_model = burst_model
-            log(
-                f"[PR #{num}] Basalt unavailable ({basalt_msg}); falling back to cloud "
-                f"burst for the CI recovery fix commit — {quota_msg}."
-            )
 
-        log(f"[PR #{num}] CI failure detected on {branch}; attempting recovery "
-            f"(attempt {attempts + 1}/{MAX_PR_FIX_ATTEMPTS}).")
-        ci_log = fetch_failed_ci_log(failed_run_ids(pr), branch)
-
-        worktree = WORKTREES_DIR / f"pr-{num}"
-        WORKTREES_DIR.mkdir(parents=True, exist_ok=True)
-        retry_error: str | None = None
-        fixed = False
-        quota_aborted = False
-        prev_attempts = attempts
-        try:
-            run(["git", "fetch", "origin", branch], cwd=REPO_ROOT)
-            if worktree.exists():
-                run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
-            run(
-                ["git", "worktree", "add", "--detach", str(worktree), f"origin/{branch}"],
-                cwd=REPO_ROOT,
-            )
-
-            for attempt in range(attempts + 1, MAX_PR_FIX_ATTEMPTS + 1):
-                attempts = attempt
-                state[key] = attempts
-                touched = True
-                save_pr_recovery_state(state)
-
-                prompt = build_recovery_prompt(
-                    pr, ci_log, linked_issue_number(pr), attempt, retry_error=retry_error
-                )
-                if cloud_fallback_model:
-                    ok, output, quota_hit = run_cloud_burst(
-                        {"number": num}, worktree, prompt, cloud_fallback_model
+            # Basalt health gate: when the local inference server is offline,
+            # fix commits fall back to a cloud burst (Gemini pool preferred, Claude
+            # pool fallback, if enabled and either quota is available); otherwise
+            # skip this PR cleanly without burning an attempt, until Basalt or
+            # quota comes back.
+            basalt_ok, basalt_msg = check_basalt_available()
+            cloud_fallback_model: str | None = None
+            if not basalt_ok:
+                burst_ok, burst_msg = burst_fallback_enabled()
+                if not burst_ok:
+                    log(
+                        f"[PR #{num}] Basalt unavailable ({basalt_msg}); skipping CI recovery "
+                        f"({burst_msg}) until Basalt is back online."
                     )
-                    if quota_hit:
-                        log(
-                            f"[PR #{num}] Cloud quota hit during recovery; cooldown "
-                            "recorded. Skipping until quota replenishes."
-                        )
-                        quota_aborted = True
-                        break
-                    worker_rc = 0 if ok else 1
-                    worker_err = output
-                else:
-                    container_name = f"p4hub-worker-issue-{num}-a{attempt}"
-                    try:
-                        worker_res = run(
-                            [
-                                "docker",
-                                "run",
-                                "--rm",
-                                "--name",
-                                container_name,
-                                "-e",
-                                "BASALT_API_KEY",
-                                "-e",
-                                "BASALT_OPENAI_BASE_URL",
-                                "-e",
-                                "CARGO_TARGET_DIR=/cargo-target",
-                                "-v",
-                                "p4hub-cargo-registry:/usr/local/cargo/registry",
-                                "-v",
-                                "p4hub-cargo-target:/cargo-target",
-                                "-v",
-                                f"{worktree}:/workspace",
-                                WORKER_IMAGE,
-                                "--offline",
-                                "--no-session",
-                                "--provider",
-                                "basalt",
-                                "--model",
-                                BASALT_MODEL,
-                                "-p",
-                                prompt,
-                            ],
-                            check=False,
-                            timeout=WORKER_TIMEOUT_SECONDS,
-                        )
-                    except subprocess.TimeoutExpired:
-                        run(["docker", "rm", "-f", container_name], check=False)
-                        retry_error = f"Worker timed out after {WORKER_TIMEOUT_SECONDS}s."
-                        log(f"[#{num}] {retry_error}")
-                        continue
-                    worker_rc = worker_res.returncode
-                    worker_err = (
-                        worker_res.stderr or worker_res.stdout or "Worker exited non-zero"
-                    ).strip()
-                if worker_rc != 0:
-                    retry_error = worker_err
-                    log(f"[PR #{num}] Recovery worker error: {retry_error[:300]}")
                     continue
-
-                ok, gate_msg = run_verification_gate(worktree)
-                if ok:
-                    diff = run(["git", "status", "--porcelain"], cwd=worktree).stdout.strip()
-                    if not diff:
-                        retry_error = "Worker produced no changes."
-                        log(f"[PR #{num}] {retry_error}")
-                        continue
-                    run(["git", "add", "-A"], cwd=worktree)
-                    run(
-                        [
-                            "git",
-                            "commit",
-                            "-m",
-                            f"fix: CI auto-recovery for {branch}",
-                        ],
-                        cwd=worktree,
+                burst_model, quota_msg = select_cloud_model("burst")
+                if burst_model is None:
+                    log(
+                        f"[PR #{num}] Basalt unavailable ({basalt_msg}) and cloud burst "
+                        f"unavailable ({quota_msg}); skipping CI recovery until Basalt or "
+                        "quota is available."
                     )
-                    push_res = run(["git", "push", "origin", f"HEAD:{branch}"], cwd=worktree, check=False)
-                    if push_res.returncode != 0:
-                        retry_error = f"git push failed: {(push_res.stderr or push_res.stdout).strip()[:300]}"
-                        log(f"[PR #{num}] {retry_error}")
-                        continue
-                    log(f"[PR #{num}] Pushed CI fix to {branch}; GitHub Actions will re-run.")
-                    if AUTO_MERGE:
-                        arm_auto_merge(
-                            url,
-                            label=f"PR #{num}",
-                            auto_ok_msg="Re-armed GitHub auto-merge (squash).",
-                            fail_prefix="Could not re-arm auto-merge",
+                    continue
+                cloud_fallback_model = burst_model
+                log(
+                    f"[PR #{num}] Basalt unavailable ({basalt_msg}); falling back to cloud "
+                    f"burst for the CI recovery fix commit — {quota_msg}."
+                )
+
+            log(f"[PR #{num}] CI failure detected on {branch}; attempting recovery "
+                f"(attempt {attempts + 1}/{MAX_PR_FIX_ATTEMPTS}).")
+            ci_log = fetch_failed_ci_log(failed_run_ids(pr), branch)
+
+            worktree = WORKTREES_DIR / f"pr-{num}"
+            WORKTREES_DIR.mkdir(parents=True, exist_ok=True)
+            retry_error: str | None = None
+            fixed = False
+            quota_aborted = False
+            prev_attempts = attempts
+            try:
+                run(["git", "fetch", "origin", branch], cwd=REPO_ROOT)
+                if worktree.exists():
+                    run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
+                run(
+                    ["git", "worktree", "add", "--detach", str(worktree), f"origin/{branch}"],
+                    cwd=REPO_ROOT,
+                )
+
+                for attempt in range(attempts + 1, MAX_PR_FIX_ATTEMPTS + 1):
+                    attempts = attempt
+                    _k, _a = key, attempts
+                    update_pr_recovery_state(lambda s: s.update({_k: _a}))
+
+                    prompt = build_recovery_prompt(
+                        pr, ci_log, linked_issue_number(pr), attempt, retry_error=retry_error
+                    )
+                    if cloud_fallback_model:
+                        ok, output, quota_hit = run_cloud_burst(
+                            {"number": num}, worktree, prompt, cloud_fallback_model
                         )
-                    # Head SHA changed: clear stale attempt counters for this PR
-                    stale = [k for k in state if k.startswith(f"{num}@")]
-                    for k in stale:
-                        state.pop(k, None)
-                    save_pr_recovery_state(state)
-                    fixed = True
-                    break
-                retry_error = gate_msg
-                log(f"[PR #{num}] Local verification gate failed: {gate_msg[:300]}")
-        finally:
-            if worktree.exists():
-                run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
+                        if quota_hit:
+                            log(
+                                f"[PR #{num}] Cloud quota hit during recovery; cooldown "
+                                "recorded. Skipping until quota replenishes."
+                            )
+                            quota_aborted = True
+                            break
+                        worker_rc = 0 if ok else 1
+                        worker_err = output
+                    else:
+                        container_name = f"p4hub-worker-issue-{num}-a{attempt}"
+                        try:
+                            worker_res = run(
+                                [
+                                    "docker",
+                                    "run",
+                                    "--rm",
+                                    "--name",
+                                    container_name,
+                                    "-e",
+                                    "BASALT_API_KEY",
+                                    "-e",
+                                    "BASALT_OPENAI_BASE_URL",
+                                    "-e",
+                                    "CARGO_TARGET_DIR=/cargo-target",
+                                    "-v",
+                                    "p4hub-cargo-registry:/usr/local/cargo/registry",
+                                    "-v",
+                                    "p4hub-cargo-target:/cargo-target",
+                                    "-v",
+                                    f"{worktree}:/workspace",
+                                    WORKER_IMAGE,
+                                    "--offline",
+                                    "--no-session",
+                                    "--provider",
+                                    "basalt",
+                                    "--model",
+                                    BASALT_MODEL,
+                                    "-p",
+                                    prompt,
+                                ],
+                                check=False,
+                                timeout=WORKER_TIMEOUT_SECONDS,
+                            )
+                        except subprocess.TimeoutExpired:
+                            run(["docker", "rm", "-f", container_name], check=False)
+                            retry_error = f"Worker timed out after {WORKER_TIMEOUT_SECONDS}s."
+                            log(f"[#{num}] {retry_error}")
+                            continue
+                        worker_rc = worker_res.returncode
+                        worker_err = (
+                            worker_res.stderr or worker_res.stdout or "Worker exited non-zero"
+                        ).strip()
+                    if worker_rc != 0:
+                        retry_error = worker_err
+                        log(f"[PR #{num}] Recovery worker error: {retry_error[:300]}")
+                        continue
 
-        if quota_aborted:
-            # Cloud quota was exhausted mid-recovery: roll the attempt counter
-            # back so the cooldown does not burn a recovery attempt, then skip
-            # this PR cleanly until Basalt or quota comes back.
-            attempts = prev_attempts
-            if attempts:
-                state[key] = attempts
-            else:
-                state.pop(key, None)
-            save_pr_recovery_state(state)
-            continue
+                    ok, gate_msg = run_verification_gate(worktree)
+                    if ok:
+                        diff = run(["git", "status", "--porcelain"], cwd=worktree).stdout.strip()
+                        if not diff:
+                            retry_error = "Worker produced no changes."
+                            log(f"[PR #{num}] {retry_error}")
+                            continue
+                        run(["git", "add", "-A"], cwd=worktree)
+                        run(
+                            [
+                                "git",
+                                "commit",
+                                "-m",
+                                f"fix: CI auto-recovery for {branch}",
+                            ],
+                            cwd=worktree,
+                        )
+                        push_res = run(["git", "push", "origin", f"HEAD:{branch}"], cwd=worktree, check=False)
+                        if push_res.returncode != 0:
+                            retry_error = f"git push failed: {(push_res.stderr or push_res.stdout).strip()[:300]}"
+                            log(f"[PR #{num}] {retry_error}")
+                            continue
+                        log(f"[PR #{num}] Pushed CI fix to {branch}; GitHub Actions will re-run.")
+                        if AUTO_MERGE:
+                            arm_auto_merge(
+                                url,
+                                label=f"PR #{num}",
+                                auto_ok_msg="Re-armed GitHub auto-merge (squash).",
+                                fail_prefix="Could not re-arm auto-merge",
+                            )
+                        # Head SHA changed: clear stale attempt counters for this PR
+                        _prefix = f"{num}@"
+                        update_pr_recovery_state(
+                            lambda s: [
+                                s.pop(k, None)
+                                for k in [k for k in s if k.startswith(_prefix)]
+                            ]
+                        )
+                        fixed = True
+                        break
+                    retry_error = gate_msg
+                    log(f"[PR #{num}] Local verification gate failed: {gate_msg[:300]}")
+            finally:
+                if worktree.exists():
+                    run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
 
-        if not fixed:
-            escalate_pr_to_human(
-                pr,
-                retry_error or f"Recovery failed for head {head_sha[:12]}.",
-            )
-            all_ok = False
+            if quota_aborted:
+                # Cloud quota was exhausted mid-recovery: roll the attempt counter
+                # back so the cooldown does not burn a recovery attempt, then skip
+                # this PR cleanly until Basalt or quota comes back.
+                attempts = prev_attempts
+                _k, _a = key, attempts
+                update_pr_recovery_state(
+                    lambda s: s.update({_k: _a}) if _a else s.pop(_k, None)
+                )
+                continue
+
+            if not fixed:
+                escalate_pr_to_human(
+                    pr,
+                    retry_error or f"Recovery failed for head {head_sha[:12]}.",
+                )
+                all_ok = False
 
     return all_ok
 
@@ -1936,42 +2195,16 @@ def recover_failed_prs() -> bool:
 
 def load_pr_review_state() -> dict:
     """Load {"<pr_number>": {"rounds": int, "approved_sha": str, "last_reviewed_sha": str}}."""
-    if not PR_REVIEW_STATE_FILE.exists():
-        return {}
-    try:
-        data = json.loads(PR_REVIEW_STATE_FILE.read_text())
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return _read_json_dict(PR_REVIEW_STATE_FILE)
 
 
-def save_pr_review_state(state: dict) -> None:
-    """Persist review state thread-safely under REVIEW_STATE_LOCK: deep-copy,
-    JSON-serialize, and atomically replace the state file (temp file in the
-    state file's parent dir + os.replace) ALL inside the lock, so concurrent
-    review threads can never interleave partial writes or overwrite a newer
-    snapshot with a stale one."""
-    try:
-        with REVIEW_STATE_LOCK:
-            snapshot = copy.deepcopy(state)
-            payload = json.dumps(snapshot, indent=2) + "\n"
-            PR_REVIEW_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(
-                dir=str(PR_REVIEW_STATE_FILE.parent),
-                prefix=f".{PR_REVIEW_STATE_FILE.name}.",
-                suffix=".tmp",
-            )
-            try:
-                with os.fdopen(fd, "w") as fh:
-                    fh.write(payload)
-                os.replace(tmp_name, PR_REVIEW_STATE_FILE)
-            finally:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-    except OSError:
-        pass
+def update_pr_review_state(mutate: Callable[[dict], None]) -> None:
+    """Apply `mutate` to the review state under a cross-process lock (fresh
+    load + atomic replace), so overlapping ticks reviewing DIFFERENT PRs can
+    never clobber each other's round counters, approved SHAs, or deferred fix
+    verdicts (and concurrent review threads within one tick serialize on the
+    same sidecar flock)."""
+    _locked_update_state_file(PR_REVIEW_STATE_FILE, mutate)
 
 
 def pr_ci_all_success(pr: dict) -> bool:
@@ -2481,18 +2714,37 @@ def reviewer_description(model: str) -> str:
     return f"cloud fallback reviewer (`{model}`, {pool_label} pool)"
 
 
-def review_single_pr(pr: dict, state: dict, review_model: str) -> bool:
+def review_single_pr(pr: dict, review_model: str) -> bool:
+    """Review one open factory PR, guarded by its per-PR lock (pr-<N>.lock,
+    tagged "review" for cross-tick FACTORY_REVIEW_CONCURRENCY counting) so
+    the same PR is never reviewed/fixed concurrently by two factory ticks;
+    distinct PRs review fully concurrently (bounded by
+    FACTORY_REVIEW_CONCURRENCY across overlapping ticks)."""
+    num = pr["number"]
+    with stage_lock(f"pr-{num}.lock", metadata="review") as acquired:
+        if not acquired:
+            log(
+                f"[PR #{num}] Review/fix loop already running in another "
+                "factory tick (PR lock held); skipping this tick."
+            )
+            return True
+        return _review_single_pr_locked(pr, review_model)
+
+
+def _review_single_pr_locked(pr: dict, review_model: str) -> bool:
     """Review one open factory PR with the isolated cloud reviewer (Gemini
     preferred, Claude fallback per select_cloud_model("review")) and act on
-    the verdict."""
+    the verdict. Every state mutation is a locked cross-process
+    read-modify-write (update_pr_review_state), so overlapping ticks working
+    on distinct PRs never clobber each other's entries."""
     num = pr["number"]
     head = pr.get("headRefOid") or "unknown"
     url = pr.get("url", "")
     key = str(num)
-    with REVIEW_STATE_LOCK:
-        entry = state.setdefault(key, {})
-        # A fresh review run (new head SHA) supersedes any deferred fix verdict.
-        entry.pop("pending_fix_verdict", None)
+    # A fresh review run (new head SHA) supersedes any deferred fix verdict.
+    update_pr_review_state(
+        lambda s, k=key: s.get(k, {}).pop("pending_fix_verdict", None)
+    )
     log(f"[PR #{num}] Reviewing head {head[:12]} with isolated {review_model} reviewer...")
 
     issue = fetch_linked_issue(pr)
@@ -2525,10 +2777,11 @@ def review_single_pr(pr: dict, state: dict, review_model: str) -> bool:
     summary = str(verdict.get("summary", "")).strip()
 
     if decision == "APPROVE":
-        with REVIEW_STATE_LOCK:
-            entry["approved_sha"] = head
-            entry["last_reviewed_sha"] = head
-            save_pr_review_state(state)
+        update_pr_review_state(
+            lambda s, k=key, h=head: s.setdefault(k, {}).update(
+                {"approved_sha": h, "last_reviewed_sha": h}
+            )
+        )
         run(
             [
                 "gh",
@@ -2557,11 +2810,16 @@ def review_single_pr(pr: dict, state: dict, review_model: str) -> bool:
         log(f"[PR #{num}] Unknown reviewer verdict '{decision}'; skipping.")
         return False
 
-    with REVIEW_STATE_LOCK:
-        rounds = int(entry.get("rounds", 0)) + 1
-        entry["rounds"] = rounds
-        entry["last_reviewed_sha"] = head
-        save_pr_review_state(state)
+    rounds_box: list[int] = []
+
+    def _bump_rounds(s: dict, k: str = key, h: str = head) -> None:
+        entry = s.setdefault(k, {})
+        rounds_box.append(int(entry.get("rounds", 0)) + 1)
+        entry["rounds"] = rounds_box[-1]
+        entry["last_reviewed_sha"] = h
+
+    update_pr_review_state(_bump_rounds)
+    rounds = rounds_box[-1] if rounds_box else 1
 
     run(
         [
@@ -2584,14 +2842,17 @@ def review_single_pr(pr: dict, state: dict, review_model: str) -> bool:
         # MAX_REVIEW_ROUNDS fix rounds without approval. Before handing off to
         # a human, give one last fix round to a stronger cloud model (once per
         # PR, only when a cloud quota pool is available).
-        with REVIEW_STATE_LOCK:
-            already_escalated = bool(entry.get("cloud_escalated"))
+        already_escalated = bool(
+            (load_pr_review_state().get(key) or {}).get("cloud_escalated")
+        )
         if REVIEW_ESCALATE_ENABLED and not already_escalated:
             esc_model, esc_msg = select_cloud_model("escalate")
             if esc_model:
-                with REVIEW_STATE_LOCK:
-                    entry["cloud_escalated"] = True
-                    save_pr_review_state(state)
+                update_pr_review_state(
+                    lambda s, k=key: s.setdefault(k, {}).update(
+                        {"cloud_escalated": True}
+                    )
+                )
                 log(
                     f"[PR #{num}] Local review rounds exhausted; escalating one final "
                     f"fix round to cloud before needs-human — {esc_msg}."
@@ -2600,7 +2861,6 @@ def review_single_pr(pr: dict, state: dict, review_model: str) -> bool:
                     pr, issue, verdict, rounds, esc_model
                 )
                 if esc_status == "applied":
-                    save_pr_review_state(state)
                     return True
                 log(
                     f"[PR #{num}] Cloud escalation round {esc_status}; "
@@ -2635,7 +2895,6 @@ def review_single_pr(pr: dict, state: dict, review_model: str) -> bool:
     log(f"[PR #{num}] REQUEST_CHANGES (round {rounds}/{MAX_REVIEW_ROUNDS}); dispatching fix worker.")
     fix_status = apply_review_fixes(pr, issue, verdict, rounds)
     if fix_status == "applied":
-        save_pr_review_state(state)
         return True
     if fix_status == "skipped":
         # The Neon review already ran and posted its verdict for this head
@@ -2644,28 +2903,44 @@ def review_single_pr(pr: dict, state: dict, review_model: str) -> bool:
         # every tick while Basalt is offline). Persist the deferred verdict
         # so a later tick can retry apply_review_fixes() directly without
         # re-running the reviewer.
-        with REVIEW_STATE_LOCK:
-            entry["pending_fix_verdict"] = verdict
-            save_pr_review_state(state)
+        update_pr_review_state(
+            lambda s, k=key, v=verdict: s.setdefault(k, {}).update(
+                {"pending_fix_verdict": v}
+            )
+        )
         log(
             f"[PR #{num}] Review fix deferred; verdict saved for a direct fix-only "
             "retry on a later tick (no re-review of this SHA)."
         )
         return False
-    save_pr_review_state(state)
     return False
 
 
-def retry_deferred_review_fix(pr: dict, state: dict) -> bool:
+def retry_deferred_review_fix(pr: dict) -> bool:
+    """Retry a review fix that was deferred on an earlier tick (Basalt offline
+    and cloud fallback unavailable) using the verdict persisted in the review
+    state file, guarded by the same per-PR lock as the review loop."""
+    num = pr["number"]
+    with stage_lock(f"pr-{num}.lock", metadata="review") as acquired:
+        if not acquired:
+            log(
+                f"[PR #{num}] Review/fix loop already running in another "
+                "factory tick (PR lock held); deferring the fix retry."
+            )
+            return True
+        return _retry_deferred_review_fix_locked(pr)
+
+
+def _retry_deferred_review_fix_locked(pr: dict) -> bool:
     """Retry a review fix that was deferred on an earlier tick (Basalt offline
     and cloud fallback unavailable) using the verdict persisted in the review
     state file. The Neon review for this head SHA already ran and posted its
     verdict, so we must NOT re-run the reviewer here - only the fix worker."""
     num = pr["number"]
-    with REVIEW_STATE_LOCK:
-        entry = state.setdefault(str(num), {})
-        verdict = entry.get("pending_fix_verdict") or {}
-        rounds = int(entry.get("rounds", 1))
+    key = str(num)
+    entry = load_pr_review_state().get(key) or {}
+    verdict = entry.get("pending_fix_verdict") or {}
+    rounds = int(entry.get("rounds", 1))
     issue = fetch_linked_issue(pr)
     log(
         f"[PR #{num}] Retrying deferred review fix (round {rounds}/{MAX_REVIEW_ROUNDS}) "
@@ -2673,15 +2948,15 @@ def retry_deferred_review_fix(pr: dict, state: dict) -> bool:
     )
     fix_status = apply_review_fixes(pr, issue, verdict, rounds)
     if fix_status == "applied":
-        with REVIEW_STATE_LOCK:
-            entry.pop("pending_fix_verdict", None)
-            save_pr_review_state(state)
+        update_pr_review_state(
+            lambda s, k=key: s.get(k, {}).pop("pending_fix_verdict", None)
+        )
         log(f"[PR #{num}] Deferred review fix applied on retry.")
         return True
     if fix_status == "failed":
-        with REVIEW_STATE_LOCK:
-            entry.pop("pending_fix_verdict", None)
-            save_pr_review_state(state)
+        update_pr_review_state(
+            lambda s, k=key: s.get(k, {}).pop("pending_fix_verdict", None)
+        )
         return False
     # Still "skipped": Basalt/quota unavailable; keep the verdict and retry
     # cleanly on a later tick.
@@ -2727,15 +3002,56 @@ def review_open_prs() -> bool:
 
     all_ok = True
     for pr, _entry in deferred:
-        if not retry_deferred_review_fix(pr, state):
+        if not retry_deferred_review_fix(pr):
             all_ok = False
-        save_pr_review_state(state)
 
     if not candidates:
         if deferred:
             return all_ok
         log(f"PR review: no open factory PR(s) awaiting review ({len(prs)} total).")
         return True
+
+    # Probe the pr-<N>.lock flocks live across all overlapping ticks ONCE
+    # and use the same snapshot for both safety checks below.
+    live_pr = live_pr_locks()
+
+    # Skip PRs already locked by another overlapping tick (in-flight review
+    # or CI recovery that has not yet recorded last_reviewed_sha) BEFORE
+    # applying the review_slots cap: slicing locked PRs into the cap would
+    # make review_single_pr() skip them on the held lock and starve unlocked
+    # newly opened PRs even when review slots are actually free.
+    held = [pr for pr in candidates if pr["number"] in live_pr]
+    for pr in held:
+        log(
+            f"[PR #{pr['number']}] Review/fix loop already running in another "
+            "factory tick (PR lock held); skipping this tick."
+        )
+    if held:
+        candidates = [pr for pr in candidates if pr["number"] not in live_pr]
+        if not candidates:
+            return all_ok
+
+    # Cross-tick review concurrency cap: derive the in-flight review count
+    # from the same live pr-lock snapshot (only review-tagged locks consume a
+    # slot), so the TOTAL in-flight Neon reviews never exceed
+    # FACTORY_REVIEW_CONCURRENCY (a tick reviewing 3 PRs must not let a
+    # second tick start 3 more).
+    active_reviews = sum(1 for meta in live_pr.values() if meta.strip() == "review")
+    review_slots = max(0, REVIEW_CONCURRENCY - active_reviews)
+    if review_slots == 0:
+        log(
+            f"PR review: FACTORY_REVIEW_CONCURRENCY ({REVIEW_CONCURRENCY}) already "
+            f"saturated by {active_reviews} in-flight review(s) in other ticks; "
+            f"deferring {len(candidates)} candidate(s) to a later tick."
+        )
+        return all_ok
+    if len(candidates) > review_slots:
+        log(
+            f"PR review: capping this tick at {review_slots} review(s) — "
+            f"{active_reviews} already in flight in other ticks "
+            f"(FACTORY_REVIEW_CONCURRENCY={REVIEW_CONCURRENCY})."
+        )
+        candidates = candidates[:review_slots]
 
     review_model, review_msg = select_cloud_model("review")
     if review_model is None:
@@ -2746,46 +3062,57 @@ def review_open_prs() -> bool:
         return all_ok
     log(f"PR review: reviewer selection — {review_msg}")
 
-    # Review eligible PRs concurrently (capped by FACTORY_REVIEW_CONCURRENCY)
-    # so multiple ~3-minute Neon reviews overlap instead of serializing; state
-    # file writes are protected by REVIEW_STATE_LOCK inside review threads.
+    # Review eligible PRs concurrently (capped by FACTORY_REVIEW_CONCURRENCY,
+    # including reviews already in flight in other overlapping ticks) so
+    # multiple ~3-minute Neon reviews overlap instead of serializing; every
+    # state mutation inside the review threads is an atomic cross-process
+    # read-modify-write (update_pr_review_state).
     if REVIEW_CONCURRENCY > 1 and len(candidates) > 1:
         results: list[bool] = []
-        try:
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=min(REVIEW_CONCURRENCY, len(candidates))
-            ) as pool:
-                futures = [
-                    pool.submit(review_single_pr, pr, state, review_model)
-                    for pr in candidates
-                ]
-                for pr, future in zip(candidates, futures):
-                    try:
-                        results.append(bool(future.result()))
-                    except Exception as exc:
-                        # One failing review thread must never abort the batch,
-                        # drop sibling state persistence, or crash main().
-                        log(
-                            f"[PR {pr['number']}] Review thread error: "
-                            f"{type(exc).__name__}: {exc}"
-                        )
-                        results.append(False)
-        finally:
-            save_pr_review_state(state)
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(REVIEW_CONCURRENCY, len(candidates))
+        ) as pool:
+            futures = [
+                pool.submit(review_single_pr, pr, review_model)
+                for pr in candidates
+            ]
+            for pr, future in zip(candidates, futures):
+                try:
+                    results.append(bool(future.result()))
+                except Exception as exc:
+                    # One failing review thread must never abort the batch
+                    # or crash main().
+                    log(
+                        f"[PR {pr['number']}] Review thread error: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    results.append(False)
         all_ok = all_ok and all(results)
     else:
         for pr in candidates:
-            if not review_single_pr(pr, state, review_model):
+            if not review_single_pr(pr, review_model):
                 all_ok = False
-            save_pr_review_state(state)
     return all_ok
 
 
 def sync_and_deploy_if_needed() -> None:
     """Continuous local deployment: fast-forward local main and rebuild the
-    p4hub container whenever origin/main advances."""
+    p4hub container whenever origin/main advances. Guarded by its own
+    non-blocking deploy.lock so auto-deploy never waits on (or is delayed
+    behind) active workers or reviews; an overlapping tick skips cleanly."""
     if AUTO_DEPLOY in ("false", "0"):
         return
+    with stage_lock("deploy.lock") as acquired:
+        if not acquired:
+            log(
+                "Auto-deploy: another factory tick is already deploying "
+                "(deploy.lock held); skipping this tick."
+            )
+            return
+        _sync_and_deploy_locked()
+
+
+def _sync_and_deploy_locked() -> None:
     if not (REPO_ROOT / "docker-compose.yml").exists():
         log("Auto-deploy: docker-compose.yml not found; skipping deploy.")
         return
@@ -2851,6 +3178,22 @@ def dispatch_ready_issues(args: argparse.Namespace) -> bool:
     if not issues:
         log("No eligible ready issues found.")
         return True
+
+    # Skip issues that already have a live worker in another overlapping
+    # tick (per-issue lock held): a slow sibling never blocks or is
+    # double-dispatched, and this tick immediately considers the rest.
+    in_flight = live_issue_locks()
+    if in_flight:
+        held = [i for i in issues if i["number"] in in_flight]
+        for i in held:
+            log(
+                f"[#{i['number']}] Live worker in another factory tick "
+                f"(tier: {in_flight[i['number']]}); skipping this tick."
+            )
+        issues = [i for i in issues if i["number"] not in in_flight]
+        if not issues:
+            log("All eligible ready issues already have live workers; nothing to dispatch.")
+            return True
 
     # Dynamic dependency DAG scheduler: hold issues whose upstream
     # `Depends-On:` / `Blocked-By:` dependencies are still open, dispatch only
@@ -2921,13 +3264,34 @@ def dispatch_ready_issues(args: argparse.Namespace) -> bool:
         log(f"Basalt unavailable ({basalt_msg}); entering burst-only mode.")
         local_capacity = 0
 
+    # Live slot counting: count issue-<N>.lock flocks held by other factory
+    # processes per tier so overlapping 60s ticks stay within
+    # BASALT_MAX_CONCURRENCY / FACTORY_BURST_CONCURRENCY, and a slot freed
+    # mid-flight is refillable on the very next tick.
+    active_locks = count_active_issue_locks()
+    basalt_in_use = active_locks["basalt"]
+    burst_in_use = active_locks["burst"]
+    if basalt_in_use:
+        log(
+            f"Live Basalt workers in other ticks: {basalt_in_use}/{MAX_CONCURRENCY}; "
+            f"local dispatch capacity this tick: {max(0, local_capacity - basalt_in_use)}."
+        )
+    local_capacity = max(0, local_capacity - basalt_in_use)
+    burst_capacity = max(0, BURST_CONCURRENCY - burst_in_use)
+
     local_batch = issues[:local_capacity]
     for i in local_batch:
         i.setdefault("worker_mode", "basalt")
 
     overflow = issues[local_capacity:]
     burst_batch: list[dict] = []
-    if overflow:
+    if overflow and burst_capacity <= 0:
+        log(
+            f"Cloud burst slots all in use in other ticks "
+            f"({burst_in_use}/{BURST_CONCURRENCY}); leaving {len(overflow)} "
+            "overflow issue(s) ready for a later tick."
+        )
+    elif overflow:
         burst_ok, burst_msg = burst_fallback_enabled()
         if not burst_ok:
             if local_capacity == 0:
@@ -2938,7 +3302,7 @@ def dispatch_ready_issues(args: argparse.Namespace) -> bool:
         else:
             burst_model, quota_msg = select_cloud_model("burst")
             if burst_model:
-                burst_batch = overflow[:BURST_CONCURRENCY]
+                burst_batch = overflow[:burst_capacity]
                 for i in burst_batch:
                     i["worker_mode"] = "gemini_burst"
                     i["burst_model"] = burst_model
@@ -2990,42 +3354,35 @@ def main() -> int:
         print("ERROR: BASALT_API_KEY is not set. Run via: varlock run -- python3 scripts/factory.py", file=sys.stderr)
         return 1
 
-    # Acquire a non-blocking lockfile so periodic launchd/cron ticks never overlap
-    lock_fh = open(LOCK_FILE, "w")
-    try:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        log("Another factory run is already in progress; exiting.")
-        return 0
+    # No global tick lock: independent per-stage / per-item locks
+    # (deploy.lock, issue-<N>.lock, pr-<N>.lock under STATE_DIR) let a
+    # periodic launchd/cron tick overlap a slow in-flight tick freely — the
+    # next tick can auto-deploy, review newly green PRs, and dispatch into
+    # freed Basalt/burst slots while sibling workers are still running.
+    if args.dry_run:
+        return 0 if dispatch_ready_issues(args) else 1
 
-    try:
-        if args.dry_run:
-            return 0 if dispatch_ready_issues(args) else 1
+    sync_and_deploy_if_needed()
+    recover_failed_prs()
 
-        sync_and_deploy_if_needed()
-        recover_failed_prs()
+    # Run Neon PR reviews CONCURRENTLY with local Basalt issue dispatch so
+    # local Basalt stays busy on new `ready` issues while the ~3-minute
+    # Gemini reviews run on cloud quota (parallelize-first factory rule).
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        review_future = pool.submit(review_open_prs)
+        dispatch_future = pool.submit(dispatch_ready_issues, args)
+        try:
+            review_ok = review_future.result()
+        except Exception as exc:
+            # A crashing review loop must never mask the dispatch result.
+            log(f"PR review loop raised: {type(exc).__name__}: {exc}")
+            review_ok = False
+        dispatch_ok = dispatch_future.result()
 
-        # Run Neon PR reviews CONCURRENTLY with local Basalt issue dispatch so
-        # local Basalt stays busy on new `ready` issues while the ~3-minute
-        # Gemini reviews run on cloud quota (parallelize-first factory rule).
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            review_future = pool.submit(review_open_prs)
-            dispatch_future = pool.submit(dispatch_ready_issues, args)
-            try:
-                review_ok = review_future.result()
-            except Exception as exc:
-                # A crashing review loop must never mask the dispatch result.
-                log(f"PR review loop raised: {type(exc).__name__}: {exc}")
-                review_ok = False
-            dispatch_ok = dispatch_future.result()
+    if not review_ok:
+        log("PR review loop reported failures this tick; will retry next tick.")
 
-        if not review_ok:
-            log("PR review loop reported failures this tick; will retry next tick.")
-
-        return 0 if dispatch_ok else 1
-    finally:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-        lock_fh.close()
+    return 0 if dispatch_ok else 1
 
 
 if __name__ == "__main__":
