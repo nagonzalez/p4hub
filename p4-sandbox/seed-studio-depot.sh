@@ -156,6 +156,7 @@ stream_spec() {
   printf 'Name:\t%s\n' "$name"
   printf 'Type:\t%s\n' "$type"
   printf 'Parent:\t%s\n' "$parent"
+  printf 'ParentView:\tinherit\n'
   printf 'Owner:\t%s\n' "$P4USER"
   printf 'Description:\n\t%s\n' "$desc"
   printf '\nPaths:\n\tshare ...\n'
@@ -245,7 +246,7 @@ has_registered_commit_server() {
 register_server() {
   local spec_file
   spec_file="$(mktemp)"
-  trap 'rm -f "$spec_file"' RETURN
+  trap 'rm -f "${spec_file:-}"; trap - RETURN' RETURN
 
   if has_registered_commit_server; then
     log "commit server spec already registered: ${P4_SERVER_ID}"
