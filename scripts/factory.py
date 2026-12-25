@@ -1095,10 +1095,12 @@ def run_verification_gate(worktree: Path) -> tuple[bool, str]:
                 errors.append(f"py_compile failed:\n{res.stderr or res.stdout}")
 
     # 3. Backend (Rust) + Frontend (React/Vite) verification inside worker container
+    #    Auto-run `cargo fmt --all` first so host-side cloud burst workers
+    #    (which do not have rustfmt locally) never fail on formatting whitespace.
     gate_cmd = (
         "set -e; "
         "if [ -f backend/Cargo.toml ]; then "
-        "  (cd backend && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test); "
+        "  (cd backend && cargo fmt --all && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test); "
         "fi; "
         "if [ -f frontend/package.json ]; then "
         "  (cd frontend && pnpm install --silent --store-dir /pnpm-store && pnpm run typecheck && pnpm run test && pnpm run build); "
