@@ -60,6 +60,16 @@ All Perforce data in p4hub originates from the official `p4` CLI's structured `-
 
 ---
 
+## Multi-Commit-Server-First Convention (Mandatory)
+
+p4hub is designed for **multiple commit servers** from day one. Every human contributor and AI factory worker must design all backend endpoints, MCP tools, and UI views so that multiple commit servers are a first-class requirement, never an afterthought:
+
+- **Backend & MCP — carry the origin server.** Every Perforce entity returned by `P4Client` (depots, streams, changelists, servers, and any future entity) must include its originating `commitServer` identifier (the `ServerID` / commit server name), and `CliP4Client` must query across **all** configured commit servers (comma-separated `P4PORT`) rather than only the first server.
+- **Filtering — everywhere.** List endpoints and MCP tools must accept an optional `commitServer` filter supporting one or comma-separated commit server IDs.
+- **UI — show and filter by commit server.** Every list/explorer view (Topology, Depots & Streams, Changelists, and all future views) must display which commit server each item belongs to and provide a dynamic commit-server filter control so admins can focus on one, several, or all commit servers.
+
+---
+
 ## Verification Gate
 
 Before opening or updating a PR, every change must pass the repository's verification checks (and GitHub Actions CI on `ubuntu-latest`):
