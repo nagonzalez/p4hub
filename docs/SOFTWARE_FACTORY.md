@@ -11,28 +11,95 @@ This document describes the lightweight, hybrid **software factory** for buildin
 
 ---
 
-## System Architecture
+## End-to-End Flow: Phone Issue to Merged PR
 
 ```text
-  [1. GitHub Issues]          (Task Queue + routing labels)
-         │
-         ▼
-  [2. Lightweight Orchestrator]  (Enforces BASALT_MAX_CONCURRENCY=2, handles retries & routing)
-         │
-         ├──► [3. Git Worktree #1] ──► [4. pi Worker + varlock run] ──► Basalt (qwen4 @ basalt.noeg.ai)
-         │                                       │
-         │                                       ▼
-         │                                [5. Verification Gate]  (lint, types, tests, build)
-         │                                       │  (fail → feed errors back to worker, up to N retries)
-         │                                       ▼  (pass)
-         │                                [6. GitHub PR] ──► Human review & merge
-         │
-         ├──► [3. Git Worktree #2] ──► (second parallel local worker)
-         │
-         └──► [Cloud Escalation / Burst] ──► Antigravity (Gemini Neon / Gemini Helium)
+  ===========================================================================
+  1. YOU (PHONE / AWAY)
+  ===========================================================================
+     Open GitHub mobile app -> Create Issue #N in nagonzalez/p4hub
+     Add label: [ready]  (optional: [tier:local], [tier:cloud], [burst-ok])
+                                      |
+                                      v
+  ===========================================================================
+  2. GITHUB CLOUD (Public Repo: nagonzalez/p4hub)
+  ===========================================================================
+     * Stores Issue #N (public, read-only to outsiders)
+     * Enforces main ruleset (PR + squash-merge only, no direct pushes)
+                                      |
+           Polled every 60s via `gh`  |  (outbound HTTPS only -- no inbound
+           (only accepts author ==    |   ports or webhooks needed on-prem!)
+            nagonzalez + [ready])     |
+                                      v
+  ===========================================================================
+  3. ON-PREM ORCHESTRATOR HOST (mini1.noeg.ai -- Always On)
+  ===========================================================================
+     +---------------------------------------------------------------------+
+     | A. POLLER DAEMON (launchd / cron, every 60s)                        |
+     |    Runs: varlock run -- python3 scripts/factory.py                  |
+     |    * Checks GitHub for [ready] issues authored by @nagonzalez       |
+     |    * Ignores comments from non-allowlisted users                    |
+     |    * Labels issue [in-progress]                                     |
+     |    * Creates sibling git worktree: ../p4hub-worktrees/issue-N       |
+     |      on branch: factory/issue-N                                     |
+     +----------------------------------+----------------------------------+
+                                        | (up to 2 workers in parallel)
+                                        v
+     +---------------------------------------------------------------------+
+     | B. ORBSTACK / DOCKER (`p4hub-worker` container, sandboxed)          |
+     |    Mounts ONLY: ../p4hub-worktrees/issue-N -> /workspace            |
+     |    (No GitHub creds, no host filesystem access)                     |
+     |                                                                     |
+     |    1. `pi` reads AGENTS.md + Issue #N + maintainer comments         |
+     |    2. `pi` edits code & runs tools inside /workspace                |
+     |       <--------------------------->                                 |
+     |       HTTP API (LAN)                                                |
+     |       [4. ON-PREM INFERENCE SERVER: basalt.noeg.ai:8080]            |
+     |       Runs `qwen4` (131k ctx, 2 concurrent slots)                   |
+     |                                                                     |
+     |    3. Verification Gate (inside container, cached Cargo + pnpm):    |
+     |       * cargo fmt --check && cargo clippy -D warnings && cargo test |
+     |       * pnpm typecheck && vitest run && vite build                  |
+     |       * Fail? -> Feed error back to `pi` (up to 2 retries)          |
+     |       * Still failing? -> Label [needs-human] + comment on issue    |
+     +----------------------------------+----------------------------------+
+                                        | (Verification Gate PASSED)
+                                        v
+     +---------------------------------------------------------------------+
+     | C. HOST GIT & PR HANDOFF (back in scripts/factory.py)               |
+     |    * git commit + git push origin factory/issue-N                   |
+     |    * gh pr create --body "Closes #N ..."                            |
+     |    * Removes [ready] & [in-progress], deletes worktree              |
+     +----------------------------------+----------------------------------+
+                                        |
+                                        v
+  ===========================================================================
+  5. GITHUB CLOUD CI (`ubuntu-latest` GitHub-hosted runners)
+  ===========================================================================
+     * Runs CI: Hygiene & Scripts + Backend (Rust) + Frontend (React/Vite)
+     * All 3 checks turn GREEN
+                                        |
+                                        v
+  ===========================================================================
+  6. YOU (PHONE / AWAY)
+  ===========================================================================
+     GitHub mobile notification -> Review diff -> Tap "Squash and merge"
+     -> `main` updated, branch deleted, Issue #N auto-closed!
 ```
 
-### Core Components
+### On-Prem Always-On Checklist (`mini1.noeg.ai` & `basalt.noeg.ai`)
+
+Zero inbound internet ports are required because `mini1.noeg.ai` polls GitHub outbound over HTTPS:
+
+- **Inference server (`basalt.noeg.ai:8080`):** Always on, serving `qwen4` (2 concurrent slots).
+- **OrbStack / Docker (`mini1.noeg.ai`):** Running to execute sandboxed `p4hub-worker` containers.
+- **Poller (`launchd` / `cron` on `mini1.noeg.ai`):** Runs `varlock run -- python3 scripts/factory.py` on a 60s interval with a lockfile to prevent overlapping runs.
+- **Unattended secrets:** Stored in a prompt-free backend (`chmod 600` local file outside git or Google Cloud Secret Manager) so background runs never stall on interactive Keychain prompts.
+- **Power settings:** `mini1.noeg.ai` configured not to sleep when the display is off.
+
+---
+
+## Core Components
 
 1. **Task Queue — GitHub Issues**
    - Every unit of work is a GitHub Issue with clear scope and acceptance criteria.
