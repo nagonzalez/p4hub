@@ -48,6 +48,18 @@ See [docs/SOFTWARE_FACTORY.md](docs/SOFTWARE_FACTORY.md) for the full software f
 - **Frontend (`frontend/`):** TypeScript + React 19 + Vite + Tailwind CSS v4 (`pnpm`, `vitest`).
 - **Worker Container (`factory/Dockerfile`):** `node:22-slim` + Rust (`cargo`, `clippy`, `rustfmt`) + `pnpm` + `pi`.
 
+---
+
+## `p4 -ztag` API & Parser Convention
+
+All Perforce data in p4hub originates from the official `p4` CLI's structured `-ztag` output. Every agent adding a new Perforce-backed endpoint (REST, MCP, or dashboard surface) must follow these mandatory conventions:
+
+- **Mirror the complete real field set.** New `p4` CLI-backed endpoints must mirror all fields reported by the real `p4 -ztag <cmd>` for that object — exact field semantics and optional fields included (fields that appear only under some conditions, e.g. `ReplicatingFrom` on replicating servers, `StreamDepth` on stream depots). The typed shape must stay in lockstep across all four layers: `backend/src/p4/mod.rs` (`P4Client` trait + serde models), `CliP4Client` (`backend/src/p4/cli.rs` record mappers), `MockP4Client` (`backend/src/p4/mock.rs` realistic fixtures), and `frontend/src/types.ts`.
+- **Use the holistic parser.** Always route `p4 -ztag` output through the single `parse_ztag()` parser in `backend/src/p4/cli.rs`, which turns `... key value` records into typed data and tolerates blank lines inside multiline fields (such as `desc`). Never hand-roll per-command line splitting or ad-hoc parsing of raw `p4` output.
+- **Cover with realistic fixtures.** Unit tests in `backend/src/p4/cli.rs` must always include realistic `p4 -ztag` output fixtures shaped like verbatim server output, exercising fully populated records as well as records with missing or optional fields.
+
+---
+
 ## Verification Gate
 
 Before opening or updating a PR, every change must pass the repository's verification checks (and GitHub Actions CI on `ubuntu-latest`):
