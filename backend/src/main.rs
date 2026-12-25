@@ -342,13 +342,57 @@ mod tests {
         assert_eq!(newest["path"], "//game/main/...");
         assert!(newest["description"].as_str().unwrap().contains('\n'));
 
-        // Pending changelists surface with `status: new` and a null time.
+        // Numbered pending changelists surface with real `status: pending`
+        // plus a creation time and change type, matching `p4 -ztag changes -l`.
         let pending = changes
             .iter()
-            .find(|change| change["status"] == "new")
+            .find(|change| change["status"] == "pending")
             .expect("pending changelist");
-        assert!(pending["time"].is_null());
-        assert!(pending["changeType"].is_null());
+        assert!(pending["time"].is_number());
+        assert_eq!(pending["changeType"], "public");
+    }
+
+    #[tokio::test]
+    async fn changes_endpoint_rejects_zero_limit_and_caps_oversized_limits() {
+        let zero = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/changes?limit=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zero.status(), StatusCode::BAD_REQUEST);
+
+        let capped = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/changes?limit=1000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(capped.status(), StatusCode::OK);
+        let body = to_bytes(capped.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        // limit is capped at MAX_CHANGES_LIMIT (200); the mock has 8 entries.
+        assert_eq!(json.as_array().unwrap().len(), 8);
+    }
+
+    #[tokio::test]
+    async fn changes_endpoint_rejects_invalid_depot_filter() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/changes?depot=game%23have")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -417,5 +461,36 @@ mod tests {
             .iter()
             .all(|change| change["path"].as_str().unwrap().starts_with("//game/")));
         assert!(text.contains("alice"));
+    }
+
+    #[tokio::test]
+    async fn mcp_p4_list_changes_tool_validates_limit() {
+        // `limit: 0`, negative, and non-integer values must fail with
+        // -32602 instead of reaching `p4 changes -m`.
+        for limit in [json!(0), json!(-1), json!("10")] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "p4_list_changes",
+                            "arguments": { "limit": limit }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            let body_json: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body_json["error"]["code"], -32602, "limit {limit:?}");
+            assert!(body_json["result"].is_null());
+        }
     }
 }

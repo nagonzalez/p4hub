@@ -5,7 +5,7 @@ import { changeMatchesQuery, formatTimestamp } from './utils';
 
 const LIMIT_OPTIONS = [10, 25, 50, 100, 200];
 
-/** Badge tone for a changelist status (`submitted`, `new`, ...). */
+/** Badge tone for a changelist status (`submitted`, `pending`, ...). */
 const STATUS_BADGE: Record<string, string> = {
   submitted:
     'bg-emerald-500/10 text-emerald-700 ring-1 ring-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300',

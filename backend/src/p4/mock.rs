@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 
 use super::{
-    normalize_depot_filter, summarize_servers, Changelist, Depot, HealthStatus, P4Client, P4Error,
-    ServerNode, ServerRole, Stream, TopologySnapshot,
+    normalize_depot_filter, summarize_servers, validate_depot_name, Changelist, Depot,
+    HealthStatus, P4Client, P4Error, ServerNode, ServerRole, Stream, TopologySnapshot,
 };
 
 /// Realistic multi-site enterprise Helix Core mock dataset with multiple commit
@@ -163,7 +163,9 @@ fn mock_streams() -> Vec<Stream> {
 }
 
 /// Recent changelists (newest first) mixing submitted and pending changes
-/// across every mock depot, mirroring `p4 -ztag changes -l` field semantics.
+/// across every mock depot, mirroring `p4 -ztag changes -l` field semantics:
+/// numbered pending changelists report `status pending` with a creation `time`
+/// and `changeType` (real `p4 changes` never reports `status new`).
 fn mock_changes() -> Vec<Changelist> {
     vec![
         Changelist {
@@ -199,11 +201,11 @@ fn mock_changes() -> Vec<Changelist> {
         },
         Changelist {
             change: 48_228,
-            time: None,
+            time: Some(1_739_900_000),
             user: "alice".into(),
             client: "alice_game_ws".into(),
-            status: "new".into(),
-            change_type: None,
+            status: "pending".into(),
+            change_type: Some("public".into()),
             path: Some("//game/dev/...".into()),
             description: "WIP: streaming landscape grass culling.".into(),
         },
@@ -229,11 +231,11 @@ fn mock_changes() -> Vec<Changelist> {
         },
         Changelist {
             change: 48_225,
-            time: None,
+            time: Some(1_739_800_000),
             user: "bob".into(),
             client: "bob_engine_ws".into(),
-            status: "new".into(),
-            change_type: None,
+            status: "pending".into(),
+            change_type: Some("public".into()),
             path: Some("//engine/dev/...".into()),
             description: "Spike: multithreaded texture decompression.".into(),
         },
@@ -276,15 +278,25 @@ impl P4Client for MockP4Client {
         limit: usize,
         depot: Option<&str>,
     ) -> Result<Vec<Changelist>, P4Error> {
-        let filter = depot.map(normalize_depot_filter);
+        if limit == 0 {
+            return Err(P4Error::InvalidInput(
+                "changelist limit must be at least 1".to_string(),
+            ));
+        }
+        let filter = match depot {
+            Some(raw) => validate_depot_name(raw)?,
+            None => String::new(),
+        };
         Ok(mock_changes()
             .into_iter()
-            .filter(|change| match &filter {
-                Some(depot) => change
+            .filter(|change| {
+                if filter.is_empty() {
+                    return true;
+                }
+                change
                     .path
                     .as_deref()
-                    .is_some_and(|path| path.starts_with(&format!("//{depot}/"))),
-                None => true,
+                    .is_some_and(|path| path.starts_with(&format!("//{filter}/")))
             })
             .take(limit)
             .collect())

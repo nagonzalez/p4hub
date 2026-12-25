@@ -90,7 +90,7 @@ export interface Changelist {
   time: number | null;
   user: string;
   client: string;
-  /** Raw status as reported by p4 (`submitted`, `new`, ...). */
+  /** Raw status as reported by `p4 changes` (`submitted`, `pending`, ...). */
   status: string;
   /** Change type as reported by p4 (`public`, `restricted`, ...). */
   changeType: string | null;
