@@ -1,0 +1,221 @@
+# p4hub MCP Guide
+
+This guide documents `p4hub`'s Model Context Protocol (MCP) surface: the JSON-RPC 2.0 endpoint, the read-only tools it exposes, example requests, and client setup notes.
+
+- **Endpoint:** `POST /mcp`
+- **Protocol version:** `2024-11-05`
+- **Transport:** HTTP POST with a JSON body (Content-Type: `application/json`)
+- **Server name reported to clients:** `p4hub`
+
+By default the service listens on `http://localhost:3001`, so the MCP endpoint is typically `http://localhost:3001/mcp`. Override the port with the `P4HUB_PORT` environment variable.
+
+## Error model
+
+All responses are JSON-RPC 2.0 envelopes. On failure, `error` is populated with a numeric `code` and a human-readable `message`:
+
+| Code | Meaning |
+| --- | --- |
+| `-32600` | Invalid JSON-RPC version (request `jsonrpc` field is not `"2.0"`) |
+| `-32601` | Unsupported method or unknown tool name |
+| `-32000` | Backend error (e.g. the `p4` CLI execution failed) |
+
+## Methods
+
+### `initialize`
+
+MCP handshake. Returns protocol version, capabilities, and server info.
+
+```json
+{
+  "protocolVersion": "2024-11-05",
+  "capabilities": { "tools": {} },
+  "serverInfo": { "name": "p4hub", "version": "<package version>" }
+}
+```
+
+### `tools/list`
+
+Returns the full tool manifest with JSON input schemas. See the tools section below for the list of tools.
+
+### `tools/call`
+
+Invokes a tool. Parameters follow the standard MCP shape:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": { "name": "<tool name>", "arguments": { } }
+}
+```
+
+Tool results are returned as MCP content blocks: `result.content` is an array with a single `{ "type": "text", "text": "..." }` entry, where `text` is a pretty-printed JSON payload.
+
+## Tools
+
+All p4hub tools are **read-only**; they never mutate Perforce state.
+
+### `p4_get_health`
+
+Return p4hub server health and the active Perforce provider metadata.
+
+- **Input schema:** no properties (`additionalProperties: false`)
+- **Output:** JSON object with `status` (always `"ok"` when p4hub is serving), `version`, and `provider` (`"mock"` or `"cli"`).
+
+### `p4_get_topology`
+
+Return the Perforce commit/edge/replica topology snapshot with replication lag, load, and health metrics, grouped by commit server for multi-commit environments.
+
+- **Input schema:** no properties (`additionalProperties: false`)
+- **Output:** JSON object containing:
+  - `provider` — active Perforce provider name (`"mock"` or `"cli"`).
+  - `summary` — aggregate metrics (`totalServers`, `commitServerCount`, `healthyServers`, `degradedServers`, `offlineServers`, `totalActiveUsers`, `totalActiveCommands`, `maxReplicationLagMs`).
+  - `servers` — flat list of all server nodes.
+  - `groups` — one entry per commit server, each with the `commitServer` node, its `members` (edge/forwarding/build replicas), and `memberCount`.
+  - Each `ServerNode` includes `id`, `name`, `role` (`commit-server` | `edge-server` | `forwarding-replica` | `build-replica`), `region`, `address`, `version`, `status` (`healthy` | `degraded` | `offline`), `parentId`, `replicationLagMs`, `activeUsers`, `activeCommands`, `uptimeSeconds`, `cpuPercent`, and `memoryPercent`.
+
+### `p4_list_depots`
+
+List all Perforce depots with their type, mapping, description, and stream depth.
+
+- **Input schema:** no properties (`additionalProperties: false`)
+- **Output:** JSON array of depots, each with `name` (e.g. `//game`), `depotType`, `map`, `description`, and `streamDepth` (stream-type depots only; `null` otherwise).
+
+### `p4_list_streams`
+
+List Perforce streams, optionally filtered to a single depot.
+
+- **Input schema:**
+
+  | Argument | Type | Required | Description |
+  | --- | --- | --- | --- |
+  | `depot` | string | no | Optional depot name (e.g. `"game"` or `"//game"`) to limit streams to that depot. |
+
+- **Output:** JSON array of streams, each with `stream` (e.g. `//game/main`), `name`, `depot`, `streamType`, `parent` (`null` for root streams), `owner`, and `description`.
+
+## Example `curl` requests
+
+Replace `localhost:3001` with your p4hub host/port if different.
+
+### Initialize
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {}
+  }'
+```
+
+### List tools
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "tools/list",
+    "params": {}
+  }'
+```
+
+### Call `p4_get_health`
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "tools/call",
+    "params": { "name": "p4_get_health", "arguments": {} }
+  }'
+```
+
+### Call `p4_get_topology`
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 4,
+    "method": "tools/call",
+    "params": { "name": "p4_get_topology", "arguments": {} }
+  }'
+```
+
+### Call `p4_list_depots`
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 5,
+    "method": "tools/call",
+    "params": { "name": "p4_list_depots", "arguments": {} }
+  }'
+```
+
+### Call `p4_list_streams` (all streams)
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 6,
+    "method": "tools/call",
+    "params": { "name": "p4_list_streams", "arguments": {} }
+  }'
+```
+
+### Call `p4_list_streams` (filtered by depot)
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 7,
+    "method": "tools/call",
+    "params": { "name": "p4_list_streams", "arguments": { "depot": "game" } }
+  }'
+```
+
+## Client setup notes
+
+### Pointing an MCP client at p4hub
+
+The endpoint is a plain HTTP JSON-RPC route (`POST /mcp`) — not a stdio transport. Configure MCP clients that support remote HTTP servers with:
+
+- **URL:** `http://<p4hub-host>:3001/mcp`
+- **Transport:** streamable HTTP / JSON-RPC over HTTP POST
+- **Auth:** none by default; put p4hub behind your LAN/VPC boundaries or a reverse proxy that adds authentication if needed.
+
+Example client configuration (generic MCP JSON config):
+
+```json
+{
+  "mcpServers": {
+    "p4hub": {
+      "url": "http://localhost:3001/mcp"
+    }
+  }
+}
+```
+
+For clients that expect a stdio-to-HTTP bridge, wrap the endpoint with a local proxy such as `mcp-proxy` (e.g. `mcp-proxy --port 8100 http://localhost:3001/mcp`) and register that instead.
+
+### Behavior notes
+
+- **Provider selection:** MCP tools read through the same `P4Client` as the REST API. Set `P4HUB_PROVIDER=mock` (default) for a realistic fixture-based provider, or `P4HUB_PROVIDER=cli` to run the official `p4 -ztag` CLI against a live Helix Core server (`P4PORT`, `P4USER`, etc.).
+- **CORS:** the server applies a permissive CORS layer; restrict exposure at the network/proxy layer in production.
+- **Notifications:** requests without an `id` are still answered with `"id": null`; only request/response calls are supported (no server-initiated notifications).
+- **Read-only guarantee:** no tool performs write operations against Perforce; submit, change, and revision mutations are not exposed via MCP.
