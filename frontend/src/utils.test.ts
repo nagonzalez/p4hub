@@ -9,9 +9,10 @@ import {
   formatTimestamp,
   formatUptime,
   streamKind,
+  triggerMatchesQuery,
   uniqueCommitServers,
 } from './utils';
-import type { Changelist, Stream } from './types';
+import type { Changelist, Stream, Trigger } from './types';
 
 describe('formatters', () => {
   it('formats uptime across minutes, hours, and days', () => {
@@ -131,6 +132,56 @@ describe('changeMatchesQuery', () => {
     const sparse = change({ path: null, changeType: null, description: '' });
     expect(changeMatchesQuery(sparse, '48231')).toBe(true);
     expect(changeMatchesQuery(sparse, '//game')).toBe(false);
+  });
+});
+
+describe('triggerMatchesQuery', () => {
+  const trigger = (overrides: Partial<Trigger> = {}): Trigger => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    name: 'change-submit-notify',
+    triggerType: 'change_submit',
+    user: 'buildmaster',
+    application: '/usr/local/bin/submit-notify',
+    options: '-a %a -g %g -p %p',
+    event: 'change_submit',
+    where: '//game/...',
+    remarks: 'Notify the release team on every submit.',
+    ...overrides,
+  });
+
+  it('matches every trigger when the query is empty or blank', () => {
+    expect(triggerMatchesQuery(trigger(), '')).toBe(true);
+    expect(triggerMatchesQuery(trigger(), '   ')).toBe(true);
+  });
+
+  it('matches name, type, user, application, options, event, where, and remarks case-insensitively', () => {
+    const entry = trigger();
+    expect(triggerMatchesQuery(entry, 'CHANGE-SUBMIT-NOTIFY')).toBe(true);
+    expect(triggerMatchesQuery(entry, 'change_submit')).toBe(true);
+    expect(triggerMatchesQuery(entry, 'BUILDMASTER')).toBe(true);
+    expect(triggerMatchesQuery(entry, 'submit-notify')).toBe(true);
+    expect(triggerMatchesQuery(entry, '%g')).toBe(true);
+    expect(triggerMatchesQuery(entry, '//game/')).toBe(true);
+    expect(triggerMatchesQuery(entry, 'release team')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(triggerMatchesQuery(trigger(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates triggers with missing optional fields', () => {
+    const sparse = trigger({
+      user: null,
+      application: null,
+      options: null,
+      event: null,
+      where: null,
+      remarks: null,
+    });
+    expect(triggerMatchesQuery(sparse, 'change-submit')).toBe(true);
+    expect(triggerMatchesQuery(sparse, 'buildmaster')).toBe(false);
   });
 });
 

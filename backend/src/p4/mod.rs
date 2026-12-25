@@ -227,6 +227,43 @@ pub struct Changelist {
     pub description: String,
 }
 
+/// A read-only entry of the Perforce triggers table, as reported by
+/// `p4 -ztag triggers -o`.
+///
+/// Mirrors the complete official trigger spec field set (name, type, user,
+/// application, options, event, where, remarks) including the optional
+/// fields that only appear for some triggers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Trigger {
+    /// Identifier of the commit server this trigger was read from
+    /// (`ServerID`).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this trigger's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server this trigger was read from.
+    pub server_id: String,
+    /// Trigger name reported by `p4 -ztag triggers -o`.
+    pub name: String,
+    /// Trigger type (e.g. `change_submit`, `form_modify`, `rmtigger`,
+    /// `spec_form`) reported by the `type` field.
+    pub trigger_type: String,
+    /// Optional user restriction reported by the `user` field.
+    pub user: Option<String>,
+    /// Optional program path invoked by the trigger (`application` field).
+    pub application: Option<String>,
+    /// Optional arguments/options passed to the program (`options` field).
+    pub options: Option<String>,
+    /// Optional Perforce event the trigger fires on (`event` field).
+    pub event: Option<String>,
+    /// Optional file/path scope the trigger applies to (`where` field).
+    pub r#where: Option<String>,
+    /// Optional multiline remarks (`remarks` field), made multiline-safe by
+    /// the holistic `parse_ztag` parser.
+    pub remarks: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -476,6 +513,16 @@ pub trait P4Client: Send + Sync {
         depot: Option<&str>,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<Changelist>, P4Error>;
+    /// Lists the read-only triggers table (`p4 -ztag triggers -o`) across
+    /// every configured commit server, optionally filtered to a set of
+    /// commit servers.
+    ///
+    /// Strictly read-only: implementations must never invoke mutating or
+    /// interactive `p4` flags.
+    async fn list_triggers(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Trigger>, P4Error>;
 }
 
 /// Normalizes and de-duplicates an optional commit server filter.

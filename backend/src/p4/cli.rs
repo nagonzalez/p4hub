@@ -4,7 +4,7 @@ use tokio::process::Command;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     stamp_commit_groups, summarize_servers, validate_depot_name, Changelist, Depot, HealthStatus,
-    P4Client, P4Error, ServerNode, ServerRole, Stream, TopologySnapshot,
+    P4Client, P4Error, ServerNode, ServerRole, Stream, TopologySnapshot, Trigger,
 };
 use async_trait::async_trait;
 
@@ -717,6 +717,36 @@ pub fn changelist_from_record(record: &HashMap<String, String>) -> Option<Change
     })
 }
 
+/// Maps one `p4 -ztag triggers -o` record onto a typed [`Trigger`],
+/// preserving every field of the official trigger spec. Mirrors the
+/// multi-alias field handling used by [`depot_from_record`]: the trigger name
+/// may arrive as `Trigger` or `name`, the type as `Type` or `type`, and every
+/// remaining trigger spec field is optional (only reported when it carries a
+/// value, e.g. `user` or `remarks`). Records without a trigger name are
+/// skipped. [`Trigger::commit_server`] is stamped by the multi-commit fan-out
+/// in [`P4Client::list_triggers`](super::P4Client::list_triggers).
+pub fn trigger_from_record(record: &HashMap<String, String>) -> Option<Trigger> {
+    let name = ztag_field(record, &["Trigger", "trigger", "name", "Name"])?;
+    if name.is_empty() {
+        return None;
+    }
+    Some(Trigger {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        name: name.to_string(),
+        trigger_type: ztag_field(record, &["Type", "type"])
+            .unwrap_or_default()
+            .to_string(),
+        user: ztag_field(record, &["User", "user"]).map(str::to_string),
+        application: ztag_field(record, &["Application", "application"]).map(str::to_string),
+        options: ztag_field(record, &["Options", "options"]).map(str::to_string),
+        event: ztag_field(record, &["Event", "event"]).map(str::to_string),
+        r#where: ztag_field(record, &["Where", "where"]).map(str::to_string),
+        remarks: ztag_field(record, &["Remarks", "remarks"]).map(str::to_string),
+    })
+}
+
 /// True when `version` carries a real server version rather than the
 /// `"unknown"` placeholder (or an empty value) reported before a
 /// `p4 -ztag info` enrichment ran.
@@ -908,6 +938,77 @@ impl P4Client for CliP4Client {
         changes.truncate(limit);
         Ok(changes)
     }
+
+    async fn list_triggers(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Trigger>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected = Self::selected_targets(&targets, commit_servers);
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each server sequentially. Completion order is
+        // arbitrary, so results are re-assembled in selection order to keep
+        // the merged trigger list deterministic.
+        let mut probes = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            // Own the target so each spawned probe is independent.
+            let target = target.clone();
+            probes.spawn(async move {
+                // Strictly read-only: `triggers -o` never mutates or prompts.
+                // `triggers` can require super/admin privileges on some commit
+                // servers, so a per-server failure is returned for the caller
+                // to skip gracefully instead of failing the whole request.
+                let result = client
+                    .run_ztag(target.port.as_deref(), &["triggers", "-o"])
+                    .await;
+                (index, target, result)
+            });
+        }
+
+        let mut ordered: Vec<(
+            usize,
+            CommitServerTarget,
+            Result<Vec<HashMap<String, String>>, P4Error>,
+        )> = Vec::with_capacity(probes.len());
+        while let Some(probed) = probes.join_next().await {
+            ordered.push(probed.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 triggers probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut triggers = Vec::new();
+        let mut seen = HashSet::new();
+        for (_, target, result) in ordered {
+            let records = match result {
+                Ok(records) => records,
+                Err(err) => {
+                    tracing::warn!(
+                        commit_server = %target.id,
+                        %err,
+                        "p4 -ztag triggers -o failed on one commit server; skipping it so the remaining commit servers still report their triggers"
+                    );
+                    continue;
+                }
+            };
+            for record in &records {
+                let Some(mut trigger) = trigger_from_record(record) else {
+                    continue;
+                };
+                trigger.commit_server.clone_from(&target.id);
+                trigger.commit_group.clone_from(&target.commit_group);
+                trigger.server_id.clone_from(&target.id);
+                // One server can report a trigger name only once; other commit
+                // servers legitimately report the same name.
+                if seen.insert((target.id.clone(), trigger.name.clone())) {
+                    triggers.push(trigger);
+                }
+            }
+        }
+        Ok(triggers)
+    }
 }
 
 #[cfg(test)]
@@ -915,7 +1016,7 @@ mod tests {
     use super::{
         changelist_from_record, depot_from_record, node_from_info, parse_ztag,
         server_node_from_record, server_role_from_service_token, server_role_from_services,
-        server_role_from_type, stream_from_record, HealthStatus, ServerRole,
+        server_role_from_type, stream_from_record, trigger_from_record, HealthStatus, ServerRole,
     };
     use crate::p4::{group_by_commit_server, summarize_servers};
     use std::collections::HashMap;
@@ -1015,6 +1116,77 @@ mod tests {
         assert_eq!(dev.stream, "//game/dev");
         assert_eq!(dev.stream_type, "development");
         assert_eq!(dev.parent.as_deref(), Some("//game/main"));
+    }
+
+    /// Verbatim-shaped `p4 -ztag triggers -o` reference output from a real
+    /// p4d server. The second record's multiline `remarks` contains a blank
+    /// line and continuation text before the next record starts, and the
+    /// trailing record has no trigger name.
+    const TRIGGERS_FIXTURE: &str = "\
+... Trigger change-submit-notify
+... Type change_submit
+... Application /usr/local/bin/submit-notify
+... Options -a %a -g %g -p %p
+... Event change_submit
+... Where //depot/...
+... Remarks Notify the release team on every submit.
+
+... Trigger pre-publish-validate
+... type change_contents
+... user admin
+... application /opt/scripts/validate.sh
+... options
+... event change_contents
+... where //game/...
+... remarks Line one of the remarks.
+
+Line three after the blank line.
+
+... remarks
+";
+
+    #[test]
+    fn parses_ztag_trigger_records_with_full_and_optional_fields() {
+        let records = parse_ztag(TRIGGERS_FIXTURE);
+        assert_eq!(
+            records.len(),
+            3,
+            "blank lines inside multiline remarks must not split trigger records"
+        );
+
+        // Fully populated record (capitalized -ztag keys).
+        let notify = trigger_from_record(&records[0]).expect("notify trigger");
+        assert_eq!(notify.name, "change-submit-notify");
+        assert_eq!(notify.trigger_type, "change_submit");
+        assert_eq!(notify.user, None);
+        assert_eq!(
+            notify.application.as_deref(),
+            Some("/usr/local/bin/submit-notify")
+        );
+        assert_eq!(notify.options.as_deref(), Some("-a %a -g %g -p %p"));
+        assert_eq!(notify.event.as_deref(), Some("change_submit"));
+        assert_eq!(notify.r#where.as_deref(), Some("//depot/..."));
+        assert_eq!(
+            notify.remarks.as_deref(),
+            Some("Notify the release team on every submit.")
+        );
+
+        // Record with lowercase -ztag keys and an empty `options` value.
+        let validate = trigger_from_record(&records[1]).expect("validate trigger");
+        assert_eq!(validate.name, "pre-publish-validate");
+        assert_eq!(validate.trigger_type, "change_contents");
+        assert_eq!(validate.user.as_deref(), Some("admin"));
+        assert_eq!(
+            validate.options, None,
+            "empty -ztag values must map to None"
+        );
+        assert_eq!(
+            validate.remarks.as_deref(),
+            Some("Line one of the remarks.\n\nLine three after the blank line.")
+        );
+
+        // A record without a trigger name is skipped.
+        assert!(trigger_from_record(&records[2]).is_none());
     }
 
     /// Exact `p4 -ztag depots` reference output from a real p4d 2026.2 server.
@@ -2798,6 +2970,126 @@ esac"#,
                 .await
                 .expect("server name filter");
             assert_eq!(depot_names(&depots), vec!["//game"]);
+        }
+
+        /// Verifies `list_triggers` shells out to the strictly read-only
+        /// `p4 -ztag triggers -o`, parses the trigger records, and attributes
+        /// each trigger to the `ServerID` of the connection it came from.
+        #[tokio::test]
+        async fn list_triggers_runs_read_only_ztag_triggers_o() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let args_file = std::env::temp_dir().join("p4hub-fake-p4-triggers-args.txt");
+            let _ = std::fs::remove_file(&args_file);
+            // Quoted so temp paths with spaces cannot break the shell command.
+            let args_path = args_file.to_string_lossy();
+            let binary = write_fake_p4(
+                "triggers-args",
+                &format!(
+                    r#"case "$*" in
+*triggers*) printf '%s\n' "$*" >> '{args_path}'
+  printf '%s\n' \
+    '... Trigger change-submit-notify' \
+    '... Type change_submit' \
+    '... Application /usr/local/bin/submit-notify' \
+    '... Options -a %a -g %g -p %p' \
+    '... Event change_submit' \
+    '... Where //depot/...' \
+    '... Remarks Notify the team.' \
+    '' \
+    '... Trigger pre-publish-validate' \
+    '... type change_contents' \
+    '... user admin' \
+    '... where //game/...' ;;
+*info*) printf '%s\n' '... serverID commit-primary' ;;
+esac"#
+                ),
+            );
+            let client = client_with(binary);
+
+            let triggers = client.list_triggers(None).await.expect("triggers");
+            assert_eq!(triggers.len(), 2);
+            // A single (implicit) connection is attributed to its ServerID.
+            assert_eq!(triggers[0].commit_server, "commit-primary");
+            assert_eq!(triggers[0].commit_group, "commit-primary");
+            assert_eq!(triggers[0].server_id, "commit-primary");
+            assert_eq!(triggers[0].name, "change-submit-notify");
+            assert_eq!(triggers[0].trigger_type, "change_submit");
+            assert_eq!(triggers[0].remarks.as_deref(), Some("Notify the team."));
+            assert_eq!(triggers[1].name, "pre-publish-validate");
+            assert_eq!(triggers[1].user.as_deref(), Some("admin"));
+            assert_eq!(triggers[1].options, None);
+
+            let args = std::fs::read_to_string(&args_file).expect("read captured args");
+            // Exactly one `triggers` invocation with the read-only `-o` flag.
+            assert_eq!(args.trim(), "-ztag triggers -o");
+
+            let _ = std::fs::remove_file(&args_file);
+        }
+
+        /// `p4` stub modelling a two-commit-server deployment where every
+        /// connection reports its own `ServerID` and trigger table, except
+        /// commit-b which rejects the privileged `triggers` command.
+        fn write_multi_commit_triggers_p4(name: &str) -> String {
+            write_fake_p4(
+                name,
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s
+' '... serverID commit-a' ;;
+  *) printf '%s
+' '... serverID commit-b' ;;
+  esac
+  ;;
+*triggers*)
+  case "$*" in
+  *p4a*) printf '%s
+'     '... Trigger change-submit-notify' '... Type change_submit' '... Application /usr/local/bin/notify' '... Where //game/...' ;;
+  *) echo 'User admin does not have permission for that command.' >&2
+      exit 1 ;;
+  esac
+  ;;
+esac"#,
+            )
+        }
+
+        /// Triggers fan out across every configured commit server; a commit
+        /// server that rejects the (super/admin-only) `triggers -o` command is
+        /// skipped gracefully instead of failing the whole request, and
+        /// `commitServer` filters narrow the fan-out.
+        #[tokio::test]
+        async fn list_triggers_fans_out_and_skips_permission_denied_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client =
+                multi_commit_client(write_multi_commit_triggers_p4("multi-commit-triggers"));
+
+            // commit-b rejects `triggers -o`; commit-a still reports.
+            let triggers = client.list_triggers(None).await.expect("triggers");
+            let attributed: Vec<(&str, &str)> = triggers
+                .iter()
+                .map(|trigger| (trigger.name.as_str(), trigger.commit_server.as_str()))
+                .collect();
+            assert_eq!(attributed, vec![("change-submit-notify", "commit-a")]);
+
+            // The commitServer filter still applies on top of the fan-out.
+            assert!(client
+                .list_triggers(Some(&filters("commit-a")))
+                .await
+                .expect("filtered triggers")
+                .iter()
+                .all(|trigger| trigger.commit_server == "commit-a"));
+            // Filtering to the failing server yields an empty list, not an error.
+            assert!(client
+                .list_triggers(Some(&filters("commit-b")))
+                .await
+                .expect("permission-denied server")
+                .is_empty());
+            // An empty filter list matches no commit server at all.
+            assert!(client
+                .list_triggers(Some(&[]))
+                .await
+                .expect("no matching commit server")
+                .is_empty());
         }
     }
 }

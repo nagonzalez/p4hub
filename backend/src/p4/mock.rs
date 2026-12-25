@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     summarize_servers, validate_depot_name, Changelist, Depot, HealthStatus, P4Client, P4Error,
-    ServerNode, ServerRole, Stream, TopologySnapshot,
+    ServerNode, ServerRole, Stream, TopologySnapshot, Trigger,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -398,6 +398,83 @@ fn mock_changes() -> Vec<Changelist> {
     ]
 }
 
+/// Realistic triggers table fixtures for both mock commit servers, shaped
+/// like real `p4 -ztag triggers -o` output: a mix of fully populated triggers
+/// and triggers with missing/optional spec fields.
+fn mock_triggers() -> Vec<Trigger> {
+    vec![
+        Trigger {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            name: "change-submit-notify".into(),
+            trigger_type: "change_submit".into(),
+            user: None,
+            application: Some("/usr/local/bin/submit-notify".into()),
+            options: Some("-a %a -g %g -p %p".into()),
+            event: Some("change_submit".into()),
+            r#where: Some("//game/...".into()),
+            remarks: Some("Notify the release team on every US-west submit.".into()),
+        },
+        Trigger {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            name: "pre-publish-validate".into(),
+            trigger_type: "change_contents".into(),
+            user: Some("buildmaster".into()),
+            application: Some("//engine/tools/validate.sh".into()),
+            options: None,
+            event: Some("change_contents".into()),
+            r#where: Some("//engine/...".into()),
+            remarks: Some("Block engine submits that fail path validation.".into()),
+        },
+        Trigger {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            name: "form-modify-guard".into(),
+            trigger_type: "form_modify".into(),
+            user: None,
+            application: None,
+            options: None,
+            event: None,
+            r#where: Some("*".into()),
+            remarks: None,
+        },
+        Trigger {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            name: "change-submit-audit".into(),
+            trigger_type: "change_submit".into(),
+            user: Some("audit".into()),
+            application: Some("/opt/p4/audit-submit".into()),
+            options: Some("-q %a %d".into()),
+            event: Some("change_submit".into()),
+            r#where: Some(
+                "//tools/...
+//spec/..."
+                    .into(),
+            ),
+            remarks: Some("Log EU submits to the compliance archive.".into()),
+        },
+        Trigger {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            name: "spec-form-check".into(),
+            trigger_type: "spec_form".into(),
+            user: None,
+            application: Some("//spec/tools/check-form".into()),
+            options: Some("-s %s".into()),
+            event: Some("spec_form".into()),
+            r#where: Some("//spec/...".into()),
+            remarks: None,
+        },
+    ]
+}
+
 #[async_trait]
 impl P4Client for MockP4Client {
     fn provider_name(&self) -> &'static str {
@@ -460,6 +537,16 @@ impl P4Client for MockP4Client {
         sort_changelists_newest_first(&mut changes);
         changes.truncate(limit);
         Ok(changes)
+    }
+
+    async fn list_triggers(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Trigger>, P4Error> {
+        Ok(mock_triggers()
+            .into_iter()
+            .filter(|trigger| mock_commit_server_matches(&trigger.commit_server, commit_servers))
+            .collect())
     }
 
     async fn get_topology(&self) -> Result<TopologySnapshot, P4Error> {
@@ -832,5 +919,80 @@ mod tests {
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].change, 48_231);
         assert_eq!(limited[0].commit_server, COMMIT_US_WEST);
+    }
+
+    /// Every mock trigger is attributed to one of the two mock commit
+    /// servers with the composite `(commitGroup, serverId)` identity, and the
+    /// fixtures cover both fully populated and sparse trigger specs.
+    #[tokio::test]
+    async fn mock_triggers_are_attributed_and_realistic() {
+        let client = MockP4Client;
+        let triggers = client.list_triggers(None).await.expect("triggers");
+        assert_eq!(triggers.len(), 5);
+        for trigger in &triggers {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == trigger.commit_server),
+                "unattributed trigger {}",
+                trigger.name
+            );
+            assert_eq!(trigger.commit_group, trigger.commit_server);
+            assert_eq!(trigger.server_id, trigger.commit_server);
+            assert!(!trigger.trigger_type.is_empty());
+        }
+        let us_west: Vec<&str> = triggers
+            .iter()
+            .filter(|trigger| trigger.commit_server == COMMIT_US_WEST)
+            .map(|trigger| trigger.name.as_str())
+            .collect();
+        assert_eq!(
+            us_west,
+            vec![
+                "change-submit-notify",
+                "pre-publish-validate",
+                "form-modify-guard"
+            ]
+        );
+        // Sparse fixture: `form-modify-guard` carries only the required fields.
+        let sparse = triggers
+            .iter()
+            .find(|trigger| trigger.name == "form-modify-guard")
+            .expect("sparse trigger");
+        assert_eq!(sparse.user, None);
+        assert_eq!(sparse.application, None);
+        assert_eq!(sparse.options, None);
+        assert_eq!(sparse.event, None);
+        assert_eq!(sparse.remarks, None);
+    }
+
+    /// `commitServer` filters accept either the server `ServerID` or its `p4`
+    /// server name when narrowing the mock triggers table.
+    #[tokio::test]
+    async fn commit_server_filters_narrow_mock_triggers() {
+        let client = MockP4Client;
+
+        let triggers = client
+            .list_triggers(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("triggers");
+        let names: Vec<&str> = triggers
+            .iter()
+            .map(|trigger| trigger.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["change-submit-audit", "spec-form-check"]);
+        assert!(triggers
+            .iter()
+            .all(|trigger| trigger.commit_server == COMMIT_EU_CENTRAL));
+
+        // `None` means "no filter"; an empty filter list matches nothing, and
+        // an unknown server matches nothing either.
+        assert_eq!(client.list_triggers(None).await.unwrap().len(), 5);
+        assert_eq!(client.list_triggers(Some(&[])).await.unwrap().len(), 0);
+        assert!(client
+            .list_triggers(filters(Some("commit-ap-south")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
     }
 }

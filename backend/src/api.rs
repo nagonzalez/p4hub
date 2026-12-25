@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
     normalize_commit_server_filters, Changelist, Depot, P4Client, P4Error, Stream,
-    TopologySnapshot,
+    TopologySnapshot, Trigger,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -69,6 +69,7 @@ pub struct CacheTtlResponse {
     pub depots_secs: u64,
     pub streams_secs: u64,
     pub changes_secs: u64,
+    pub triggers_secs: u64,
 }
 
 #[derive(Serialize)]
@@ -90,6 +91,7 @@ fn cache_status(client: &CachedP4Client) -> CacheStatusResponse {
             depots_secs: ttls.depots.as_secs(),
             streams_secs: ttls.streams.as_secs(),
             changes_secs: ttls.changes.as_secs(),
+            triggers_secs: ttls.triggers.as_secs(),
         },
     }
 }
@@ -243,4 +245,21 @@ pub async fn changes(
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })?;
     Ok((cache_headers(outcome, backend), Json(changes)))
+}
+
+pub async fn triggers(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<Trigger>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (triggers, outcome, backend) = state
+        .p4
+        .list_triggers_cached(commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))?;
+    Ok((cache_headers(outcome, backend), Json(triggers)))
 }

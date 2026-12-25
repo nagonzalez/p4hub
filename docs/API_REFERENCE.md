@@ -420,6 +420,63 @@ curl "http://localhost:8080/api/v1/changes?commitServer=commit-eu-central"
 
 ---
 
+## `GET /api/v1/triggers`
+
+Lists the read-only Perforce triggers table (backed by `p4 -ztag triggers -o`,
+never mutating or interactive) across every configured commit server,
+optionally filtered by commit server. Each trigger is attributed to the commit
+server it lives on. Because `triggers` requires super/admin privileges on some
+deployments, a commit server that rejects the command is skipped gracefully:
+the remaining commit servers still report their triggers instead of failing
+the whole request.
+
+**Query parameters**
+
+| Parameter      | Type   | Required | Description                                                              |
+|----------------|--------|----------|--------------------------------------------------------------------------|
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
+
+**Example request**
+
+```bash
+curl http://localhost:8080/api/v1/triggers
+curl "http://localhost:8080/api/v1/triggers?commitServer=commit-eu-central"
+```
+
+**Example response** — `200 OK`
+
+```json
+[
+  {
+    "commitServer": "commit-us-west",
+    "name": "change-submit-notify",
+    "triggerType": "change_submit",
+    "user": null,
+    "application": "/usr/local/bin/submit-notify",
+    "options": "-a %a -g %g -p %p",
+    "event": "change_submit",
+    "where": "//game/...",
+    "remarks": "Notify the release team on every submit."
+  }
+]
+```
+
+`Trigger` fields:
+
+| Field         | Type            | Description                                                        |
+|---------------|-----------------|--------------------------------------------------------------------|
+| `commitServer`| string          | Identifier of the commit server the trigger lives on.               |
+| `name`        | string          | Trigger name.                                                      |
+| `triggerType` | string          | Trigger type (`change_submit`, `change_contents`, `form_modify`, `spec_form`, `rmtigger`, ...). |
+| `user`        | string \| null  | Optional user restriction; `null` when not set.                     |
+| `application` | string \| null  | Optional program path invoked by the trigger.                       |
+| `options`     | string \| null  | Optional arguments/options passed to the program.                   |
+| `event`       | string \| null  | Optional Perforce event the trigger fires on.                       |
+| `where`       | string \| null  | Optional file/path scope the trigger applies to.                    |
+| `remarks`     | string \| null  | Trigger remarks; multiline-safe (embedded blank lines preserved).   |
+
+---
+
 ## Endpoint summary
 
 | Method | Path                 | Description                                  |
@@ -429,3 +486,4 @@ curl "http://localhost:8080/api/v1/changes?commitServer=commit-eu-central"
 | GET    | `/api/v1/depots`     | Depots across all commit servers, with `?commitServer=` filter. |
 | GET    | `/api/v1/streams`    | Streams, with `?depot=` and `?commitServer=` filters. |
 | GET    | `/api/v1/changes`    | Recent changelists, with `?limit=`, `?depot=`, and `?commitServer=` filters. |
+| GET    | `/api/v1/triggers`   | Read-only triggers table, with `?commitServer=` filter. |

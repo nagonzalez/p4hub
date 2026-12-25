@@ -1,4 +1,4 @@
-import type { Changelist, ServerRole, Stream } from './types';
+import type { Changelist, ServerRole, Stream, Trigger } from './types';
 
 export function formatUptime(seconds: number): string {
   if (seconds <= 0) return '0m';
@@ -47,6 +47,23 @@ export function changeMatchesQuery(change: Changelist, query: string): boolean {
     change.client.toLowerCase().includes(needle) ||
     (change.path?.toLowerCase().includes(needle) ?? false) ||
     change.description.toLowerCase().includes(needle)
+  );
+}
+
+/** Case-insensitive trigger search across name, type, user, application, options, event, where, and remarks. */
+export function triggerMatchesQuery(trigger: Trigger, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    trigger.name.toLowerCase().includes(needle) ||
+    trigger.triggerType.toLowerCase().includes(needle) ||
+    (trigger.user?.toLowerCase().includes(needle) ?? false) ||
+    (trigger.application?.toLowerCase().includes(needle) ?? false) ||
+    (trigger.options?.toLowerCase().includes(needle) ?? false) ||
+    (trigger.event?.toLowerCase().includes(needle) ?? false) ||
+    (trigger.where?.toLowerCase().includes(needle) ?? false) ||
+    (trigger.remarks?.toLowerCase().includes(needle) ?? false)
   );
 }
 

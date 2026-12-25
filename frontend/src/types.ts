@@ -143,3 +143,28 @@ export interface Changelist {
   /** Multiline-safe changelist description. */
   description: string;
 }
+
+export interface Trigger {
+  /** Identifier of the commit server this trigger lives on (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this trigger's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server this trigger lives on. */
+  serverId: string;
+  /** Trigger name reported by `p4 -ztag triggers -o`. */
+  name: string;
+  /** Trigger type (e.g. `change_submit`, `form_modify`, `spec_form`). */
+  triggerType: string;
+  /** Optional user restriction reported by the trigger spec. */
+  user: string | null;
+  /** Optional program path invoked by the trigger. */
+  application: string | null;
+  /** Optional arguments/options passed to the program. */
+  options: string | null;
+  /** Optional Perforce event the trigger fires on. */
+  event: string | null;
+  /** Optional file/path scope the trigger applies to. */
+  where: string | null;
+  /** Multiline-safe trigger remarks. */
+  remarks: string | null;
+}
