@@ -675,6 +675,23 @@ mod tests {
         use super::*;
         use crate::p4::{cli::CliP4Client, P4Client};
         use std::os::unix::fs::PermissionsExt;
+        use std::sync::OnceLock;
+
+        /// Lock serializing creation and execution of the fake `p4` scripts.
+        ///
+        /// On Linux, a `fork`/`execve` on one test thread can race with another
+        /// thread writing one of these temp executables: the child briefly
+        /// inherits the open write fd and `execve()` fails with `ETXTBSY`
+        /// (Text file busy). Holding this lock while writing *and* executing a
+        /// fake script guarantees only one thread touches a script at a time.
+        ///
+        /// An async mutex is used (rather than `std::sync::Mutex`) because the
+        /// lock is intentionally held across the `get_topology()` await; a
+        /// tokio guard is `Send` across the await without stalling a worker.
+        fn fake_p4_script_lock() -> &'static tokio::sync::Mutex<()> {
+            static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+            LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+        }
 
         fn write_fake_p4(name: &str, body: &str) -> String {
             let path = std::env::temp_dir().join(format!("p4hub-fake-p4-{name}"));
@@ -697,6 +714,7 @@ mod tests {
 
         #[tokio::test]
         async fn get_topology_uses_p4_servers_when_available() {
+            let _guard = fake_p4_script_lock().lock().await;
             let binary = write_fake_p4(
                 "servers-ok",
                 r#"case "$*" in
@@ -736,6 +754,7 @@ esac"#,
 
         #[tokio::test]
         async fn get_topology_falls_back_to_info_when_servers_is_denied() {
+            let _guard = fake_p4_script_lock().lock().await;
             let binary = write_fake_p4(
                 "servers-denied",
                 r#"case "$*" in
@@ -763,6 +782,7 @@ esac"#,
 
         #[tokio::test]
         async fn get_topology_falls_back_to_info_when_servers_is_empty() {
+            let _guard = fake_p4_script_lock().lock().await;
             let binary = write_fake_p4(
                 "servers-empty",
                 r#"case "$*" in
