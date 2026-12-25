@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::{
-    routing::{get, post},
+    routing::{get, post, put},
     Router,
 };
 use tower_http::{cors::CorsLayer, services::ServeDir, trace::TraceLayer};
@@ -26,6 +26,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
     let mut app = Router::new()
         .route("/api/v1/health", get(api::health))
         .route("/api/v1/topology", get(api::topology))
+        .route("/api/v1/topology/commit-group", put(api::set_commit_group))
         .route("/api/v1/depots", get(api::depots))
         .route("/api/v1/streams", get(api::streams))
         .route("/api/v1/changes", get(api::changes))
@@ -48,7 +49,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
 async fn build_p4_client() -> Arc<CachedP4Client> {
     let inner: Arc<dyn P4Client> = match std::env::var("P4HUB_PROVIDER").as_deref() {
         Ok("cli") => Arc::new(CliP4Client::from_env()),
-        _ => Arc::new(MockP4Client),
+        _ => Arc::new(MockP4Client::default()),
     };
     let backend = CacheBackend::resolve(
         std::env::var("P4HUB_CACHE_BACKEND").ok().as_deref(),
@@ -108,7 +109,7 @@ mod tests {
     fn test_app() -> Router {
         let state = AppState {
             p4: Arc::new(CachedP4Client::new(
-                Arc::new(MockP4Client),
+                Arc::new(MockP4Client::default()),
                 Arc::new(MokaStore::new()),
                 CacheTtls::default(),
             )),
@@ -401,7 +402,7 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 7);
 
         let call_req = Request::builder()
             .method("POST")
@@ -1155,6 +1156,113 @@ mod tests {
                 "{name} must advertise the commitGroup filter"
             );
         }
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool["name"] == "p4_set_commit_group"),
+            "tools/list must advertise p4_set_commit_group"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_commit_group_endpoint_updates_and_invalidates_cache() {
+        let app = test_app();
+
+        // Warm topology cache before relabeling.
+        let warm = get(app.clone(), "/api/v1/topology").await;
+        assert_eq!(warm.status(), StatusCode::OK);
+        assert_eq!(warm.headers().get("x-cache").unwrap(), "MISS");
+
+        let hit = get(app.clone(), "/api/v1/topology").await;
+        assert_eq!(hit.headers().get("x-cache").unwrap(), "HIT");
+
+        // Relabel via PUT /api/v1/topology/commit-group.
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/api/v1/topology/commit-group")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "serverId": "commit-us-west",
+                    "currentCommitGroup": "commit-us-west",
+                    "newCommitGroup": "studio-us-west"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["serverId"], "commit-us-west");
+        assert_eq!(payload["previousCommitGroup"], "commit-us-west");
+        assert_eq!(payload["commitGroup"], "studio-us-west");
+        assert_eq!(payload["property"], "p4hub.commitGroup");
+
+        // Topology cache was invalidated immediately and shows the new label.
+        let after = get(app, "/api/v1/topology").await;
+        assert_eq!(after.headers().get("x-cache").unwrap(), "MISS");
+        let body = to_bytes(after.into_body(), usize::MAX).await.unwrap();
+        let snapshot: Value = serde_json::from_slice(&body).unwrap();
+        let group = snapshot["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["serverId"] == "commit-us-west")
+            .expect("us-west group");
+        assert_eq!(group["commitGroup"], "studio-us-west");
+    }
+
+    #[tokio::test]
+    async fn set_commit_group_endpoint_rejects_invalid_labels() {
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/api/v1/topology/commit-group")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "serverId": "commit-us-west",
+                    "currentCommitGroup": "commit-us-west",
+                    "newCommitGroup": "bad/label"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn mcp_set_commit_group_updates_label() {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_set_commit_group",
+                        "arguments": {
+                            "serverId": "commit-eu-central",
+                            "currentCommitGroup": "commit-eu-central",
+                            "newCommitGroup": "studio-eu"
+                        }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
+        let result: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(result["commitGroup"], "studio-eu");
+        assert_eq!(result["property"], "p4hub.commitGroup");
     }
 
     /// `GET /api/v1/users` exposes every mock user with the complete

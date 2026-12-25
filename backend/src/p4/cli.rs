@@ -3,8 +3,9 @@ use tokio::process::Command;
 
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
-    stamp_commit_groups, summarize_servers, validate_depot_name, Changelist, Depot, HealthStatus,
-    P4Client, P4Error, P4User, ServerNode, ServerRole, Stream, TopologySnapshot,
+    stamp_commit_groups, summarize_servers, validate_commit_group_label, validate_depot_name,
+    Changelist, Depot, HealthStatus, P4Client, P4Error, P4User, ServerNode, ServerRole,
+    SetCommitGroupResult, Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -93,6 +94,76 @@ impl CliP4Client {
         Ok(parse_ztag(&stdout))
     }
 
+    /// Reads the `p4hub.commitGroup` Perforce property on one connection via
+    /// `p4 -ztag property -l -n p4hub.commitGroup`.
+    ///
+    /// Returns `Some((value, sequence))` when a non-empty value is present.
+    /// Any failure (missing permission to read properties, unset property, or
+    /// older server) logs at debug/warn and returns `None` so callers fall back
+    /// cleanly to the commit root's `ServerID`.
+    async fn read_commit_group_property(
+        &self,
+        port: Option<&str>,
+    ) -> Option<(String, Option<String>)> {
+        let records = match self
+            .run_ztag(port, &["property", "-l", "-n", COMMIT_GROUP_PROPERTY])
+            .await
+        {
+            Ok(records) => records,
+            Err(err) => {
+                tracing::debug!(
+                    port = port.unwrap_or("<default>"),
+                    %err,
+                    "p4 -ztag property -l failed; using ServerID as commitGroup"
+                );
+                return None;
+            }
+        };
+        commit_group_from_property_records(&records)
+    }
+
+    /// Writes `p4hub.commitGroup` via `p4 property -a -n p4hub.commitGroup -v
+    /// <value>` (updating `existing_sequence` when present).
+    ///
+    /// Translates Perforce permission errors into [`P4Error::PermissionDenied`]
+    /// so REST callers receive HTTP `403` with guidance explaining that `admin`
+    /// or `super` permission is required.
+    async fn write_commit_group_property(
+        &self,
+        port: Option<&str>,
+        value: &str,
+        existing_sequence: Option<&str>,
+    ) -> Result<(), P4Error> {
+        let mut cmd = Command::new(&self.p4_binary);
+        if let Some(port) = port {
+            cmd.args(["-p", port]);
+        }
+        if let Some(user) = &self.p4_user {
+            cmd.args(["-u", user]);
+        }
+        cmd.args(["property", "-a", "-n", COMMIT_GROUP_PROPERTY, "-v", value]);
+        if let Some(sequence) = existing_sequence.filter(|s| !s.is_empty()) {
+            cmd.args(["-s", sequence]);
+        }
+
+        let output = cmd
+            .output()
+            .await
+            .map_err(|e| P4Error::CommandFailed(e.to_string()))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if is_property_permission_error(&stderr) {
+                return Err(P4Error::PermissionDenied(format!(
+                    "P4USER lacks permission to write p4 property '{COMMIT_GROUP_PROPERTY}'; Perforce 'admin' or 'super' permission is required to persist commitGroup labels ({stderr})"
+                )));
+            }
+            return Err(P4Error::CommandFailed(stderr));
+        }
+
+        Ok(())
+    }
+
     /// Discovers the topology visible from one connection: prefers `p4 -ztag
     /// servers`, falling back to a single-node `p4 -ztag info` view when the
     /// servers list is empty or unavailable (e.g. insufficient permissions).
@@ -110,12 +181,14 @@ impl CliP4Client {
     /// duplicated `ServerID` can never resolve its parent chain through an
     /// identically named node reported by another commit server's port.
     async fn topology_for_port(&self, port: Option<&str>) -> Result<Vec<ServerNode>, P4Error> {
-        // `servers` and `info` are independent probes of the same connection:
-        // fan them out concurrently instead of awaiting them sequentially.
-        let (servers_result, info_result) = tokio::join!(
+        // `servers`, `info`, and the `p4hub.commitGroup` property lookup are
+        // independent probes of the same connection: fan them out concurrently.
+        let (servers_result, info_result, prop_result) = tokio::join!(
             self.run_ztag(port, &["servers"]),
-            self.run_ztag(port, &["info"])
+            self.run_ztag(port, &["info"]),
+            self.read_commit_group_property(port)
         );
+        let commit_group_override = prop_result.map(|(value, _)| value);
 
         let mut nodes = match servers_result {
             Ok(records) => records
@@ -159,7 +232,7 @@ impl CliP4Client {
                 "p4 -ztag servers returned no usable records; falling back to p4 -ztag info"
             );
             match info_record {
-                Some(info) => nodes.push(node_from_info(port, &info)),
+                Some(ref info) => nodes.push(node_from_info(port, info)),
                 // Reuse the first `info` probe's failure instead of re-running
                 // the CLI against a server that already failed; an `info`
                 // probe that succeeded but reported no records is a parse
@@ -167,6 +240,29 @@ impl CliP4Client {
                 None => {
                     return Err(info_failure
                         .unwrap_or_else(|| P4Error::ParseError("empty p4 info output".into())))
+                }
+            }
+        }
+
+        // Apply any persisted `p4hub.commitGroup` property label to this
+        // connection's commit root before stamping so every downstream member
+        // in its tree inherits the operator-chosen label.
+        if let Some(label) = commit_group_override {
+            let root_id = info_record
+                .as_ref()
+                .and_then(|record| ztag_field(record, &["serverID", "ServerID"]))
+                .filter(|s| !s.is_empty());
+            if let Some(root_id) = root_id {
+                for node in &mut nodes {
+                    if node.id == root_id || node.server_id == root_id {
+                        node.commit_group = label.clone();
+                    }
+                }
+            } else {
+                for node in &mut nodes {
+                    if node.parent_id.is_none() && node.role.is_commit_root() {
+                        node.commit_group = label.clone();
+                    }
                 }
             }
         }
@@ -218,7 +314,11 @@ impl CliP4Client {
         &self,
         port: Option<&str>,
     ) -> Result<CommitServerTarget, P4Error> {
-        let records = self.run_ztag(port, &["info"]).await?;
+        let (info_result, prop_result) = tokio::join!(
+            self.run_ztag(port, &["info"]),
+            self.read_commit_group_property(port)
+        );
+        let records = info_result?;
         let info = records.first();
         let id = info
             .and_then(|record| ztag_field(record, &["serverID", "ServerID"]))
@@ -229,11 +329,12 @@ impl CliP4Client {
             .filter(|server_name| !server_name.is_empty())
             .map(String::from);
         let id = id.unwrap_or_else(|| port.unwrap_or("primary").to_string());
+        let commit_group = prop_result
+            .map(|(value, _)| value)
+            .unwrap_or_else(|| id.clone());
         Ok(CommitServerTarget {
             port: port.map(String::from),
-            // A directly configured commit server roots its own commit group:
-            // the group identifier defaults to its `ServerID`.
-            commit_group: id.clone(),
+            commit_group,
             id,
             server_name,
         })
@@ -254,6 +355,7 @@ impl CliP4Client {
                 .iter()
                 .filter(|target| {
                     let identifiers: Vec<&str> = std::iter::once(target.id.as_str())
+                        .chain(std::iter::once(target.commit_group.as_str()))
                         .chain(target.server_name.as_deref())
                         .collect();
                     commit_server_matches(&identifiers, Some(filters))
@@ -336,6 +438,46 @@ pub fn parse_ztag(input: &str) -> Vec<HashMap<String, String>> {
     }
 
     records
+}
+
+/// Extracts the global `p4hub.commitGroup` property value and sequence from
+/// `p4 -ztag property -l -n p4hub.commitGroup` records.
+///
+/// Prefers an unscoped (global) record when multiple records are returned.
+/// Returns `None` when no record carries a non-empty `value`.
+pub fn commit_group_from_property_records(
+    records: &[HashMap<String, String>],
+) -> Option<(String, Option<String>)> {
+    let pick = |record: &HashMap<String, String>| {
+        let value = ztag_field(record, &["value", "Value"])?;
+        let sequence = ztag_field(record, &["sequence", "Sequence"]).map(str::to_string);
+        Some((value.to_string(), sequence))
+    };
+
+    // Prefer a global (unscoped) property over user/group-scoped overrides.
+    for record in records {
+        let is_scoped = ztag_field(record, &["scope", "Scope", "scopeName", "ScopeName"]).is_some();
+        if !is_scoped {
+            if let Some(found) = pick(record) {
+                return Some(found);
+            }
+        }
+    }
+
+    records.iter().find_map(pick)
+}
+
+/// Returns `true` when `p4 property` stderr indicates the configured `P4USER`
+/// lacks `admin`/`super` permission to modify properties.
+pub fn is_property_permission_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("you don't have permission")
+        || lower.contains("permission for this operation")
+        || lower.contains("requires super")
+        || lower.contains("requires admin")
+        || lower.contains("access denied")
+        || lower.contains("must have super")
+        || lower.contains("must have admin")
 }
 
 /// Returns the first non-empty value among the given `-ztag` key spellings.
@@ -1009,17 +1151,145 @@ impl P4Client for CliP4Client {
         }
         Ok(users)
     }
+
+    async fn set_commit_group(
+        &self,
+        server_id: &str,
+        current_commit_group: Option<&str>,
+        new_commit_group: &str,
+    ) -> Result<SetCommitGroupResult, P4Error> {
+        let new_label = validate_commit_group_label(new_commit_group)?;
+        let targets = self.commit_server_targets().await?;
+        let needle = server_id.trim();
+        let current = current_commit_group
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+
+        let target = targets
+            .iter()
+            .find(|target| {
+                target.id.eq_ignore_ascii_case(needle)
+                    || target.commit_group.eq_ignore_ascii_case(needle)
+                    || target
+                        .server_name
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(needle))
+            })
+            .or_else(|| {
+                current.and_then(|label| {
+                    targets.iter().find(|target| {
+                        target.commit_group.eq_ignore_ascii_case(label)
+                            || target.id.eq_ignore_ascii_case(label)
+                    })
+                })
+            })
+            .ok_or_else(|| P4Error::InvalidInput(format!("unknown commit server {server_id:?}")))?;
+
+        let existing = self
+            .read_commit_group_property(target.port.as_deref())
+            .await;
+        let existing_sequence = existing.as_ref().and_then(|(_, seq)| seq.as_deref());
+        let previous = existing
+            .as_ref()
+            .map(|(value, _)| value.clone())
+            .unwrap_or_else(|| target.commit_group.clone());
+
+        self.write_commit_group_property(target.port.as_deref(), &new_label, existing_sequence)
+            .await?;
+
+        Ok(SetCommitGroupResult {
+            server_id: target.id.clone(),
+            previous_commit_group: previous,
+            commit_group: new_label,
+            property: COMMIT_GROUP_PROPERTY.to_string(),
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        changelist_from_record, depot_from_record, node_from_info, parse_ztag,
-        server_node_from_record, server_role_from_service_token, server_role_from_services,
-        server_role_from_type, stream_from_record, user_from_record, HealthStatus, ServerRole,
+        changelist_from_record, commit_group_from_property_records, depot_from_record,
+        is_property_permission_error, node_from_info, parse_ztag, server_node_from_record,
+        server_role_from_service_token, server_role_from_services, server_role_from_type,
+        stream_from_record, user_from_record, HealthStatus, ServerRole,
     };
-    use crate::p4::{group_by_commit_server, summarize_servers};
+    use crate::p4::{
+        group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
+    };
     use std::collections::HashMap;
+
+    #[test]
+    fn parses_commit_group_property_records_and_prefers_global() {
+        let sample = "\
+... name p4hub.commitGroup
+... sequence 1
+... value team-override
+... scope user
+... scopeName alice
+
+... name p4hub.commitGroup
+... sequence 2
+... value studio-us-west
+... time 1740000000
+... modified 1740000000
+... modifiedBy p4admin
+";
+        let records = parse_ztag(sample);
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            commit_group_from_property_records(&records),
+            Some(("studio-us-west".into(), Some("2".into())))
+        );
+
+        let empty = parse_ztag("... name p4hub.commitGroup\n... sequence 1\n");
+        assert_eq!(commit_group_from_property_records(&empty), None);
+        assert_eq!(commit_group_from_property_records(&[]), None);
+    }
+
+    #[test]
+    fn detects_property_permission_errors() {
+        assert!(is_property_permission_error(
+            "You don't have permission for this operation."
+        ));
+        assert!(is_property_permission_error(
+            "p4 property requires admin access"
+        ));
+        assert!(is_property_permission_error("Access denied."));
+        assert!(!is_property_permission_error(
+            "Connect to server failed; check $P4PORT."
+        ));
+    }
+
+    #[test]
+    fn validates_commit_group_labels() {
+        assert_eq!(
+            validate_commit_group_label("  studio-us-west_01.prod  ").unwrap(),
+            "studio-us-west_01.prod"
+        );
+        for bad in [
+            "",
+            "   ",
+            "-leading-dash",
+            "has space",
+            "bad/slash",
+            "bad..dots",
+            "bad@rev",
+        ] {
+            assert!(
+                matches!(
+                    validate_commit_group_label(bad),
+                    Err(P4Error::InvalidInput(_))
+                ),
+                "expected {bad:?} to be rejected"
+            );
+        }
+        let too_long = "a".repeat(65);
+        assert!(matches!(
+            validate_commit_group_label(&too_long),
+            Err(P4Error::InvalidInput(_))
+        ));
+    }
 
     #[test]
     fn parses_multiple_ztag_records() {
