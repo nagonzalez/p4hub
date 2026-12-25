@@ -131,7 +131,7 @@ Zero inbound internet ports are required because `<orchestrator-host>` polls Git
 6. **Delivery — Human-Reviewed PRs (Squash Merge Only)**
    - **Never commit directly to `main`.** All changes (human and factory) go through feature branches and GitHub Pull Requests.
    - Passing branches open a PR linked to the originating issue (`Closes #<N>`) with a summary and verification output.
-   - All PRs are **squash-merged** into `main` to keep history clean and linear. Human review & merge is required to start; automated reviewer-agent passes can be added later.
+   - All PRs are **squash-merged** into `main` to keep history clean and linear. Every factory PR must first pass the isolated **Gemini Neon (XHigh) PR review loop** (see below) before GitHub auto-merge is armed.
 
 ---
 
@@ -152,7 +152,7 @@ An autonomous coding agent triggered by GitHub Issues is a high-value target for
 
 | Role | Engine | Model | Trigger / Use Case |
 | :--- | :--- | :--- | :--- |
-| **Architect, Planner & Reviewer** | Antigravity (App / `agy` CLI) | **Gemini Neon** | System design, decomposing epics into small issues, hard debugging, PR reviews |
+| **Architect, Planner & Reviewer** | Antigravity (App / `agy` CLI) | **Gemini Neon** | System design, decomposing epics into small issues, hard debugging, PR reviews (automated for factory PRs via the [isolated PR review loop](#isolated-gemini-neon-xhigh-pr-review-loop)) |
 | **Default Execution Workers** (max 2 parallel) | `pi` + `varlock run` | **Basalt `qwen4`** | Well-scoped features, tests, refactors, docs, and test-fix retry loops |
 | **Escalation** | Antigravity (`agy` CLI / App) | **Gemini Neon** | Issues labeled `tier:cloud`, or local workers that fail verification after max retries — wired via the `FACTORY_ESCALATE_CMD` hook (see below) |
 | **Optional Burst** | Antigravity (`agy` CLI / App) | **Gemini Helium** | Issues labeled `burst-ok` when both Basalt slots (`2/2`) are busy and Google AI Pro quota has headroom |
@@ -174,6 +174,34 @@ Behavior:
 3. **Same gate after escalation:** whatever the escalation command produces in the worktree must still pass the full verification gate before a PR is opened; failures fall back to the `needs-human` path.
 
 Example: `FACTORY_ESCALATE_CMD='agy --prompt-file "$FACTORY_PROMPT_FILE" --worktree "$FACTORY_WORKTREE"'`.
+
+---
+
+## Isolated Gemini Neon (XHigh) PR Review Loop
+
+Every factory PR gets an **adversarial second pair of eyes** before it can merge: a fresh, isolated read-only review by **Gemini Neon (XHigh)** (`gemini-4-neon-xhigh` via `agy --mode plan --sandbox`), followed by an automatic fix loop back to the local `pi` (`qwen4`) worker whenever changes are requested.
+
+Flow (executed by `review_open_prs()` in `scripts/factory.py` on every factory tick, right after CI auto-recovery):
+
+1. **Selection:** open PRs in the repo whose branch starts with `factory/issue-` and whose author is in `ALLOWED_AUTHORS` are candidates. A PR is only reviewed when every `statusCheckRollup` check has `COMPLETED` with `SUCCESS` (no pending or failed checks) and its current `headRefOid` has not already been reviewed.
+2. **Quota-safe pause:** the orchestrator checks Gemini quota (`check_gemini_quota_available()`) before invoking `agy`. If quota is below the floor or in cooldown, the run **pauses/skips** with a clear log line — the PR simply stays open without auto-merge until quota replenishes. A mid-review `429`/quota error records the Gemini cooldown and skips the round without marking `needs-human`.
+3. **Isolated read-only review:** `agy` runs in plan/sandbox mode and receives **only** `AGENTS.md`, the linked issue title/body (fetched strictly from allowlisted authors), and `gh pr diff <pr>` (safely truncated for huge diffs). The reviewer must reply with a strict JSON object: `{"verdict": "APPROVE" | "REQUEST_CHANGES", "summary": "...", "findings": [{"severity": "high|medium|low", "file": "...", "comment": "..."}]}` (parsed robustly even when wrapped in a markdown ```json fence).
+4. **On `APPROVE`:** the head SHA is recorded as approved in `FACTORY_REVIEW_STATE_FILE`, a concise approval comment (`Reviewed & approved by Gemini Neon (XHigh)` + summary) is posted, and GitHub auto-merge is armed (`gh pr merge <pr> --auto --squash --delete-branch`).
+5. **On `REQUEST_CHANGES`:** the findings are posted as a PR comment and the PR's round counter is incremented. Within the round cap, the PR branch is checked out in a temporary sibling worktree (`../p4hub-worktrees/pr-review-<N>`), the local `pi` (`qwen4`) worker addresses every finding, the full verification gate re-runs, and the fix is committed + pushed — re-triggering CI and a fresh Neon review on the new SHA.
+6. **Cap:** once `rounds > FACTORY_MAX_REVIEW_ROUNDS` without approval, the orchestrator comments that the max review rounds were reached, labels the linked issue `needs-human`, and stops.
+
+Because the review gates auto-merge, when `FACTORY_REVIEW_ENABLED` is true the orchestrator does **not** call `gh pr merge --auto` immediately after `gh pr create`; it defers arming auto-merge until the isolated reviewer approves. Setting `FACTORY_REVIEW_ENABLED=false` restores the previous immediate auto-merge behavior.
+
+### Review Loop Environment Variables
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `FACTORY_REVIEW_ENABLED` | `"true"` | Set `"false"`/`"0"` to bypass the review loop and merge immediately. |
+| `FACTORY_REVIEW_MODEL` | `"gemini-4-neon-xhigh"` | Antigravity model used for the isolated reviewer. |
+| `FACTORY_MAX_REVIEW_ROUNDS` | `"2"` | Max REQUEST_CHANGES fix rounds before escalating to `needs-human`. |
+| `FACTORY_REVIEW_STATE_FILE` | `"/tmp/p4hub-pr-reviews.json"` | Per-PR round counters and approved/reviewed head SHAs. |
+
+Related settings reused by the loop: `FACTORY_AGY_BIN`, `FACTORY_GEMINI_MIN_QUOTA_PCT`, `FACTORY_GEMINI_COOLDOWN_SECONDS`, `FACTORY_GEMINI_COOLDOWN_FILE`, `FACTORY_AUTO_MERGE`, `BASALT_MODEL`.
 
 ---
 
