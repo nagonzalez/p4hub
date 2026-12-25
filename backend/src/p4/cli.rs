@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use tokio::process::Command;
 
 use super::{
-    summarize_servers, HealthStatus, P4Client, P4Error, ServerNode, ServerRole, TopologySnapshot,
+    normalize_depot_filter, summarize_servers, Depot, HealthStatus, P4Client, P4Error, ServerNode,
+    ServerRole, Stream, TopologySnapshot,
 };
 use async_trait::async_trait;
 
@@ -95,6 +96,75 @@ pub fn parse_ztag(input: &str) -> Vec<HashMap<String, String>> {
     records
 }
 
+/// Ensures a Perforce path uses the canonical `//depot/...` form.
+///
+/// `p4 -ztag` output reports depot names and stream parents without the leading
+/// `//` (e.g. `game` or `game/dev`), while our API surface exposes full paths.
+fn canonical_path(value: &str) -> String {
+    if value.is_empty() || value.starts_with("//") {
+        value.to_string()
+    } else {
+        format!("//{value}")
+    }
+}
+
+/// Maps one `p4 -ztag depots` record onto a typed [`Depot`].
+pub fn depot_from_record(record: &HashMap<String, String>) -> Depot {
+    Depot {
+        name: canonical_path(record.get("Depot").map(String::as_str).unwrap_or("")),
+        depot_type: record
+            .get("Type")
+            .cloned()
+            .unwrap_or_else(|| "local".to_string()),
+        map: record.get("Map").cloned().unwrap_or_default(),
+        description: record.get("Description").cloned().unwrap_or_default(),
+        stream_depth: record
+            .get("StreamDepth")
+            .and_then(|depth| depth.parse::<u32>().ok()),
+    }
+}
+
+/// Maps one `p4 -ztag streams` record onto a typed [`Stream`].
+pub fn stream_from_record(record: &HashMap<String, String>) -> Stream {
+    let raw_stream = record
+        .get("Stream")
+        .or_else(|| record.get("Name"))
+        .map(String::as_str)
+        .unwrap_or("");
+    let stream = canonical_path(raw_stream);
+    let depot = match record.get("Depot").map(String::as_str) {
+        Some(depot) if !depot.is_empty() => depot.to_string(),
+        _ => stream
+            .trim_start_matches("//")
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .to_string(),
+    };
+    let name = record
+        .get("Name")
+        .cloned()
+        .unwrap_or_else(|| stream.rsplit('/').next().unwrap_or_default().to_string());
+    let stream_type = match record.get("StreamType").map(String::as_str) {
+        Some(value) if !value.is_empty() => value.to_string(),
+        _ => "unpublished".to_string(),
+    };
+    let parent = record
+        .get("Parent")
+        .map(String::as_str)
+        .filter(|parent| !parent.is_empty())
+        .map(canonical_path);
+    Stream {
+        stream,
+        name,
+        depot,
+        stream_type,
+        parent,
+        owner: record.get("Owner").cloned().unwrap_or_default(),
+        description: record.get("Description").cloned().unwrap_or_default(),
+    }
+}
+
 #[async_trait]
 impl P4Client for CliP4Client {
     fn provider_name(&self) -> &'static str {
@@ -152,11 +222,31 @@ impl P4Client for CliP4Client {
 
         Ok(summarize_servers(self.provider_name(), servers))
     }
+
+    async fn list_depots(&self) -> Result<Vec<Depot>, P4Error> {
+        let records = self.run_ztag(None, &["depots"]).await?;
+        Ok(records.iter().map(depot_from_record).collect())
+    }
+
+    async fn list_streams(&self, depot: Option<&str>) -> Result<Vec<Stream>, P4Error> {
+        let records = self.run_ztag(None, &["streams"]).await?;
+        let streams: Vec<Stream> = records.iter().map(stream_from_record).collect();
+        Ok(match depot {
+            Some(filter) => {
+                let filter = normalize_depot_filter(filter);
+                streams
+                    .into_iter()
+                    .filter(|stream| stream.depot == filter)
+                    .collect()
+            }
+            None => streams,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ztag;
+    use super::{depot_from_record, parse_ztag, stream_from_record};
 
     #[test]
     fn parses_multiple_ztag_records() {
@@ -178,5 +268,70 @@ mod tests {
             records[1].get("serverID").map(String::as_str),
             Some("edge-01")
         );
+    }
+
+    #[test]
+    fn parses_ztag_depot_records() {
+        let sample = "\
+... Depot game
+... Type stream
+... Description Core game content
+... Map //game/...
+... StreamDepth 2
+
+... Depot spec
+... Type spec
+... Map //spec/...
+";
+        let records = parse_ztag(sample);
+        assert_eq!(records.len(), 2);
+
+        let game = depot_from_record(&records[0]);
+        assert_eq!(game.name, "//game");
+        assert_eq!(game.depot_type, "stream");
+        assert_eq!(game.map, "//game/...");
+        assert_eq!(game.description, "Core game content");
+        assert_eq!(game.stream_depth, Some(2));
+
+        let spec = depot_from_record(&records[1]);
+        assert_eq!(spec.name, "//spec");
+        assert_eq!(spec.depot_type, "spec");
+        assert_eq!(spec.description, "");
+        assert_eq!(spec.stream_depth, None);
+    }
+
+    #[test]
+    fn parses_ztag_stream_records() {
+        let sample = "\
+... Stream game/main
+... Name main
+... Depot game
+... Description Mainline game stream
+... Owner gamedevs
+... StreamDepth 0
+
+... Stream game/dev
+... Name dev
+... Depot game
+... Parent game/main
+... StreamType development
+... Owner gamedevs
+... StreamDepth 1
+";
+        let records = parse_ztag(sample);
+        assert_eq!(records.len(), 2);
+
+        let main = stream_from_record(&records[0]);
+        assert_eq!(main.stream, "//game/main");
+        assert_eq!(main.name, "main");
+        assert_eq!(main.depot, "game");
+        assert_eq!(main.stream_type, "unpublished");
+        assert_eq!(main.parent, None);
+        assert_eq!(main.owner, "gamedevs");
+
+        let dev = stream_from_record(&records[1]);
+        assert_eq!(dev.stream, "//game/dev");
+        assert_eq!(dev.stream_type, "development");
+        assert_eq!(dev.parent.as_deref(), Some("//game/main"));
     }
 }

@@ -1,9 +1,13 @@
 use std::sync::Arc;
 
-use axum::{extract::State, http::StatusCode, Json};
-use serde::Serialize;
+use axum::{
+    extract::{Query, State},
+    http::StatusCode,
+    Json,
+};
+use serde::{Deserialize, Serialize};
 
-use crate::p4::{P4Client, TopologySnapshot};
+use crate::p4::{Depot, P4Client, Stream, TopologySnapshot};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -32,6 +36,35 @@ pub async fn topology(
     state
         .p4
         .get_topology()
+        .await
+        .map(Json)
+        .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StreamQuery {
+    /// Optional depot filter, e.g. `?depot=game` or `?depot=//game`.
+    pub depot: Option<String>,
+}
+
+pub async fn depots(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<Depot>>, (StatusCode, String)> {
+    state
+        .p4
+        .list_depots()
+        .await
+        .map(Json)
+        .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))
+}
+
+pub async fn streams(
+    State(state): State<AppState>,
+    Query(query): Query<StreamQuery>,
+) -> Result<Json<Vec<Stream>>, (StatusCode, String)> {
+    state
+        .p4
+        .list_streams(query.depot.as_deref())
         .await
         .map(Json)
         .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))

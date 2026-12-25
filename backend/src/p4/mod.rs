@@ -70,6 +70,29 @@ pub struct CommitServerGroup {
     pub member_count: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Depot {
+    pub name: String,
+    pub depot_type: String,
+    pub map: String,
+    pub description: String,
+    /// Maximum stream depth; only present for stream-type depots.
+    pub stream_depth: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Stream {
+    pub stream: String,
+    pub name: String,
+    pub depot: String,
+    pub stream_type: String,
+    pub parent: Option<String>,
+    pub owner: String,
+    pub description: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -127,10 +150,21 @@ pub fn group_by_commit_server(servers: &[ServerNode]) -> Vec<CommitServerGroup> 
         .collect()
 }
 
+/// Normalizes a user-supplied depot filter (e.g. `game`, `//game`, `//game/`)
+/// to the bare depot name (`game`) used across depots and streams.
+pub fn normalize_depot_filter(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches("//")
+        .trim_end_matches('/')
+        .to_string()
+}
+
 #[async_trait]
 pub trait P4Client: Send + Sync {
     fn provider_name(&self) -> &'static str;
     async fn get_topology(&self) -> Result<TopologySnapshot, P4Error>;
+    async fn list_depots(&self) -> Result<Vec<Depot>, P4Error>;
+    async fn list_streams(&self, depot: Option<&str>) -> Result<Vec<Stream>, P4Error>;
 }
 
 pub fn summarize_servers(provider: &str, servers: Vec<ServerNode>) -> TopologySnapshot {
@@ -255,5 +289,13 @@ mod tests {
         let snapshot = summarize_servers("mock", servers);
         assert_eq!(snapshot.summary.commit_server_count, 2);
         assert_eq!(snapshot.groups.len(), 2);
+    }
+
+    #[test]
+    fn normalizes_depot_filter_variants() {
+        assert_eq!(normalize_depot_filter("game"), "game");
+        assert_eq!(normalize_depot_filter("//game"), "game");
+        assert_eq!(normalize_depot_filter("//game/"), "game");
+        assert_eq!(normalize_depot_filter("  //game  "), "game");
     }
 }

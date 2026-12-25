@@ -77,6 +77,25 @@ pub async fn handle_mcp(
                         "name": "p4_get_topology",
                         "description": "Return the Perforce commit/edge/replica topology snapshot with replication lag, load, and health metrics, grouped by commit server for multi-commit environments.",
                         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+                    },
+                    {
+                        "name": "p4_list_depots",
+                        "description": "List all Perforce depots with their type, mapping, description, and stream depth.",
+                        "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+                    },
+                    {
+                        "name": "p4_list_streams",
+                        "description": "List Perforce streams, optionally filtered to a single depot.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "depot": {
+                                    "type": "string",
+                                    "description": "Optional depot name (e.g. \"game\" or \"//game\") to limit streams to that depot."
+                                }
+                            },
+                            "additionalProperties": false
+                        }
                     }
                 ]
             }),
@@ -109,6 +128,37 @@ pub async fn handle_mcp(
                     }
                     Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
                 },
+                "p4_list_depots" => match state.p4.list_depots().await {
+                    Ok(depots) => {
+                        let text = serde_json::to_string_pretty(&depots).unwrap_or_default();
+                        Json(JsonRpcResponse::ok(
+                            id,
+                            json!({
+                                "content": [{ "type": "text", "text": text }]
+                            }),
+                        ))
+                    }
+                    Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                },
+                "p4_list_streams" => {
+                    let depot = req
+                        .params
+                        .get("arguments")
+                        .and_then(|args| args.get("depot"))
+                        .and_then(Value::as_str);
+                    match state.p4.list_streams(depot).await {
+                        Ok(streams) => {
+                            let text = serde_json::to_string_pretty(&streams).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
                 other => Json(JsonRpcResponse::err(
                     id,
                     -32601,
