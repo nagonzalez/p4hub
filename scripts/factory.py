@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import fcntl
+import http.client
 import json
 import os
 import re
@@ -398,8 +399,10 @@ def check_basalt_available() -> tuple[bool, str]:
     api_key = os.environ.get("BASALT_API_KEY", "").strip()
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(url, headers=headers, method="GET")
+    if not base_url.startswith(("http://", "https://")):
+        return False, f"invalid BASALT_OPENAI_BASE_URL (missing http(s):// scheme): {base_url}"
     try:
+        req = urllib.request.Request(url, headers=headers, method="GET")
         with urllib.request.urlopen(req, timeout=BASALT_HEALTH_TIMEOUT_SECONDS) as resp:
             status = getattr(resp, "status", resp.getcode())
             if status == 200:
@@ -409,7 +412,9 @@ def check_basalt_available() -> tuple[bool, str]:
         return False, f"HTTP {exc.code} from {url}"
     except urllib.error.URLError as exc:
         return False, f"connection error: {exc.reason}"
-    except (TimeoutError, OSError) as exc:
+    except http.client.HTTPException as exc:
+        return False, f"malformed HTTP response from {url}: {exc}"
+    except (TimeoutError, OSError, ValueError) as exc:
         return False, f"probe failed: {exc}"
 
 
@@ -1009,6 +1014,8 @@ def recover_failed_prs() -> bool:
         WORKTREES_DIR.mkdir(parents=True, exist_ok=True)
         retry_error: str | None = None
         fixed = False
+        quota_aborted = False
+        prev_attempts = attempts
         try:
             run(["git", "fetch", "origin", branch], cwd=REPO_ROOT)
             if worktree.exists():
@@ -1036,7 +1043,8 @@ def recover_failed_prs() -> bool:
                             f"[PR #{num}] Gemini quota hit during recovery; cooldown "
                             "recorded. Skipping until quota replenishes."
                         )
-                        continue
+                        quota_aborted = True
+                        break
                     worker_rc = 0 if ok else 1
                     worker_err = output
                 else:
@@ -1145,6 +1153,18 @@ def recover_failed_prs() -> bool:
         finally:
             if worktree.exists():
                 run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
+
+        if quota_aborted:
+            # Gemini quota was exhausted mid-recovery: roll the attempt counter
+            # back so the cooldown does not burn a recovery attempt, then skip
+            # this PR cleanly until Basalt or quota comes back.
+            attempts = prev_attempts
+            if attempts:
+                state[key] = attempts
+            else:
+                state.pop(key, None)
+            save_pr_recovery_state(state)
+            continue
 
         if not fixed:
             escalate_pr_to_human(
@@ -1449,9 +1469,18 @@ def build_review_fix_prompt(pr: dict, issue: dict | None, verdict: dict, rounds:
     )
 
 
-def apply_review_fixes(pr: dict, issue: dict | None, verdict: dict, rounds: int) -> bool:
+def apply_review_fixes(pr: dict, issue: dict | None, verdict: dict, rounds: int) -> str:
     """Check out the PR branch in a temp sibling worktree, run the local worker
-    on the review findings, re-run the verification gate, and push the fix."""
+    on the review findings, re-run the verification gate, and push the fix.
+
+    Returns a 3-way status so callers can distinguish a deferred skip from a
+    completed fix round:
+    - "applied": fixes were committed and pushed to the PR branch.
+    - "skipped": Basalt was offline and the Gemini fallback was unavailable
+      (disabled, quota below floor, or quota hit); the PR was left untouched
+      and should retry cleanly on a later tick.
+    - "failed": a worker, verification gate, or push error occurred.
+    """
     num = pr["number"]
     branch = pr.get("headRefName", "")
     worktree = WORKTREES_DIR / f"pr-review-{num}"
@@ -1476,13 +1505,13 @@ def apply_review_fixes(pr: dict, issue: dict | None, verdict: dict, rounds: int)
             rc, output = run_pi_worker(prompt, worktree, f"p4hub-worker-pr-{num}-review{rounds}")
             if rc != 0:
                 log(f"[PR #{num}] Review-fix worker error: {output[:300]}")
-                return False
+                return "failed"
         elif not BURST_ENABLED:
             log(
                 f"[PR #{num}] Basalt unavailable ({basalt_msg}); skipping review fixes "
                 "(FACTORY_BURST_ENABLED=false) until Basalt is back online."
             )
-            return True
+            return "skipped"
         else:
             quota_ok, quota_msg = check_gemini_quota_available()
             if not quota_ok:
@@ -1491,7 +1520,7 @@ def apply_review_fixes(pr: dict, issue: dict | None, verdict: dict, rounds: int)
                     f"unavailable ({quota_msg}); skipping review fixes until Basalt "
                     "or quota is available."
                 )
-                return True
+                return "skipped"
             log(
                 f"[PR #{num}] Basalt unavailable ({basalt_msg}); falling back to "
                 f"Gemini burst ({BURST_MODEL}) for review fixes."
@@ -1502,20 +1531,20 @@ def apply_review_fixes(pr: dict, issue: dict | None, verdict: dict, rounds: int)
                     f"[PR #{num}] Gemini quota hit during review fixes; cooldown recorded. "
                     "Will retry once quota replenishes."
                 )
-                return True
+                return "skipped"
             if not ok:
                 log(f"[PR #{num}] Gemini burst review-fix error: {output[:300]}")
-                return False
+                return "failed"
 
         ok, gate_msg = run_verification_gate(worktree)
         if not ok:
             log(f"[PR #{num}] Verification gate failed on review fixes: {gate_msg[:300]}")
-            return False
+            return "failed"
 
         diff = run(["git", "status", "--porcelain"], cwd=worktree).stdout.strip()
         if not diff:
             log(f"[PR #{num}] Review-fix worker produced no changes.")
-            return False
+            return "failed"
 
         run(["git", "add", "-A"], cwd=worktree)
         run(["git", "commit", "-m", f"fix: address review feedback for {branch}"], cwd=worktree)
@@ -1523,12 +1552,12 @@ def apply_review_fixes(pr: dict, issue: dict | None, verdict: dict, rounds: int)
         if push_res.returncode != 0:
             detail = (push_res.stderr or push_res.stdout or "git push failed").strip()
             log(f"[PR #{num}] {detail[:300]}")
-            return False
+            return "failed"
         log(
             f"[PR #{num}] Pushed review fixes to {branch}; "
             "CI and a fresh Neon review will re-run on the new SHA."
         )
-        return True
+        return "applied"
     finally:
         if worktree.exists():
             run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
@@ -1619,6 +1648,8 @@ def review_single_pr(pr: dict, state: dict) -> bool:
         return False
 
     rounds = int(entry.get("rounds", 0)) + 1
+    prev_rounds = rounds - 1
+    prev_last_reviewed_sha = entry.get("last_reviewed_sha", "")
     entry["rounds"] = rounds
     entry["last_reviewed_sha"] = head
     save_pr_review_state(state)
@@ -1661,7 +1692,17 @@ def review_single_pr(pr: dict, state: dict) -> bool:
         return False
 
     log(f"[PR #{num}] REQUEST_CHANGES (round {rounds}/{MAX_REVIEW_ROUNDS}); dispatching fix worker.")
-    return apply_review_fixes(pr, issue, verdict, rounds)
+    fix_status = apply_review_fixes(pr, issue, verdict, rounds)
+    if fix_status == "skipped":
+        # No commit was pushed and head_sha did not change: roll the review
+        # round back so the PR cleanly retries on a later tick once Basalt
+        # recovers or Gemini quota replenishes.
+        entry["rounds"] = prev_rounds
+        entry["last_reviewed_sha"] = prev_last_reviewed_sha
+        save_pr_review_state(state)
+        log(f"[PR #{num}] Review fix deferred; round {rounds} rolled back for a clean retry later.")
+        return True
+    return fix_status == "applied"
 
 
 def review_open_prs() -> bool:
@@ -1822,28 +1863,36 @@ def main() -> int:
 
         overflow = issues[local_capacity:]
         burst_batch: list[dict] = []
-        if overflow and BURST_ENABLED and BURST_CONCURRENCY > 0:
-            quota_ok, quota_msg = check_gemini_quota_available()
-            if quota_ok:
-                burst_batch = overflow[:BURST_CONCURRENCY]
-                for i in burst_batch:
-                    i["worker_mode"] = "gemini_burst"
+        if overflow:
+            if not BURST_ENABLED or BURST_CONCURRENCY <= 0:
                 if local_capacity == 0:
                     log(
-                        f"Basalt offline; bursting {len(burst_batch)} issue(s) "
-                        f"to {BURST_MODEL} ({quota_msg})."
+                        "Gemini burst is disabled (FACTORY_BURST_ENABLED / "
+                        "FACTORY_BURST_CONCURRENCY); leaving issue(s) ready until "
+                        "Basalt recovers."
                     )
-                else:
-                    log(f"Basalt at capacity ({len(local_batch)}/{MAX_CONCURRENCY}); bursting {len(burst_batch)} overflow issue(s) to {BURST_MODEL} ({quota_msg}).")
             else:
-                if local_capacity == 0:
-                    log(
-                        f"Basalt offline and Gemini burst unavailable ({quota_msg}); "
-                        f"leaving {len(overflow)} issue(s) ready until Basalt recovers "
-                        "or Gemini quota replenishes."
-                    )
+                quota_ok, quota_msg = check_gemini_quota_available()
+                if quota_ok:
+                    burst_batch = overflow[:BURST_CONCURRENCY]
+                    for i in burst_batch:
+                        i["worker_mode"] = "gemini_burst"
+                    if local_capacity == 0:
+                        log(
+                            f"Local capacity exhausted; bursting {len(burst_batch)} issue(s) "
+                            f"to {BURST_MODEL} ({quota_msg})."
+                        )
+                    else:
+                        log(f"Basalt at capacity ({len(local_batch)}/{MAX_CONCURRENCY}); bursting {len(burst_batch)} overflow issue(s) to {BURST_MODEL} ({quota_msg}).")
                 else:
-                    log(f"Basalt at capacity; skipping Gemini burst for {len(overflow)} overflow issue(s): {quota_msg}")
+                    if local_capacity == 0:
+                        log(
+                            f"Local capacity exhausted and Gemini burst unavailable ({quota_msg}); "
+                            f"leaving {len(overflow)} issue(s) ready until Basalt recovers "
+                            "or Gemini quota replenishes."
+                        )
+                    else:
+                        log(f"Basalt at capacity; skipping Gemini burst for {len(overflow)} overflow issue(s): {quota_msg}")
 
         batch = local_batch + burst_batch
         if not batch:
