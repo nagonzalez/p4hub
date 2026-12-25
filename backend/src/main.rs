@@ -14,7 +14,12 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::{
     api::AppState,
-    p4::{cli::CliP4Client, mock::MockP4Client, P4Client},
+    p4::{
+        cache::{build_cache_store, CacheBackend, CachedP4Client},
+        cli::CliP4Client,
+        mock::MockP4Client,
+        P4Client,
+    },
 };
 
 fn build_router(state: AppState, static_dir: Option<String>) -> Router {
@@ -36,11 +41,24 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
     app
 }
 
-fn build_p4_client() -> Arc<dyn P4Client> {
-    match std::env::var("P4HUB_PROVIDER").as_deref() {
+/// Builds the configured `P4Client` (CLI or mock) wrapped in the caching
+/// decorator with the selected cache backend (Valkey default when
+/// `VALKEY_URL` is configured, in-process moka otherwise).
+async fn build_p4_client() -> Arc<CachedP4Client> {
+    let inner: Arc<dyn P4Client> = match std::env::var("P4HUB_PROVIDER").as_deref() {
         Ok("cli") => Arc::new(CliP4Client::from_env()),
         _ => Arc::new(MockP4Client),
-    }
+    };
+    let backend = CacheBackend::resolve(
+        std::env::var("P4HUB_CACHE_BACKEND").ok().as_deref(),
+        std::env::var("VALKEY_URL").ok().as_deref(),
+    );
+    let store = build_cache_store(backend, std::env::var("VALKEY_URL").ok().as_deref()).await;
+    Arc::new(CachedP4Client::new(
+        inner,
+        store,
+        crate::p4::cache::CacheTtls::from_env(),
+    ))
 }
 
 #[tokio::main]
@@ -54,7 +72,7 @@ async fn main() {
         .init();
 
     let state = AppState {
-        p4: build_p4_client(),
+        p4: build_p4_client().await,
     };
     let static_dir = std::env::var("P4HUB_STATIC_DIR").ok();
     let app = build_router(state, static_dir);
@@ -84,11 +102,23 @@ mod tests {
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
+    use crate::p4::cache::{CacheTtls, MokaStore};
+
     fn test_app() -> Router {
         let state = AppState {
-            p4: Arc::new(MockP4Client),
+            p4: Arc::new(CachedP4Client::new(
+                Arc::new(MockP4Client),
+                Arc::new(MokaStore::new()),
+                CacheTtls::default(),
+            )),
         };
         build_router(state, None)
+    }
+
+    async fn get(app: Router, uri: &str) -> axum::response::Response {
+        app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -108,6 +138,58 @@ mod tests {
         let json: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["status"], "ok");
         assert_eq!(json["provider"], "mock");
+        // Health exposes the active cache backend, degraded state, and
+        // per-endpoint TTLs.
+        assert_eq!(json["cache"]["backend"], "moka");
+        assert_eq!(json["cache"]["degraded"], false);
+        assert_eq!(json["cache"]["ttls"]["topologySecs"], 30);
+        assert_eq!(json["cache"]["ttls"]["depotsSecs"], 60);
+        assert_eq!(json["cache"]["ttls"]["streamsSecs"], 30);
+        assert_eq!(json["cache"]["ttls"]["changesSecs"], 10);
+    }
+
+    #[tokio::test]
+    async fn cached_endpoints_expose_cache_headers_and_refresh_bypass() {
+        let app = test_app();
+
+        // First query populates the cache: MISS.
+        let res = get(app.clone(), "/api/v1/topology").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        assert_eq!(res.headers()["x-cache-backend"], "moka");
+
+        // Repeated query is served from the cache: HIT.
+        let res = get(app.clone(), "/api/v1/topology").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        assert_eq!(res.headers()["x-cache-backend"], "moka");
+
+        // `?refresh=true` bypasses the cache read: BYPASS ...
+        let res = get(app.clone(), "/api/v1/topology?refresh=true").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+
+        // ... and refreshes the stored entry for the next regular request.
+        let res = get(app.clone(), "/api/v1/topology").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+
+        // Different query parameters are distinct cache keys.
+        let res = get(app.clone(), "/api/v1/depots?commitServer=commit-eu-central").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/depots?commitServer=commit-eu-central").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/depots").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+
+        // Streams and changes carry the same cache semantics.
+        let res = get(app.clone(), "/api/v1/streams?depot=game").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/streams?depot=game&refresh=1").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        let res = get(app.clone(), "/api/v1/changes?limit=5").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/changes?limit=5").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
     }
 
     #[tokio::test]

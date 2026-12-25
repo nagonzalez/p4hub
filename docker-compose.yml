@@ -1,4 +1,38 @@
 services:
+  # Default cache backend for p4hub: shared Valkey (Redis protocol) cache for
+  # expensive `p4 -ztag` queries across commit servers. p4hub degrades
+  # gracefully to its in-process moka cache when Valkey is unreachable.
+  # To run p4hub without Valkey (`P4HUB_CACHE_BACKEND=moka`, no external
+  # service), start p4hub standalone — the `depends_on` wiring below only
+  # applies to the default `docker compose up`:
+  #   docker compose up --no-deps p4hub
+  valkey:
+    # Official Valkey image (Docker Hub `valkey/valkey`; the bare library
+    # image `valkey` does not exist).
+    image: valkey/valkey:8-alpine
+    # Ephemeral cache only: disable RDB snapshots and AOF persistence, and
+    # cap memory with LRU eviction so high-cardinality query parameters
+    # cannot grow Valkey unboundedly (mirrors the in-process moka bound).
+    command:
+      [
+        "valkey-server",
+        "--save",
+        "",
+        "--appendonly",
+        "no",
+        "--maxmemory",
+        "256mb",
+        "--maxmemory-policy",
+        "allkeys-lru",
+      ]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
   p4hub:
     build:
       context: .
@@ -31,6 +65,24 @@ services:
       P4PORT: ${P4PORT:-}
       # Perforce user for CLI authentication — used when P4HUB_PROVIDER=cli.
       P4USER: ${P4USER:-}
+      # Cache backend: "valkey" (default, shared cache via the valkey service
+      # below) or "moka" (zero-dependency in-process cache, no external
+      # service needed).
+      P4HUB_CACHE_BACKEND: ${P4HUB_CACHE_BACKEND:-valkey}
+      # Valkey connection URL used when P4HUB_CACHE_BACKEND=valkey.
+      VALKEY_URL: ${VALKEY_URL:-redis://valkey:6379}
+      # Per-endpoint cache TTLs in seconds (0 disables caching per endpoint).
+      P4HUB_CACHE_TTL_TOPOLOGY_SECS: ${P4HUB_CACHE_TTL_TOPOLOGY_SECS:-30}
+      P4HUB_CACHE_TTL_DEPOTS_SECS: ${P4HUB_CACHE_TTL_DEPOTS_SECS:-60}
+      P4HUB_CACHE_TTL_STREAMS_SECS: ${P4HUB_CACHE_TTL_STREAMS_SECS:-30}
+      P4HUB_CACHE_TTL_CHANGES_SECS: ${P4HUB_CACHE_TTL_CHANGES_SECS:-10}
+    # NOTE: this unconditional dependency means the default `docker compose
+    # up` always starts Valkey first. When opting out of Valkey
+    # (`P4HUB_CACHE_BACKEND=moka`), run `docker compose up --no-deps p4hub`
+    # (or a standalone container) so Valkey is not required.
+    depends_on:
+      valkey:
+        condition: service_healthy
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:3001/api/v1/health"]

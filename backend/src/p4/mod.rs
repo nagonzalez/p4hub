@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod cli;
 pub mod mock;
 
@@ -7,7 +8,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum P4Error {
     #[error("p4 CLI execution failed: {0}")]
     CommandFailed(String),
