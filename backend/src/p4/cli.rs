@@ -4,7 +4,7 @@ use tokio::process::Command;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     stamp_commit_groups, summarize_servers, validate_depot_name, Changelist, Depot, HealthStatus,
-    P4Client, P4Error, ServerNode, ServerRole, Stream, TopologySnapshot,
+    P4Client, P4Error, P4User, ServerNode, ServerRole, Stream, TopologySnapshot,
 };
 use async_trait::async_trait;
 
@@ -717,6 +717,35 @@ pub fn changelist_from_record(record: &HashMap<String, String>) -> Option<Change
     })
 }
 
+/// Maps one `p4 -ztag users` record onto a typed [`P4User`], preserving
+/// every field reported by real `p4 -ztag users` output.
+///
+/// Real servers omit some fields for some users (service accounts commonly
+/// have no `email` or `FullName`), so those stay optional. Records without a
+/// `User` name are skipped. [`P4User::commit_server`] is stamped by the
+/// multi-commit fan-out in [`P4Client::list_users`](super::P4Client::list_users).
+pub fn user_from_record(record: &HashMap<String, String>) -> Option<P4User> {
+    let user = ztag_field(record, &["User", "user"])?.to_string();
+    Some(P4User {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        user,
+        email: ztag_field(record, &["email", "Email"]).map(str::to_string),
+        full_name: ztag_field(record, &["FullName", "fullName", "fullname"]).map(str::to_string),
+        update: ztag_field(record, &["Update", "update"])
+            .and_then(|update| update.parse::<i64>().ok()),
+        access: ztag_field(record, &["Access", "access"])
+            .and_then(|access| access.parse::<i64>().ok()),
+        access_count: ztag_field(record, &["AccessCount", "accessCount", "accesscount"])
+            .and_then(|count| count.parse::<u64>().ok()),
+        user_type: ztag_field(record, &["Type", "type", "UserType", "userType"])
+            .map(str::to_string),
+        auth_method: ztag_field(record, &["AuthMethod", "authMethod", "authmethod"])
+            .map(str::to_string),
+    })
+}
+
 /// True when `version` carries a real server version rather than the
 /// `"unknown"` placeholder (or an empty value) reported before a
 /// `p4 -ztag info` enrichment ran.
@@ -908,6 +937,78 @@ impl P4Client for CliP4Client {
         changes.truncate(limit);
         Ok(changes)
     }
+
+    /// Runs `p4 -ztag users` concurrently across every configured commit
+    /// server (Parallelize-First) and merges the results, tagging each user
+    /// with the `ServerID` of the connection it came from.
+    ///
+    /// A server that connects successfully but denies `p4 users` (protected
+    /// installations, non-admin connections) is logged and skipped rather
+    /// than failing the whole request, so one server's permission gap never
+    /// hides the other servers' users. `info` probe failures still propagate
+    /// (see [`CliP4Client::commit_server_targets`]) so `?commitServer=`
+    /// filters never silently degrade into empty results.
+    async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            queries.spawn(async move {
+                let outcome = client.run_ztag(target.port.as_deref(), &["users"]).await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(
+                joined.map_err(|err| {
+                    P4Error::CommandFailed(format!("p4 users probe failed: {err}"))
+                })?,
+            );
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut users = Vec::new();
+        let mut seen = HashSet::new();
+        for (_, target, outcome) in ordered {
+            let records = match outcome {
+                Ok(records) => records,
+                Err(err) => {
+                    // Insufficient permissions (or any per-server failure)
+                    // must not break the other commit servers: log and skip.
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag users failed; skipping this commit server"
+                    );
+                    continue;
+                }
+            };
+            for record in &records {
+                let Some(mut user) = user_from_record(record) else {
+                    continue;
+                };
+                user.commit_server.clone_from(&target.id);
+                user.commit_group.clone_from(&target.commit_group);
+                user.server_id.clone_from(&target.id);
+                if seen.insert((target.id.clone(), user.user.clone())) {
+                    users.push(user);
+                }
+            }
+        }
+        Ok(users)
+    }
 }
 
 #[cfg(test)]
@@ -915,7 +1016,7 @@ mod tests {
     use super::{
         changelist_from_record, depot_from_record, node_from_info, parse_ztag,
         server_node_from_record, server_role_from_service_token, server_role_from_services,
-        server_role_from_type, stream_from_record, HealthStatus, ServerRole,
+        server_role_from_type, stream_from_record, user_from_record, HealthStatus, ServerRole,
     };
     use crate::p4::{group_by_commit_server, summarize_servers};
     use std::collections::HashMap;
@@ -1293,6 +1394,59 @@ Reviewed-by: QA. Fixes #4812.
 
         record.insert("change".to_string(), "not-a-number".to_string());
         assert!(changelist_from_record(&record).is_none());
+    }
+
+    /// Realistic `p4 -ztag users` fixture: one fully populated regular user
+    /// and one service account omitting the optional `email`/`FullName`
+    /// fields, shaped like verbatim server output.
+    const USERS_FIXTURE: &str = "\
+... User alice
+... email alice@example.com
+... FullName Alice Anderson
+... Update 1740000000
+... Access 1740086400
+... AccessCount 4521
+... Type regular
+... AuthMethod perforce
+
+... User build-service
+... Update 1736480000
+... Access 1740000000
+... AccessCount 12
+... Type service
+... AuthMethod none
+";
+
+    #[test]
+    fn parses_ztag_user_records() {
+        let records = parse_ztag(USERS_FIXTURE);
+        assert_eq!(records.len(), 2);
+
+        let alice = user_from_record(&records[0]).expect("alice");
+        assert_eq!(alice.user, "alice");
+        assert_eq!(alice.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(alice.full_name.as_deref(), Some("Alice Anderson"));
+        assert_eq!(alice.update, Some(1_740_000_000));
+        assert_eq!(alice.access, Some(1_740_086_400));
+        assert_eq!(alice.access_count, Some(4_521));
+        assert_eq!(alice.user_type.as_deref(), Some("regular"));
+        assert_eq!(alice.auth_method.as_deref(), Some("perforce"));
+
+        // Optional fields real servers omit for service accounts stay `None`
+        // instead of failing the record.
+        let service = user_from_record(&records[1]).expect("build-service");
+        assert_eq!(service.user, "build-service");
+        assert_eq!(service.email, None);
+        assert_eq!(service.full_name, None);
+        assert_eq!(service.access_count, Some(12));
+        assert_eq!(service.user_type.as_deref(), Some("service"));
+        assert_eq!(service.auth_method.as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn user_from_record_skips_records_without_a_user_name() {
+        let record = HashMap::from([("Update".to_string(), "1740000000".to_string())]);
+        assert!(user_from_record(&record).is_none());
     }
 
     /// Realistic `p4 -ztag servers` fixture: one commit server, one edge, one
@@ -2471,6 +2625,20 @@ esac"#
 '     '... change 48200' '... time 1739500000' '... user franz' '... status submitted'     '... desc EU tools'     '... change 48000' '... time 1739000000' '... user lara' '... status pending'     '... desc EU spec' ;;
   esac
   ;;
+*users*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... User alice' '... email alice@example.com' '... FullName Alice Anderson' \
+    '... Update 1740000000' '... Access 1740086400' '... AccessCount 4521' \
+    '... Type regular' '... AuthMethod perforce' \
+    '... User build-service' '... Update 1736480000' '... Access 1740000000' \
+    '... AccessCount 12' '... Type service' '... AuthMethod none' ;;
+  *) printf '%s\n' \
+    '... User franz' '... email franz@example.com' '... FullName Franz Huber' \
+    '... Update 1739500000' '... Access 1740000000' '... AccessCount 812' \
+    '... Type regular' '... AuthMethod ldap' ;;
+  esac
+  ;;
 esac"#,
             )
         }
@@ -2570,6 +2738,109 @@ esac"#,
                 .await
                 .expect("unknown commit server")
                 .is_empty());
+        }
+
+        /// `list_users` shells out to `p4 -ztag users` on every configured
+        /// commit server, tagging each user with the `ServerID` of the
+        /// connection it came from, preserving the full field set, and
+        /// honoring `commitServer` filters.
+        #[tokio::test]
+        async fn list_users_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_p4("multi-commit-users"));
+
+            let users = client.list_users(None).await.expect("users");
+            let users: Vec<(&str, &str)> = users
+                .iter()
+                .map(|user| (user.user.as_str(), user.commit_server.as_str()))
+                .collect();
+            // Results are re-ordered by configured port index, so commit-a's
+            // users always precede commit-b's regardless of completion order.
+            assert_eq!(
+                users,
+                vec![
+                    ("alice", "commit-a"),
+                    ("build-service", "commit-a"),
+                    ("franz", "commit-b"),
+                ]
+            );
+
+            // The complete `p4 -ztag users` field set survives parsing.
+            let alice = client
+                .list_users(None)
+                .await
+                .expect("users")
+                .into_iter()
+                .find(|user| user.user == "alice")
+                .expect("alice");
+            assert_eq!(alice.email.as_deref(), Some("alice@example.com"));
+            assert_eq!(alice.full_name.as_deref(), Some("Alice Anderson"));
+            assert_eq!(alice.update, Some(1_740_000_000));
+            assert_eq!(alice.access, Some(1_740_086_400));
+            assert_eq!(alice.access_count, Some(4_521));
+            assert_eq!(alice.user_type.as_deref(), Some("regular"));
+            assert_eq!(alice.auth_method.as_deref(), Some("perforce"));
+            // Composite commit-server identity is stamped per connection.
+            assert_eq!(alice.commit_group, "commit-a");
+            assert_eq!(alice.server_id, "commit-a");
+
+            // Optional fields service accounts omit stay `None`.
+            let service = client
+                .list_users(None)
+                .await
+                .expect("users")
+                .into_iter()
+                .find(|user| user.user == "build-service")
+                .expect("build-service");
+            assert_eq!(service.email, None);
+            assert_eq!(service.full_name, None);
+            assert_eq!(service.user_type.as_deref(), Some("service"));
+            assert_eq!(service.auth_method.as_deref(), Some("none"));
+
+            // `commitServer` filters narrow the fan-out; an empty filter list
+            // and unknown identifiers match nothing.
+            let filtered = client
+                .list_users(Some(&filters("commit-b")))
+                .await
+                .expect("filtered users");
+            let names: Vec<&str> = filtered.iter().map(|user| user.user.as_str()).collect();
+            assert_eq!(names, vec!["franz"]);
+            assert!(client.list_users(Some(&[])).await.unwrap().is_empty());
+            assert!(client
+                .list_users(Some(&filters("commit-zzz")))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        /// A commit server that denies `p4 users` (protected installation,
+        /// non-admin connection) must not fail the whole request: the other
+        /// commit servers' users are still returned.
+        #[tokio::test]
+        async fn list_users_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "users-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*users*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... User alice' '... email alice@example.com' ;;
+  *) echo 'User not authorized to run this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let users = client.list_users(None).await.expect("users");
+            let users: Vec<&str> = users.iter().map(|user| user.user.as_str()).collect();
+            assert_eq!(users, vec!["alice"]);
         }
 
         /// Changelists from independent commit servers are merged newest-first
