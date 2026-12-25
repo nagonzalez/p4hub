@@ -266,9 +266,11 @@ pub struct P4User {
 /// A Perforce group as reported by `p4 -ztag groups`, tagged with the commit
 /// server that reported it.
 ///
-/// Mirrors the complete field set real `p4 -ztag groups` output can report.
-/// `Option` fields are those real servers omit for some groups (groups without
-/// an `email` or `FullName` are common).
+/// Mirrors the complete field set real `p4 -ztag groups` output reports:
+/// `group`, `maxResults`, `maxScanRows`, `maxLockTime`, `maxOpenFiles`,
+/// `timeout`, `passwordTimeout`, `isSubGroup`, `isOwner`, and `isUser`. The
+/// `Option` fields (`maxMemory`, `user`, ...) are those only some server
+/// versions/configurations (e.g. LDAP-backed groups) report.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct P4Group {
@@ -279,29 +281,32 @@ pub struct P4Group {
     pub commit_group: String,
     /// `ServerID` of the commit server that reported this group.
     pub server_id: String,
-    /// Group name reported by `p4 -ztag groups` (`Group`).
+    /// Group name reported by `p4 -ztag groups` (`group`).
     pub group: String,
-    /// Group type reported by `p4 -ztag groups` (`Type`, e.g. `standard`,
-    /// `virtual`); optional.
-    pub group_type: Option<String>,
-    /// Owner reported by `p4 -ztag groups` (`Owner`); optional.
-    pub owner: Option<String>,
-    /// Email address reported by `p4 -ztag groups` (`Email`); optional.
-    pub email: Option<String>,
-    /// Full name reported by `p4 -ztag groups` (`FullName`); optional.
-    pub full_name: Option<String>,
-    /// Space-separated member list reported by `p4 -ztag groups` (`Members`);
-    /// optional for empty groups.
-    pub members: Option<String>,
-    /// Epoch seconds when the group object was last updated (`Update`).
-    pub update: Option<i64>,
-    /// Epoch seconds of the group's last server access (`Access`).
-    pub access: Option<i64>,
-    /// Number of times the group has been referenced/accessed (`AccessCount`).
-    pub access_count: Option<u64>,
-    /// Authentication method reported by `p4 -ztag groups` (`AuthMethod`);
-    /// optional.
-    pub auth_method: Option<String>,
+    /// Maximum results reported for this group (`maxResults`); optional.
+    pub max_results: Option<i64>,
+    /// Maximum scan rows reported for this group (`maxScanRows`); optional.
+    pub max_scan_rows: Option<i64>,
+    /// Maximum lock time in seconds (`maxLockTime`); optional.
+    pub max_lock_time: Option<i64>,
+    /// Maximum open files reported for this group (`maxOpenFiles`); optional.
+    pub max_open_files: Option<i64>,
+    /// Idle timeout in seconds (`timeout`); optional.
+    pub timeout: Option<i64>,
+    /// Password timeout in hours (`passwordTimeout`); optional.
+    pub password_timeout: Option<i64>,
+    /// Whether this group is a subgroup (`isSubGroup`); optional.
+    pub is_sub_group: Option<bool>,
+    /// Owner role flag reported by the server (`isOwner`); optional.
+    pub is_owner: Option<bool>,
+    /// User role flag reported by the server (`isUser`); optional.
+    pub is_user: Option<bool>,
+    /// Maximum memory reported for this group (`maxMemory`); only reported by
+    /// some server versions/configurations.
+    pub max_memory: Option<i64>,
+    /// User associated with this group (`user`, e.g. an LDAP-bound account);
+    /// only reported by some server versions/configurations.
+    pub user: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

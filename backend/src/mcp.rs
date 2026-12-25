@@ -185,7 +185,7 @@ pub async fn handle_mcp(
                     },
                     {
                         "name": "p4_list_groups",
-                        "description": "List Perforce groups across every configured commit server, each attributed to the commit server that reported it, with group name, type, owner, email, full name, members, last update/access timestamps, access count, and authentication method.",
+                        "description": "List Perforce groups across every configured commit server, each attributed to the commit server that reported it, with the group name, per-group limits (max results, max scan rows, max lock time, max open files, and optional max memory), timeouts, the isSubGroup/isOwner/isUser role flags, and the optional user tag some servers report.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {

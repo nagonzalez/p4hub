@@ -55,15 +55,17 @@ function makeGroup(
   return {
     commitGroup: overrides.commitServer,
     serverId: overrides.commitServer,
-    groupType: 'standard',
-    owner: 'alice',
-    email: null,
-    fullName: null,
-    members: null,
-    update: 1_740_000_000,
-    access: 1_740_086_400,
-    accessCount: 42,
-    authMethod: 'perforce',
+    maxResults: 50_000,
+    maxScanRows: 1_000,
+    maxLockTime: 120,
+    maxOpenFiles: 100,
+    timeout: 300,
+    passwordTimeout: 0,
+    isSubGroup: false,
+    isOwner: true,
+    isUser: false,
+    maxMemory: 0,
+    user: null,
     ...overrides,
   };
 }
@@ -72,18 +74,15 @@ const FIXTURE_GROUPS: P4Group[] = [
   makeGroup({
     commitServer: 'p4-commit-01',
     group: 'gamedevs',
-    email: 'gamedevs@example.com',
-    fullName: 'Game Developers',
-    members: 'alice bob',
+    user: 'gamedevs-owner',
   }),
   makeGroup({
     commitServer: 'p4-commit-02',
     group: 'eu-devops',
-    owner: 'franz',
-    email: 'eu-devops@example.com',
-    fullName: 'EU DevOps',
-    members: 'franz lena',
-    authMethod: 'ldap',
+    maxResults: 25_000,
+    isSubGroup: true,
+    isOwner: false,
+    user: 'franz',
   }),
 ];
 
@@ -134,6 +133,14 @@ describe('GroupsView', () => {
     await waitFor(() => expect(screen.getByText('gamedevs')).toBeInTheDocument());
     expect(screen.getByText('eu-devops')).toBeInTheDocument();
     expect(groupsFetchUrls(fetchMock)).toContain('/api/v1/groups');
+
+    // The real `p4 -ztag groups` fields render: role badges and limits.
+    const table = screen.getByRole('table');
+    expect(within(table).getByText('owner')).toBeInTheDocument();
+    expect(within(table).getByText('sub-group')).toBeInTheDocument();
+    expect(within(table).getByText('50,000')).toBeInTheDocument();
+    expect(within(table).getByText('25,000')).toBeInTheDocument();
+    expect(within(table).getByText('gamedevs-owner')).toBeInTheDocument();
   });
 
   it('builds a valid ?commitGroup= URL when a commit server pill is clicked', async () => {

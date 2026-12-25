@@ -183,15 +183,17 @@ describe('groupMatchesQuery', () => {
     commitGroup: 'commit-us-west',
     serverId: 'commit-us-west',
     group: 'gamedevs',
-    groupType: 'standard',
-    owner: 'alice',
-    email: 'gamedevs@example.com',
-    fullName: 'Game Developers',
-    members: 'alice bob carol',
-    update: 1_740_000_000,
-    access: 1_740_086_400,
-    accessCount: 4_521,
-    authMethod: 'perforce',
+    maxResults: 50_000,
+    maxScanRows: 1_000,
+    maxLockTime: 120,
+    maxOpenFiles: 100,
+    timeout: 300,
+    passwordTimeout: 0,
+    isSubGroup: false,
+    isOwner: true,
+    isUser: false,
+    maxMemory: 0,
+    user: 'gamedevs-owner',
     ...overrides,
   });
 
@@ -200,14 +202,11 @@ describe('groupMatchesQuery', () => {
     expect(groupMatchesQuery(group(), '   ')).toBe(true);
   });
 
-  it('matches group name, owner, email, full name, type, and members case-insensitively', () => {
+  it('matches group name and user tag case-insensitively', () => {
     const entry = group();
     expect(groupMatchesQuery(entry, 'GAMEDEVS')).toBe(true);
-    expect(groupMatchesQuery(entry, 'ALICE')).toBe(true);
-    expect(groupMatchesQuery(entry, 'example.com')).toBe(true);
-    expect(groupMatchesQuery(entry, 'game developers')).toBe(true);
-    expect(groupMatchesQuery(entry, 'STANDARD')).toBe(true);
-    expect(groupMatchesQuery(entry, 'bob')).toBe(true);
+    expect(groupMatchesQuery(entry, 'gamedevs-owner')).toBe(true);
+    expect(groupMatchesQuery(entry, 'OWNER')).toBe(true);
   });
 
   it('returns false for non-matching queries', () => {
@@ -215,16 +214,9 @@ describe('groupMatchesQuery', () => {
   });
 
   it('tolerates groups with missing optional fields', () => {
-    const sparse = group({
-      email: null,
-      fullName: null,
-      members: null,
-      groupType: null,
-      owner: null,
-    });
+    const sparse = group({ user: null, maxMemory: null, isOwner: null });
     expect(groupMatchesQuery(sparse, 'gamedevs')).toBe(true);
-    expect(groupMatchesQuery(sparse, 'example.com')).toBe(false);
-    expect(groupMatchesQuery(sparse, 'bob')).toBe(false);
+    expect(groupMatchesQuery(sparse, 'gamedevs-owner')).toBe(false);
   });
 });
 

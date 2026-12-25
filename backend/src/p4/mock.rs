@@ -399,9 +399,10 @@ fn mock_changes() -> Vec<Changelist> {
 }
 
 /// Realistic Perforce groups spanning both mock commit servers, mirroring the
-/// complete `p4 -ztag groups` field set. Standard groups are fully populated;
-/// the virtual `ci-runners` group omits the optional `email` and `FullName`
-/// fields the way real servers omit them for some groups.
+/// complete `p4 -ztag groups` field set: per-group limits, timeouts, and the
+/// `isSubGroup`/`isOwner`/`isUser` role flags. The `ci-runners` group omits
+/// the optional `maxMemory`/`user` tags the way some server
+/// versions/configurations do.
 fn mock_groups() -> Vec<P4Group> {
     vec![
         P4Group {
@@ -409,75 +410,85 @@ fn mock_groups() -> Vec<P4Group> {
             commit_group: COMMIT_US_WEST.into(),
             server_id: COMMIT_US_WEST.into(),
             group: "gamedevs".into(),
-            group_type: Some("standard".into()),
-            owner: Some("alice".into()),
-            email: Some("gamedevs@example.com".into()),
-            full_name: Some("Game Developers".into()),
-            members: Some("alice bob carol dave".into()),
-            update: Some(1_740_000_000),
-            access: Some(1_740_086_400),
-            access_count: Some(4_521),
-            auth_method: Some("perforce".into()),
+            max_results: Some(50_000),
+            max_scan_rows: Some(1_000),
+            max_lock_time: Some(120),
+            max_open_files: Some(100),
+            timeout: Some(300),
+            password_timeout: Some(0),
+            is_sub_group: Some(false),
+            is_owner: Some(true),
+            is_user: Some(false),
+            max_memory: Some(0),
+            user: Some("gamedevs-owner".into()),
         },
         P4Group {
             commit_server: COMMIT_US_WEST.into(),
             commit_group: COMMIT_US_WEST.into(),
             server_id: COMMIT_US_WEST.into(),
             group: "release-managers".into(),
-            group_type: Some("standard".into()),
-            owner: Some("alice".into()),
-            email: Some("release-managers@example.com".into()),
-            full_name: Some("Release Managers".into()),
-            members: Some("alice erin".into()),
-            update: Some(1_739_900_000),
-            access: Some(1_740_000_000),
-            access_count: Some(312),
-            auth_method: Some("perforce".into()),
+            max_results: Some(50_000),
+            max_scan_rows: Some(1_000),
+            max_lock_time: Some(120),
+            max_open_files: Some(100),
+            timeout: Some(300),
+            password_timeout: Some(0),
+            is_sub_group: Some(false),
+            is_owner: Some(true),
+            is_user: Some(false),
+            max_memory: Some(0),
+            user: None,
         },
         P4Group {
             commit_server: COMMIT_US_WEST.into(),
             commit_group: COMMIT_US_WEST.into(),
             server_id: COMMIT_US_WEST.into(),
             group: "ci-runners".into(),
-            group_type: Some("virtual".into()),
-            owner: Some("build-service".into()),
-            email: None,
-            full_name: None,
-            members: None,
-            update: Some(1_736_480_000),
-            access: Some(1_740_000_000),
-            access_count: Some(128_402),
-            auth_method: Some("none".into()),
+            max_results: Some(50_000),
+            max_scan_rows: Some(1_000),
+            max_lock_time: Some(120),
+            max_open_files: Some(100),
+            timeout: Some(300),
+            password_timeout: Some(0),
+            is_sub_group: Some(false),
+            is_owner: Some(false),
+            is_user: Some(false),
+            max_memory: None,
+            user: None,
         },
         P4Group {
             commit_server: COMMIT_EU_CENTRAL.into(),
             commit_group: COMMIT_EU_CENTRAL.into(),
             server_id: COMMIT_EU_CENTRAL.into(),
             group: "eu-devops".into(),
-            group_type: Some("standard".into()),
-            owner: Some("franz".into()),
-            email: Some("eu-devops@example.com".into()),
-            full_name: Some("EU DevOps".into()),
-            members: Some("franz lena hana".into()),
-            update: Some(1_739_500_000),
-            access: Some(1_740_000_000),
-            access_count: Some(812),
-            auth_method: Some("ldap".into()),
+            max_results: Some(25_000),
+            max_scan_rows: Some(500),
+            max_lock_time: Some(60),
+            max_open_files: Some(50),
+            timeout: Some(120),
+            password_timeout: Some(24),
+            is_sub_group: Some(true),
+            is_owner: Some(false),
+            is_user: Some(false),
+            max_memory: Some(0),
+            user: Some("franz".into()),
         },
         P4Group {
             commit_server: COMMIT_EU_CENTRAL.into(),
             commit_group: COMMIT_EU_CENTRAL.into(),
             server_id: COMMIT_EU_CENTRAL.into(),
             group: "tools-team".into(),
-            group_type: Some("standard".into()),
-            owner: Some("franz".into()),
-            email: Some("tools@example.com".into()),
-            full_name: Some("EU Tools Team".into()),
-            members: Some("franz lena".into()),
-            update: Some(1_739_200_000),
-            access: Some(1_739_900_000),
-            access_count: Some(97),
-            auth_method: Some("ldap".into()),
+            max_results: Some(25_000),
+            max_scan_rows: Some(500),
+            max_lock_time: Some(60),
+            max_open_files: Some(50),
+            timeout: Some(120),
+            password_timeout: Some(24),
+            is_sub_group: Some(false),
+            is_owner: Some(true),
+            is_user: Some(false),
+            max_memory: None,
+            user: None,
         },
     ]
 }
@@ -965,7 +976,7 @@ mod tests {
 
     /// Every mock group is attributed to one of the two mock commit servers,
     /// carries the full `p4 -ztag groups` field set (including the optional
-    /// fields some groups omit), and answers to `commitServer` filters spelled
+    /// tags some servers omit), and answers to `commitServer` filters spelled
     /// either as the `ServerID` or the `p4` server name.
     #[tokio::test]
     async fn mock_groups_are_attributed_to_both_commit_servers() {
@@ -989,21 +1000,26 @@ mod tests {
             .iter()
             .find(|group| group.group == "gamedevs")
             .expect("gamedevs group");
-        assert_eq!(gamedevs.group_type.as_deref(), Some("standard"));
-        assert_eq!(gamedevs.owner.as_deref(), Some("alice"));
-        assert_eq!(gamedevs.email.as_deref(), Some("gamedevs@example.com"));
-        assert_eq!(gamedevs.full_name.as_deref(), Some("Game Developers"));
-        assert_eq!(gamedevs.members.as_deref(), Some("alice bob carol dave"));
-        assert_eq!(gamedevs.access_count, Some(4_521));
+        assert_eq!(gamedevs.max_results, Some(50_000));
+        assert_eq!(gamedevs.max_scan_rows, Some(1_000));
+        assert_eq!(gamedevs.max_lock_time, Some(120));
+        assert_eq!(gamedevs.max_open_files, Some(100));
+        assert_eq!(gamedevs.timeout, Some(300));
+        assert_eq!(gamedevs.password_timeout, Some(0));
+        assert_eq!(gamedevs.is_sub_group, Some(false));
+        assert_eq!(gamedevs.is_owner, Some(true));
+        assert_eq!(gamedevs.is_user, Some(false));
+        assert_eq!(gamedevs.max_memory, Some(0));
+        assert_eq!(gamedevs.user.as_deref(), Some("gamedevs-owner"));
 
-        // Groups without optional fields serialize them as null.
+        // Groups without the optional tags serialize them as null.
         let runners = groups
             .iter()
             .find(|group| group.group == "ci-runners")
             .expect("ci-runners group");
-        assert!(runners.email.is_none());
-        assert!(runners.full_name.is_none());
-        assert!(runners.members.is_none());
+        assert!(runners.max_memory.is_none());
+        assert!(runners.user.is_none());
+        assert_eq!(runners.is_owner, Some(false));
     }
 
     /// `commitServer` filters narrow the mock groups to the matching commit

@@ -178,22 +178,26 @@ export interface P4Group {
   serverId: string;
   /** Group name reported by `p4 -ztag groups`. */
   group: string;
-  /** Group type (`standard`, `virtual`, ...); `null` when not reported. */
-  groupType: string | null;
-  /** Owner of the group; `null` when not reported. */
-  owner: string | null;
-  /** Email address; `null` when the server omits it. */
-  email: string | null;
-  /** Full name; `null` when the server omits it. */
-  fullName: string | null;
-  /** Space-separated member list; `null` for empty groups. */
-  members: string | null;
-  /** Last update time (unix epoch seconds) reported by `p4 -ztag groups`. */
-  update: number | null;
-  /** Last access time (unix epoch seconds) reported by `p4 -ztag groups`. */
-  access: number | null;
-  /** Number of times the group has been accessed/referenced. */
-  accessCount: number | null;
-  /** Authentication method (`perforce`, `ldap`, ...); `null` when not reported. */
-  authMethod: string | null;
+  /** Maximum results reported for this group; `null` when not reported. */
+  maxResults: number | null;
+  /** Maximum scan rows reported for this group; `null` when not reported. */
+  maxScanRows: number | null;
+  /** Maximum lock time in seconds; `null` when not reported. */
+  maxLockTime: number | null;
+  /** Maximum open files reported for this group; `null` when not reported. */
+  maxOpenFiles: number | null;
+  /** Idle timeout in seconds; `null` when not reported. */
+  timeout: number | null;
+  /** Password timeout in hours; `null` when not reported. */
+  passwordTimeout: number | null;
+  /** Whether this group is a subgroup; `null` when not reported. */
+  isSubGroup: boolean | null;
+  /** Owner role flag reported by the server; `null` when not reported. */
+  isOwner: boolean | null;
+  /** User role flag reported by the server; `null` when not reported. */
+  isUser: boolean | null;
+  /** Maximum memory; only some server versions/configurations report it. */
+  maxMemory: number | null;
+  /** User associated with this group (e.g. LDAP-bound account); `null` when not reported. */
+  user: string | null;
 }

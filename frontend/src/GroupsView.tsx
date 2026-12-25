@@ -2,45 +2,19 @@ import { Group as GroupIcon, RefreshCw, Search } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import CommitServerFilter, { CommitServerBadge } from './CommitServerFilter';
 import type { P4Group, TopologySnapshot } from './types';
-import {
-  commitServerMatches,
-  formatTimestamp,
-  groupMatchesQuery,
-  primaryCommitServerId,
-  uniqueCommitServers,
-} from './utils';
+import { groupMatchesQuery, commitServerMatches, primaryCommitServerId, uniqueCommitServers } from './utils';
 
-/** Badge tone for a Perforce group type (`standard`, `virtual`, ...). */
-const GROUP_TYPE_BADGE: Record<string, string> = {
-  standard:
-    'bg-slate-500/10 text-slate-600 ring-1 ring-slate-500/30 dark:bg-slate-500/15 dark:text-slate-300',
-  virtual:
+/** Badge tone for a Perforce group role flag (`isSubGroup`, `isOwner`, `isUser`). */
+const ROLE_BADGE: Record<'sub-group' | 'owner' | 'user', string> = {
+  'sub-group':
     'bg-sky-500/10 text-sky-700 ring-1 ring-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300',
-};
-
-const GROUP_TYPE_BADGE_FALLBACK =
-  'bg-slate-500/10 text-slate-600 ring-1 ring-slate-500/30 dark:bg-slate-500/15 dark:text-slate-300';
-
-/** Badge tone for a Perforce authentication method (`perforce`, `ldap`, ...). */
-const AUTH_BADGE: Record<string, string> = {
-  perforce:
+  owner:
     'bg-emerald-500/10 text-emerald-700 ring-1 ring-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300',
-  ldap: 'bg-sky-500/10 text-sky-700 ring-1 ring-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300',
-  winid:
+  user:
     'bg-violet-500/10 text-violet-700 ring-1 ring-violet-500/30 dark:bg-violet-500/15 dark:text-violet-300',
-  sso: 'bg-indigo-500/10 text-indigo-700 ring-1 ring-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300',
-  none: 'bg-rose-500/10 text-rose-700 ring-1 ring-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300',
 };
 
-const AUTH_BADGE_FALLBACK =
-  'bg-slate-500/10 text-slate-600 ring-1 ring-slate-500/30 dark:bg-slate-500/15 dark:text-slate-300';
-
-function badgeTone(badge: Record<string, string>, fallback: string, value: string | null): string {
-  const key = value?.trim().toLowerCase() ?? '';
-  return badge[key] ?? fallback;
-}
-
-/** Renders an optional field, falling back to an em-dash like the other views. */
+/** Renders an optional string field, falling back to an em-dash like the other views. */
 function OptionalCell({ value }: { value: string | null }) {
   if (!value) {
     return <span className="text-slate-400 dark:text-slate-500">—</span>;
@@ -48,7 +22,20 @@ function OptionalCell({ value }: { value: string | null }) {
   return <span>{value}</span>;
 }
 
+/** Renders an optional numeric limit/timeout, falling back to an em-dash. */
+function NumericCell({ value }: { value: number | null }) {
+  if (value === null) {
+    return <span className="text-slate-400 dark:text-slate-500">—</span>;
+  }
+  return <span>{value.toLocaleString()}</span>;
+}
+
 function GroupRow({ group }: { group: P4Group }) {
+  const roles: Array<{ label: 'sub-group' | 'owner' | 'user'; active: boolean | null }> = [
+    { label: 'sub-group', active: group.isSubGroup },
+    { label: 'owner', active: group.isOwner },
+    { label: 'user', active: group.isUser },
+  ];
   return (
     <tr className="border-b border-slate-200 last:border-b-0 dark:border-slate-800/80">
       <td className="whitespace-nowrap px-4 py-3">
@@ -61,48 +48,46 @@ function GroupRow({ group }: { group: P4Group }) {
         <CommitServerBadge commitServer={group.commitServer} />
       </td>
       <td className="whitespace-nowrap px-4 py-3">
-        {group.groupType ? (
-          <span
-            className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-medium capitalize ${badgeTone(GROUP_TYPE_BADGE, GROUP_TYPE_BADGE_FALLBACK, group.groupType)}`}
-          >
-            {group.groupType}
-          </span>
-        ) : (
-          <span className="text-slate-400 dark:text-slate-500">—</span>
-        )}
+        <span className="inline-flex flex-wrap items-center gap-1">
+          {roles.some((role) => role.active === true) ? (
+            roles
+              .filter((role) => role.active === true)
+              .map((role) => (
+                <span
+                  key={role.label}
+                  className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium ${ROLE_BADGE[role.label]}`}
+                >
+                  {role.label}
+                </span>
+              ))
+          ) : (
+            <span className="text-slate-400 dark:text-slate-500">—</span>
+          )}
+        </span>
       </td>
-      <td className="whitespace-nowrap px-4 py-3">
-        {group.authMethod ? (
-          <span
-            className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-medium ${badgeTone(AUTH_BADGE, AUTH_BADGE_FALLBACK, group.authMethod)}`}
-          >
-            {group.authMethod}
-          </span>
-        ) : (
-          <span className="text-slate-400 dark:text-slate-500">—</span>
-        )}
+      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-slate-700 dark:text-slate-300">
+        <NumericCell value={group.maxResults} />
+      </td>
+      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-slate-700 dark:text-slate-300">
+        <NumericCell value={group.maxScanRows} />
+      </td>
+      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-slate-700 dark:text-slate-300">
+        <NumericCell value={group.maxLockTime} />
+      </td>
+      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-slate-700 dark:text-slate-300">
+        <NumericCell value={group.maxOpenFiles} />
+      </td>
+      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-slate-700 dark:text-slate-300">
+        <NumericCell value={group.timeout} />
+      </td>
+      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-slate-700 dark:text-slate-300">
+        <NumericCell value={group.passwordTimeout} />
+      </td>
+      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-slate-700 dark:text-slate-300">
+        <NumericCell value={group.maxMemory} />
       </td>
       <td className="whitespace-nowrap px-4 py-3 text-sm text-slate-700 dark:text-slate-300">
-        <OptionalCell value={group.owner} />
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 text-sm text-slate-700 dark:text-slate-300">
-        <OptionalCell value={group.members} />
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 text-sm text-slate-700 dark:text-slate-300">
-        <OptionalCell value={group.email} />
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 text-sm text-slate-700 dark:text-slate-300">
-        <OptionalCell value={group.fullName} />
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 text-xs text-slate-500 dark:text-slate-400">
-        {group.access !== null ? (
-          formatTimestamp(group.access)
-        ) : (
-          <span className="text-slate-400 dark:text-slate-500">—</span>
-        )}
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 text-right font-mono text-xs text-slate-500 dark:text-slate-400">
-        {group.accessCount !== null ? group.accessCount.toLocaleString() : '—'}
+        <OptionalCell value={group.user} />
       </td>
     </tr>
   );
@@ -268,7 +253,7 @@ export default function GroupsView() {
             type="search"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search group, owner, member, email…"
+            placeholder="Search group, user…"
             aria-label="Search Perforce groups"
             className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500/50 focus:outline-none focus:ring-1 focus:ring-indigo-500/30 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-100 dark:placeholder:text-slate-500"
           />
@@ -322,14 +307,15 @@ export default function GroupsView() {
                   <tr className="border-b border-slate-200 text-xs uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:text-slate-400">
                     <th scope="col" className="px-4 py-3 font-medium">Group</th>
                     <th scope="col" className="px-4 py-3 font-medium">Commit Server</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Type</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Auth</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Owner</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Members</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Email</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Full Name</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Last Access</th>
-                    <th scope="col" className="px-4 py-3 text-right font-medium">Access Count</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Roles</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Max Results</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Max Scan Rows</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Max Lock Time</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Max Open Files</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Timeout</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Password Timeout</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Max Memory</th>
+                    <th scope="col" className="px-4 py-3 font-medium">User</th>
                   </tr>
                 </thead>
                 <tbody>

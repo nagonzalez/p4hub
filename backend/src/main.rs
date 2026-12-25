@@ -1347,29 +1347,30 @@ mod tests {
             .iter()
             .find(|group| group["group"] == "gamedevs")
             .expect("gamedevs");
-        assert_eq!(gamedevs["groupType"], "standard");
-        assert_eq!(gamedevs["owner"], "alice");
-        assert_eq!(gamedevs["email"], "gamedevs@example.com");
-        assert_eq!(gamedevs["fullName"], "Game Developers");
-        assert_eq!(gamedevs["members"], "alice bob carol dave");
-        assert_eq!(gamedevs["update"], 1_740_000_000);
-        assert_eq!(gamedevs["access"], 1_740_086_400);
-        assert_eq!(gamedevs["accessCount"], 4_521);
-        assert_eq!(gamedevs["authMethod"], "perforce");
+        assert_eq!(gamedevs["maxResults"], 50_000);
+        assert_eq!(gamedevs["maxScanRows"], 1_000);
+        assert_eq!(gamedevs["maxLockTime"], 120);
+        assert_eq!(gamedevs["maxOpenFiles"], 100);
+        assert_eq!(gamedevs["timeout"], 300);
+        assert_eq!(gamedevs["passwordTimeout"], 0);
+        assert_eq!(gamedevs["isSubGroup"], false);
+        assert_eq!(gamedevs["isOwner"], true);
+        assert_eq!(gamedevs["isUser"], false);
+        assert_eq!(gamedevs["maxMemory"], 0);
+        assert_eq!(gamedevs["user"], "gamedevs-owner");
         assert_eq!(gamedevs["commitServer"], "commit-us-west");
         assert_eq!(gamedevs["commitGroup"], "commit-us-west");
         assert_eq!(gamedevs["serverId"], "commit-us-west");
 
-        // Groups without optional fields serialize them as null without
+        // Groups without the optional tags serialize them as null without
         // breaking the record.
         let runners = groups
             .iter()
             .find(|group| group["group"] == "ci-runners")
             .expect("ci-runners");
-        assert!(runners["email"].is_null());
-        assert!(runners["fullName"].is_null());
-        assert!(runners["members"].is_null());
-        assert_eq!(runners["groupType"], "virtual");
+        assert!(runners["maxMemory"].is_null());
+        assert!(runners["user"].is_null());
+        assert_eq!(runners["isOwner"], false);
     }
 
     /// `?commitServer=` / `?commitGroup=` narrow the group list to the

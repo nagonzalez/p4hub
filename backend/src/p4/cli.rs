@@ -749,31 +749,35 @@ pub fn user_from_record(record: &HashMap<String, String>) -> Option<P4User> {
 /// Maps one `p4 -ztag groups` record onto a typed [`P4Group`], preserving
 /// every field reported by real `p4 -ztag groups` output.
 ///
-/// Real servers omit some fields for some groups (groups without an `email`
-/// or `FullName` are common), so those stay optional. Records without a
-/// `Group` name are skipped. [`P4Group::commit_server`] is stamped by the
+/// Some tags (`maxMemory`, `user`, ...) are only reported by certain server
+/// versions/configurations, so those stay optional. Records without a `group`
+/// name are skipped. [`P4Group::commit_server`] is stamped by the
 /// multi-commit fan-out in [`P4Client::list_groups`](super::P4Client::list_groups).
 pub fn group_from_record(record: &HashMap<String, String>) -> Option<P4Group> {
-    let group = ztag_field(record, &["Group", "group"])?.to_string();
+    let group = ztag_field(record, &["group", "Group"])?.to_string();
     Some(P4Group {
         commit_server: String::new(),
         commit_group: String::new(),
         server_id: String::new(),
         group,
-        group_type: ztag_field(record, &["Type", "type", "GroupType", "grouptype"])
-            .map(str::to_string),
-        owner: ztag_field(record, &["Owner", "owner"]).map(str::to_string),
-        email: ztag_field(record, &["Email", "email"]).map(str::to_string),
-        full_name: ztag_field(record, &["FullName", "fullName", "fullname"]).map(str::to_string),
-        members: ztag_field(record, &["Members", "members"]).map(str::to_string),
-        update: ztag_field(record, &["Update", "update"])
-            .and_then(|update| update.parse::<i64>().ok()),
-        access: ztag_field(record, &["Access", "access"])
-            .and_then(|access| access.parse::<i64>().ok()),
-        access_count: ztag_field(record, &["AccessCount", "accessCount", "accesscount"])
-            .and_then(|count| count.parse::<u64>().ok()),
-        auth_method: ztag_field(record, &["AuthMethod", "authMethod", "authmethod"])
-            .map(str::to_string),
+        max_results: ztag_field(record, &["maxResults", "MaxResults"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        max_scan_rows: ztag_field(record, &["maxScanRows", "MaxScanRows"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        max_lock_time: ztag_field(record, &["maxLockTime", "MaxLockTime"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        max_open_files: ztag_field(record, &["maxOpenFiles", "MaxOpenFiles"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        timeout: ztag_field(record, &["timeout", "Timeout"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        password_timeout: ztag_field(record, &["passwordTimeout", "PasswordTimeout"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        is_sub_group: ztag_bool(ztag_field(record, &["isSubGroup", "IsSubGroup"])),
+        is_owner: ztag_bool(ztag_field(record, &["isOwner", "IsOwner"])),
+        is_user: ztag_bool(ztag_field(record, &["isUser", "IsUser"])),
+        max_memory: ztag_field(record, &["maxMemory", "MaxMemory"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        user: ztag_field(record, &["user", "User"]).map(str::to_string),
     })
 }
 
@@ -1558,27 +1562,33 @@ Reviewed-by: QA. Fixes #4812.
     }
 
     /// Realistic `p4 -ztag groups` fixture: one fully populated group and one
-    /// group omitting the optional `email`/`FullName`/`Members` fields, shaped
-    /// like verbatim server output.
+    /// group omitting the optional `maxMemory`/`user` tags some server
+    /// versions/configurations do not report, shaped like verbatim server
+    /// output.
     const GROUPS_FIXTURE: &str = "\
-... Group gamedevs
-... Type standard
-... Owner alice
-... Email gamedevs@example.com
-... FullName Game Developers
-... Members alice bob dave
-... Update 1740000000
-... Access 1740086400
-... AccessCount 4521
-... AuthMethod perforce
+... group gamedevs
+... maxResults 50000
+... maxScanRows 1000
+... maxLockTime 120
+... maxOpenFiles 100
+... timeout 300
+... passwordTimeout 0
+... isSubGroup false
+... isOwner true
+... isUser false
+... maxMemory 0
+... user gamedevs-owner
 
-... Group ci-builders
-... Type standard
-... Owner build-service
-... Update 1736480000
-... Access 1740000000
-... AccessCount 128402
-... AuthMethod none
+... group ci-builders
+... maxResults 50000
+... maxScanRows 1000
+... maxLockTime 120
+... maxOpenFiles 100
+... timeout 300
+... passwordTimeout 0
+... isSubGroup false
+... isOwner false
+... isUser false
 ";
 
     #[test]
@@ -1588,31 +1598,31 @@ Reviewed-by: QA. Fixes #4812.
 
         let gamedevs = group_from_record(&records[0]).expect("gamedevs");
         assert_eq!(gamedevs.group, "gamedevs");
-        assert_eq!(gamedevs.group_type.as_deref(), Some("standard"));
-        assert_eq!(gamedevs.owner.as_deref(), Some("alice"));
-        assert_eq!(gamedevs.email.as_deref(), Some("gamedevs@example.com"));
-        assert_eq!(gamedevs.full_name.as_deref(), Some("Game Developers"));
-        assert_eq!(gamedevs.members.as_deref(), Some("alice bob dave"));
-        assert_eq!(gamedevs.update, Some(1_740_000_000));
-        assert_eq!(gamedevs.access, Some(1_740_086_400));
-        assert_eq!(gamedevs.access_count, Some(4_521));
-        assert_eq!(gamedevs.auth_method.as_deref(), Some("perforce"));
+        assert_eq!(gamedevs.max_results, Some(50_000));
+        assert_eq!(gamedevs.max_scan_rows, Some(1_000));
+        assert_eq!(gamedevs.max_lock_time, Some(120));
+        assert_eq!(gamedevs.max_open_files, Some(100));
+        assert_eq!(gamedevs.timeout, Some(300));
+        assert_eq!(gamedevs.password_timeout, Some(0));
+        assert_eq!(gamedevs.is_sub_group, Some(false));
+        assert_eq!(gamedevs.is_owner, Some(true));
+        assert_eq!(gamedevs.is_user, Some(false));
+        assert_eq!(gamedevs.max_memory, Some(0));
+        assert_eq!(gamedevs.user.as_deref(), Some("gamedevs-owner"));
 
-        // Optional fields real servers omit for other groups stay `None`
+        // Optional tags some servers omit for other groups stay `None`
         // instead of failing the record.
         let builders = group_from_record(&records[1]).expect("ci-builders");
         assert_eq!(builders.group, "ci-builders");
-        assert_eq!(builders.email, None);
-        assert_eq!(builders.full_name, None);
-        assert_eq!(builders.members, None);
-        assert_eq!(builders.owner.as_deref(), Some("build-service"));
-        assert_eq!(builders.access_count, Some(128_402));
-        assert_eq!(builders.auth_method.as_deref(), Some("none"));
+        assert_eq!(builders.max_results, Some(50_000));
+        assert_eq!(builders.is_owner, Some(false));
+        assert_eq!(builders.max_memory, None);
+        assert_eq!(builders.user, None);
     }
 
     #[test]
     fn group_from_record_skips_records_without_a_group_name() {
-        let record = HashMap::from([("Update".to_string(), "1740000000".to_string())]);
+        let record = HashMap::from([("maxResults".to_string(), "50000".to_string())]);
         assert!(group_from_record(&record).is_none());
     }
 
@@ -2809,15 +2819,15 @@ esac"#
 *groups*)
   case "$*" in
   *p4a*) printf '%s\n' \
-    '... Group gamedevs' '... Type standard' '... Owner alice' \
-    '... Email gamedevs@example.com' '... FullName Game Developers' \
-    '... Members alice bob' '... Update 1740000000' '... Access 1740086400' \
-    '... AccessCount 4521' '... AuthMethod perforce' ;;
+    '... group gamedevs' '... maxResults 50000' '... maxScanRows 1000' \
+    '... maxLockTime 120' '... maxOpenFiles 100' '... timeout 300' \
+    '... passwordTimeout 0' '... isSubGroup false' '... isOwner true' \
+    '... isUser false' '... maxMemory 0' ;;
   *) printf '%s\n' \
-    '... Group tools-team' '... Type standard' '... Owner franz' \
-    '... Email tools@example.com' '... FullName EU Tools Team' \
-    '... Members franz lena' '... Update 1739500000' '... Access 1740000000' \
-    '... AccessCount 812' '... AuthMethod ldap' ;;
+    '... group tools-team' '... maxResults 50000' '... maxScanRows 1000' \
+    '... maxLockTime 120' '... maxOpenFiles 100' '... timeout 300' \
+    '... passwordTimeout 0' '... isSubGroup false' '... isOwner false' \
+    '... isUser false' '... user franz' ;;
   esac
   ;;
 esac"#,
@@ -3047,15 +3057,17 @@ esac"#,
 
             // The complete `p4 -ztag groups` field set survives parsing.
             let gamedevs = &groups[0];
-            assert_eq!(gamedevs.group_type.as_deref(), Some("standard"));
-            assert_eq!(gamedevs.owner.as_deref(), Some("alice"));
-            assert_eq!(gamedevs.email.as_deref(), Some("gamedevs@example.com"));
-            assert_eq!(gamedevs.full_name.as_deref(), Some("Game Developers"));
-            assert_eq!(gamedevs.members.as_deref(), Some("alice bob"));
-            assert_eq!(gamedevs.update, Some(1_740_000_000));
-            assert_eq!(gamedevs.access, Some(1_740_086_400));
-            assert_eq!(gamedevs.access_count, Some(4_521));
-            assert_eq!(gamedevs.auth_method.as_deref(), Some("perforce"));
+            assert_eq!(gamedevs.max_results, Some(50_000));
+            assert_eq!(gamedevs.max_scan_rows, Some(1_000));
+            assert_eq!(gamedevs.max_lock_time, Some(120));
+            assert_eq!(gamedevs.max_open_files, Some(100));
+            assert_eq!(gamedevs.timeout, Some(300));
+            assert_eq!(gamedevs.password_timeout, Some(0));
+            assert_eq!(gamedevs.is_sub_group, Some(false));
+            assert_eq!(gamedevs.is_owner, Some(true));
+            assert_eq!(gamedevs.is_user, Some(false));
+            assert_eq!(gamedevs.max_memory, Some(0));
+            assert_eq!(gamedevs.user, None);
             // Composite commit-server identity is stamped per connection.
             assert_eq!(gamedevs.commit_group, "commit-a");
             assert_eq!(gamedevs.server_id, "commit-a");
@@ -3068,6 +3080,9 @@ esac"#,
                 .expect("filtered groups");
             let names: Vec<&str> = filtered.iter().map(|group| group.group.as_str()).collect();
             assert_eq!(names, vec!["tools-team"]);
+            // Optional tags only some servers report parse when present.
+            assert_eq!(filtered[0].user.as_deref(), Some("franz"));
+            assert_eq!(filtered[0].max_memory, None);
             assert!(client.list_groups(Some(&[])).await.unwrap().is_empty());
             assert!(client
                 .list_groups(Some(&filters("commit-zzz")))
@@ -3093,7 +3108,9 @@ esac"#,
   ;;
 *groups*)
   case "$*" in
-  *p4a*) printf '%s\n' '... Group gamedevs' '... Owner alice' ;;
+  *p4a*) printf '%s\n' \
+    '... group gamedevs' '... maxResults 50000' '... isSubGroup false' \
+    '... isOwner true' '... isUser false' ;;
   *) echo 'User not authorized to run this command.' >&2; exit 1 ;;
   esac
   ;;

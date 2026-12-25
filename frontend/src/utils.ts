@@ -64,18 +64,14 @@ export function userMatchesQuery(user: P4User, query: string): boolean {
   );
 }
 
-/** Case-insensitive group search across name, owner, email, full name, type, and members. */
+/** Case-insensitive group search across the group name and the optional user tag. */
 export function groupMatchesQuery(group: P4Group, query: string): boolean {
   if (!query) return true;
   const needle = query.trim().toLowerCase();
   if (!needle) return true;
   return (
     group.group.toLowerCase().includes(needle) ||
-    (group.owner?.toLowerCase().includes(needle) ?? false) ||
-    (group.email?.toLowerCase().includes(needle) ?? false) ||
-    (group.fullName?.toLowerCase().includes(needle) ?? false) ||
-    (group.groupType?.toLowerCase().includes(needle) ?? false) ||
-    (group.members?.toLowerCase().includes(needle) ?? false)
+    (group.user?.toLowerCase().includes(needle) ?? false)
   );
 }
 
