@@ -299,7 +299,7 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 6);
 
         let call_req = Request::builder()
             .method("POST")
