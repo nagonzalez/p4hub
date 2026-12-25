@@ -1,4 +1,4 @@
-import type { ServerRole } from './types';
+import type { ServerRole, Stream } from './types';
 
 export function formatUptime(seconds: number): string {
   if (seconds <= 0) return '0m';
@@ -26,4 +26,22 @@ export function formatRole(role: ServerRole): string {
     case 'build-replica':
       return 'Build Replica';
   }
+}
+
+export type StreamKind = 'mainline' | 'development' | 'release' | 'group';
+
+/**
+ * Classifies a stream into a hierarchy badge from its path segments.
+ *
+ * Conventional Helix Core naming puts the stream role right below the depot
+ * (e.g. `//game/main`, `//game/dev`, `//game/rel/r2025.2`); anything else is a
+ * group/unclassified stream.
+ */
+export function streamKind(stream: Stream): StreamKind {
+  const segments = stream.stream.toLowerCase().split('/').filter(Boolean).slice(1);
+  const role = segments[0] ?? '';
+  if (role === 'main') return 'mainline';
+  if (role.startsWith('dev')) return 'development';
+  if (role.startsWith('rel')) return 'release';
+  return 'group';
 }

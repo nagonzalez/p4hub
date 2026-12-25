@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { formatLag, formatRole, formatUptime } from './utils';
+import { formatLag, formatRole, formatUptime, streamKind } from './utils';
+import type { Stream } from './types';
 
 describe('formatters', () => {
   it('formats uptime across minutes, hours, and days', () => {
@@ -18,5 +19,28 @@ describe('formatters', () => {
   it('formats server role labels', () => {
     expect(formatRole('commit-server')).toBe('Commit Server');
     expect(formatRole('edge-server')).toBe('Edge Server');
+  });
+});
+
+describe('streamKind', () => {
+  const stream = (path: string): Stream => ({
+    stream: path,
+    name: path,
+    depot: path.split('/')[2] ?? '',
+    streamType: 'unpublished',
+    parent: null,
+    owner: 'team',
+    description: '',
+  });
+
+  it('classifies conventional mainline, development, and release streams', () => {
+    expect(streamKind(stream('//game/main'))).toBe('mainline');
+    expect(streamKind(stream('//game/dev'))).toBe('development');
+    expect(streamKind(stream('//game/rel/r2025.2'))).toBe('release');
+  });
+
+  it('falls back to group for non-conventional stream names', () => {
+    expect(streamKind(stream('//game/hotfix/cpu-perf'))).toBe('group');
+    expect(streamKind(stream('//tools/automation'))).toBe('group');
   });
 });

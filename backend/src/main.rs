@@ -21,6 +21,8 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
     let mut app = Router::new()
         .route("/api/v1/health", get(api::health))
         .route("/api/v1/topology", get(api::topology))
+        .route("/api/v1/depots", get(api::depots))
+        .route("/api/v1/streams", get(api::streams))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -173,7 +175,7 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 4);
 
         let call_req = Request::builder()
             .method("POST")
@@ -195,5 +197,118 @@ mod tests {
         let call_json: Value = serde_json::from_slice(&call_body).unwrap();
         let text = call_json["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("p4-commit-01"));
+    }
+
+    #[tokio::test]
+    async fn depots_endpoint_returns_mock_depots() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/depots")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let depots = json.as_array().unwrap();
+        assert_eq!(depots.len(), 4);
+
+        let game = depots
+            .iter()
+            .find(|d| d["name"] == "//game")
+            .expect("game depot");
+        assert_eq!(game["depotType"], "stream");
+        assert_eq!(game["map"], "//game/...");
+        assert_eq!(game["streamDepth"], 2);
+        let spec = depots
+            .iter()
+            .find(|d| d["name"] == "//spec")
+            .expect("spec depot");
+        assert_eq!(spec["depotType"], "spec");
+        assert!(spec["streamDepth"].is_null());
+    }
+
+    #[tokio::test]
+    async fn streams_endpoint_returns_mock_streams_and_supports_depot_filter() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/streams")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 6);
+
+        let filtered = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/streams?depot=//engine")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered.status(), StatusCode::OK);
+        let body = to_bytes(filtered.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let streams = json.as_array().unwrap();
+        assert_eq!(streams.len(), 2);
+        assert!(streams.iter().all(|s| s["depot"] == "engine"));
+    }
+
+    #[tokio::test]
+    async fn mcp_depots_and_streams_tools_work() {
+        let list_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "p4_list_depots", "arguments": {} }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let list_res = test_app().oneshot(list_req).await.unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
+        let list_json: Value = serde_json::from_slice(&list_body).unwrap();
+        let text = list_json["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("//game"));
+        assert!(text.contains("//engine"));
+
+        let call_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "p4_list_streams", "arguments": { "depot": "game" } }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let call_res = test_app().oneshot(call_req).await.unwrap();
+        assert_eq!(call_res.status(), StatusCode::OK);
+        let call_body = to_bytes(call_res.into_body(), usize::MAX).await.unwrap();
+        let call_json: Value = serde_json::from_slice(&call_body).unwrap();
+        let text = call_json["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("//game/main"));
+        assert!(!text.contains("//engine"));
     }
 }

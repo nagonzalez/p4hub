@@ -46,3 +46,21 @@ export interface TopologySnapshot {
   servers: ServerNode[];
   groups: CommitServerGroup[];
 }
+
+export interface Depot {
+  name: string;
+  depotType: string;
+  map: string;
+  description: string;
+  streamDepth: number | null;
+}
+
+export interface Stream {
+  stream: string;
+  name: string;
+  depot: string;
+  streamType: string;
+  parent: string | null;
+  owner: string;
+  description: string;
+}

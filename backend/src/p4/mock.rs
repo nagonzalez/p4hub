@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 
 use super::{
-    summarize_servers, HealthStatus, P4Client, P4Error, ServerNode, ServerRole, TopologySnapshot,
+    normalize_depot_filter, summarize_servers, Depot, HealthStatus, P4Client, P4Error, ServerNode,
+    ServerRole, Stream, TopologySnapshot,
 };
 
 /// Realistic multi-site enterprise Helix Core mock dataset with multiple commit
@@ -9,10 +10,117 @@ use super::{
 #[derive(Debug, Default, Clone)]
 pub struct MockP4Client;
 
+fn mock_depots() -> Vec<Depot> {
+    vec![
+        Depot {
+            name: "//game".into(),
+            depot_type: "stream".into(),
+            map: "//game/...".into(),
+            description: "Core game source, content, and build configuration.".into(),
+            stream_depth: Some(2),
+        },
+        Depot {
+            name: "//engine".into(),
+            depot_type: "stream".into(),
+            map: "//engine/...".into(),
+            description: "Proprietary engine, runtime, and platform libraries.".into(),
+            stream_depth: Some(1),
+        },
+        Depot {
+            name: "//tools".into(),
+            depot_type: "stream".into(),
+            map: "//tools/...".into(),
+            description: "Internal tooling, pipelines, and automation scripts.".into(),
+            stream_depth: Some(0),
+        },
+        Depot {
+            name: "//spec".into(),
+            depot_type: "spec".into(),
+            map: "//spec/...".into(),
+            description: "Type tables, forms, and shared spec definitions.".into(),
+            stream_depth: None,
+        },
+    ]
+}
+
+fn mock_streams() -> Vec<Stream> {
+    vec![
+        Stream {
+            stream: "//game/main".into(),
+            name: "main".into(),
+            depot: "game".into(),
+            stream_type: "mainline".into(),
+            parent: None,
+            owner: "gamedevs".into(),
+            description: "Mainline game stream; always shippable.".into(),
+        },
+        Stream {
+            stream: "//game/dev".into(),
+            name: "dev".into(),
+            depot: "game".into(),
+            stream_type: "development".into(),
+            parent: Some("//game/main".into()),
+            owner: "gamedevs".into(),
+            description: "Integration stream for day-to-day game development.".into(),
+        },
+        Stream {
+            stream: "//game/rel/r2025.2".into(),
+            name: "rel/r2025.2".into(),
+            depot: "game".into(),
+            stream_type: "release".into(),
+            parent: Some("//game/dev".into()),
+            owner: "release-eng".into(),
+            description: "Release branch for the 2025.2 shipping milestone.".into(),
+        },
+        Stream {
+            stream: "//engine/main".into(),
+            name: "main".into(),
+            depot: "engine".into(),
+            stream_type: "mainline".into(),
+            parent: None,
+            owner: "engine-team".into(),
+            description: "Mainline engine stream.".into(),
+        },
+        Stream {
+            stream: "//engine/dev".into(),
+            name: "dev".into(),
+            depot: "engine".into(),
+            stream_type: "development".into(),
+            parent: Some("//engine/main".into()),
+            owner: "engine-team".into(),
+            description: "Engine integration stream for platform work.".into(),
+        },
+        Stream {
+            stream: "//tools/main".into(),
+            name: "main".into(),
+            depot: "tools".into(),
+            stream_type: "mainline".into(),
+            parent: None,
+            owner: "tools-team".into(),
+            description: "Mainline pipeline and automation tools.".into(),
+        },
+    ]
+}
+
 #[async_trait]
 impl P4Client for MockP4Client {
     fn provider_name(&self) -> &'static str {
         "mock"
+    }
+
+    async fn list_depots(&self) -> Result<Vec<Depot>, P4Error> {
+        Ok(mock_depots())
+    }
+
+    async fn list_streams(&self, depot: Option<&str>) -> Result<Vec<Stream>, P4Error> {
+        let filter = depot.map(normalize_depot_filter);
+        Ok(mock_streams()
+            .into_iter()
+            .filter(|stream| match &filter {
+                Some(depot) => stream.depot == *depot,
+                None => true,
+            })
+            .collect())
     }
 
     async fn get_topology(&self) -> Result<TopologySnapshot, P4Error> {
