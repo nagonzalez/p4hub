@@ -7,7 +7,18 @@
       "superUser": "bruno",
       "maxUsers": 5,
       "maxClients": 20,
-      "sampleDepot": true
+      "sampleDepot": true,
+      "seedMode": "sample-depot"
+    },
+    {
+      "id": "p4-commit-02",
+      "port": 1668,
+      "p4dVersion": "2026.2",
+      "superUser": "bruno",
+      "maxUsers": 5,
+      "maxClients": 20,
+      "sampleDepot": false,
+      "seedMode": "studio"
     }
   ],
   "edges": [],

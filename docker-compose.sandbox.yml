@@ -8,9 +8,13 @@
 #   - p4-commit-01:     license-free p4d 2026.2 commit server (Perforce Sample
 #                       Depot, port 1666, bruno as super user), built from
 #                       p4-sandbox/Dockerfile.p4d
+#   - p4-commit-02:     second license-free p4d commit server (port 1668)
+#                       seeded on first boot with the synthetic studio depot
+#                       (P4_SEED_MODE=studio, p4-sandbox/seed-studio-depot.sh)
 #   - p4-sandbox-trim:  one-shot job trimming the Sample Depot to the Helix
 #                       Core free-tier budgets (<= 5 users, <= 20 clients)
-#   - p4hub (override): P4HUB_PROVIDER=cli pointed at p4-commit-01:1666
+#   - p4hub (override): P4HUB_PROVIDER=cli pointed at both commit servers
+#                       (p4-commit-01:1666,p4-commit-02:1666)
 #
 # Verify with:
 #   ./p4-sandbox/smoke-test.sh
@@ -27,6 +31,9 @@ services:
       context: .
       dockerfile: p4-sandbox/Dockerfile.p4d
     image: p4d-sandbox:latest
+    environment:
+      P4_SERVER_ID: p4-commit-01
+      P4_SEED_MODE: sample-depot
     ports:
       - "${P4_SANDBOX_PORT:-1666}:1666"
     volumes:
@@ -41,6 +48,35 @@ services:
       timeout: 5s
       retries: 18
       start_period: 90s
+
+  # Second license-free commit server (issue #80): first boot initializes an
+  # empty p4d (security=0, ServerID p4-commit-02) and seeds a synthetic studio
+  # depot via p4-sandbox/seed-studio-depot.sh — distinct depots, streams, users,
+  # and submitted/pending changelists, all within the free-tier budgets.
+  p4-commit-02:
+    build:
+      context: .
+      dockerfile: p4-sandbox/Dockerfile.p4d
+    image: p4d-sandbox:latest
+    environment:
+      P4_SERVER_ID: p4-commit-02
+      P4_SEED_MODE: studio
+    ports:
+      - "${P4_COMMIT_02_PORT:-1668}:1666"
+    volumes:
+      - p4-commit-02-data:/p4root
+    healthcheck:
+      # Gated on the entrypoint init marker: first_boot_init_studio() runs the
+      # seed against a temporary p4d that is later stopped and replaced, so a
+      # bare `p4 info` probe could pass mid-seed (Docker treats any probe
+      # passing during start_period as immediately healthy) and let p4hub start
+      # against a half-seeded or restarting server. The marker is touched only
+      # after seeding succeeds and just before the foreground p4d starts.
+      test: ["CMD-SHELL", "test -f /p4root/.p4hub-initialized && p4 -p localhost:1666 info"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 60s
 
   # One-shot trim of the seeded Sample Depot down to the free-tier budgets
   # (<= 5 users, <= 20 clients, bruno kept super). The image entrypoint also
@@ -81,12 +117,15 @@ services:
     depends_on:
       p4-commit-01:
         condition: service_healthy
+      p4-commit-02:
+        condition: service_healthy
       p4-sandbox-trim:
         condition: service_completed_successfully
     environment:
       P4HUB_PROVIDER: cli
-      P4PORT: p4-commit-01:1666
+      P4PORT: p4-commit-01:1666,p4-commit-02:1666
       P4USER: bruno
 
 volumes:
   p4-commit-01-data:
+  p4-commit-02-data:

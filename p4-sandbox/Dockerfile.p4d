@@ -47,6 +47,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     P4_PORT=1666 \
     P4_LISTEN=0.0.0.0:1666 \
     P4_SERVER_ID=p4-commit-01 \
+    P4_SEED_MODE=sample-depot \
     P4_MAX_USERS=5 \
     P4_MAX_CLIENTS=20
 
@@ -113,10 +114,14 @@ RUN set -eux; \
     tar -xzf /opt/p4/sampledepot.tar.gz -C /opt/p4/sampledepot --strip-components=1; \
     rm -f /opt/p4/sampledepot.tar.gz
 
-# --- Entrypoint + first-boot trim script ------------------------------------
+# --- Entrypoint + first-boot seed/trim scripts ----------------------------------
 COPY p4-sandbox/entrypoint.sh /usr/local/bin/p4d-entrypoint.sh
 COPY p4-sandbox/trim-sample-depot.sh /usr/local/bin/trim-sample-depot.sh
-RUN chmod 0755 /usr/local/bin/p4d-entrypoint.sh /usr/local/bin/trim-sample-depot.sh
+COPY p4-sandbox/seed-studio-depot.sh /usr/local/bin/seed-studio-depot.sh
+RUN chmod 0755 \
+  /usr/local/bin/p4d-entrypoint.sh \
+  /usr/local/bin/trim-sample-depot.sh \
+  /usr/local/bin/seed-studio-depot.sh
 
 RUN mkdir -p "${P4ROOT}"
 
