@@ -27,6 +27,7 @@ def _make_commit(
     max_users: int = 5,
     max_clients: int = 20,
     sample_depot: bool = True,
+    seed_mode: str = "sample-depot",
 ) -> dict:
     return {
         "id": sid,
@@ -36,6 +37,7 @@ def _make_commit(
         "maxUsers": max_users,
         "maxClients": max_clients,
         "sampleDepot": sample_depot,
+        "seedMode": seed_mode,
     }
 
 
@@ -43,7 +45,7 @@ def _full_topology() -> dict:
     return {
         "commits": [
             _make_commit("p4-commit-01", 1666),
-            _make_commit("p4-commit-02", 1667, sample_depot=False),
+            _make_commit("p4-commit-02", 1667, sample_depot=False, seed_mode="studio"),
         ],
         "edges": [
             {
@@ -111,7 +113,7 @@ class TestTopology(unittest.TestCase):
         warnings = gc.validate_topology(topology)
         self.assertEqual(warnings, [])
 
-        self.assertEqual(len(topology["commits"]), 1)
+        self.assertEqual(len(topology["commits"]), 2)
         commit = topology["commits"][0]
         self.assertEqual(commit["id"], "p4-commit-01")
         self.assertEqual(commit["port"], 1666)
@@ -120,6 +122,18 @@ class TestTopology(unittest.TestCase):
         self.assertEqual(commit["maxUsers"], 5)
         self.assertEqual(commit["maxClients"], 20)
         self.assertTrue(commit["sampleDepot"])
+        self.assertEqual(commit["seedMode"], "sample-depot")
+
+        # Issue #80: second commit server with the synthetic studio seed.
+        commit2 = topology["commits"][1]
+        self.assertEqual(commit2["id"], "p4-commit-02")
+        self.assertEqual(commit2["port"], 1668)
+        self.assertEqual(commit2["p4dVersion"], "2026.2")
+        self.assertEqual(commit2["superUser"], "bruno")
+        self.assertEqual(commit2["maxUsers"], 5)
+        self.assertEqual(commit2["maxClients"], 20)
+        self.assertFalse(commit2["sampleDepot"])
+        self.assertEqual(commit2["seedMode"], "studio")
 
         for section in ("edges", "replicas", "proxies", "brokers", "swarm"):
             self.assertEqual(topology[section], [])
@@ -128,6 +142,8 @@ class TestTopology(unittest.TestCase):
         self.assertIn("services:", yaml_out)
         self.assertIn("p4-commit-01:", yaml_out)
         self.assertIn('"${P4_COMMIT_01_PORT:-1666}:1666"', yaml_out)
+        self.assertIn("p4-commit-02:", yaml_out)
+        self.assertIn('"${P4_COMMIT_02_PORT:-1668}:1668"', yaml_out)
         self.assertIn("perforce/helix-p4d:2026.2", yaml_out)
         self.assertIn("networks:", yaml_out)
         self.assertIn("volumes:", yaml_out)
