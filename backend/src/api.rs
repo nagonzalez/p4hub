@@ -8,7 +8,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::p4::{
-    normalize_commit_server_filters, Changelist, Depot, P4Client, P4Error, Stream, TopologySnapshot,
+    normalize_commit_server_filters, Changelist, Depot, P4Client, P4Error, ProtectTable, Stream,
+    TopologySnapshot,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -87,6 +88,22 @@ pub async fn depots(
     state
         .p4
         .list_depots(commit_servers.as_deref())
+        .await
+        .map(Json)
+        .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))
+}
+
+pub async fn protect(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<Json<Vec<ProtectTable>>, (StatusCode, String)> {
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    state
+        .p4
+        .get_protect(commit_servers.as_deref())
         .await
         .map(Json)
         .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))

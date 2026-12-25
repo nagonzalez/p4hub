@@ -170,6 +170,18 @@ pub async fn handle_mcp(
                             },
                             "additionalProperties": false
                         }
+                    },
+                    {
+                        "name": "p4_get_protect",
+                        "description": "Return the read-only Perforce protections table (p4 -ztag protect -o) across every configured commit server, with commit server attribution and parsed protection entries.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
                     }
                 ]
             }),
@@ -331,6 +343,29 @@ pub async fn handle_mcp(
                             },
                             err.to_string(),
                         )),
+                    }
+                }
+                "p4_get_protect" => {
+                    let commit_servers =
+                        match commit_server_argument(req.params.get("arguments")) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state.p4.get_protect(commit_servers.as_deref()).await {
+                        Ok(tables) => {
+                            let text = serde_json::to_string_pretty(&tables).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
                     }
                 }
                 other => Json(JsonRpcResponse::err(

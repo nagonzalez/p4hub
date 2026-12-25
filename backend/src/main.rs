@@ -24,6 +24,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/depots", get(api::depots))
         .route("/api/v1/streams", get(api::streams))
         .route("/api/v1/changes", get(api::changes))
+        .route("/api/v1/protect", get(api::protect))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -1030,7 +1031,12 @@ mod tests {
         let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
         let body_json: Value = serde_json::from_slice(&body).unwrap();
         let tools = body_json["result"]["tools"].as_array().unwrap();
-        for name in ["p4_list_depots", "p4_list_streams", "p4_list_changes"] {
+        for name in [
+            "p4_list_depots",
+            "p4_list_streams",
+            "p4_list_changes",
+            "p4_get_protect",
+        ] {
             let tool = tools
                 .iter()
                 .find(|tool| tool["name"] == name)
@@ -1044,5 +1050,73 @@ mod tests {
                 "{name} must advertise the commitGroup filter"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn protect_endpoint_returns_tables_and_filters_by_commit_server() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/protect")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let tables: Value = serde_json::from_slice(&body).unwrap();
+        let arr = tables.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["commitServer"], "commit-us-west");
+        assert_eq!(arr[0]["commitGroup"], "commit-us-west");
+        assert_eq!(arr[0]["serverId"], "commit-us-west");
+        assert!(!arr[0]["protections"].as_array().unwrap().is_empty());
+
+        let filtered_res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/protect?commitServer=p4-commit-02")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered_res.status(), StatusCode::OK);
+        let body = to_bytes(filtered_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let filtered: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(filtered.as_array().unwrap().len(), 1);
+        assert_eq!(filtered[0]["commitServer"], "commit-eu-central");
+    }
+
+    #[tokio::test]
+    async fn mcp_get_protect_returns_filtered_tables() {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_get_protect",
+                        "arguments": { "commitServer": "commit-us-west" }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
+        let tables: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(tables.as_array().unwrap().len(), 1);
+        assert_eq!(tables[0]["commitServer"], "commit-us-west");
     }
 }

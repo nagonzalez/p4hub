@@ -28,6 +28,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import ChangesView from './ChangesView';
 import CommitServerFilter from './CommitServerFilter';
 import DepotsStreamsView from './DepotsStreamsView';
+import ProtectView from './ProtectView';
 import { useTheme, type ThemeMode } from './theme';
 import type { HealthStatus, ServerNode, ServerRole, TopologySnapshot } from './types';
 import {
@@ -57,12 +58,13 @@ const STATUS_BADGE: Record<HealthStatus, string> = {
     'bg-rose-500/10 text-rose-700 ring-1 ring-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300',
 };
 
-type Tab = 'topology' | 'depots' | 'changes';
+type Tab = 'topology' | 'depots' | 'changes' | 'protect';
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'topology', label: 'Topology' },
   { id: 'depots', label: 'Depots & Streams' },
   { id: 'changes', label: 'Changelists' },
+  { id: 'protect', label: 'Protections' },
 ];
 
 const ROLE_ICON: Record<ServerRole, typeof Server> = {
@@ -698,6 +700,7 @@ export default function App() {
         {tab === 'topology' && <TopologyView />}
         {tab === 'depots' && <DepotsStreamsView />}
         {tab === 'changes' && <ChangesView />}
+        {tab === 'protect' && <ProtectView />}
       </main>
     </div>
   );
