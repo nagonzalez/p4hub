@@ -781,7 +781,10 @@ class ReviewConcurrencyCapTests(_StateDirTestCase):
     def test_review_dispatch_capped_across_overlapping_ticks(self) -> None:
         # Another tick is actively reviewing 2 PRs (review-tagged locks);
         # with FACTORY_REVIEW_CONCURRENCY=3 this tick may start at most 1
-        # more review, never 3 (which would exceed the global cap).
+        # more review, never 3 (which would exceed the global cap). The
+        # locked PRs (900, 901) must be excluded BEFORE the cap is applied,
+        # so the single free review slot goes to an unlocked PR instead of
+        # being consumed by held locks that review_single_pr() would skip.
         prs = [_green_pr(900), _green_pr(901), _green_pr(55), _green_pr(56)]
         with (
             factory.stage_lock("pr-900.lock", metadata="review"),
@@ -800,7 +803,9 @@ class ReviewConcurrencyCapTests(_StateDirTestCase):
             ok = factory.review_open_prs()
         self.assertTrue(ok)
         dispatched = [c.args[0]["number"] for c in mock_review.call_args_list]
-        self.assertEqual(dispatched, [900])
+        # Only the unlocked PR #55 gets the single remaining review slot;
+        # locked PRs 900/901 are filtered out first, never dispatched.
+        self.assertEqual(dispatched, [55])
 
     def test_review_defers_when_concurrency_saturated_by_other_ticks(self) -> None:
         prs = [_green_pr(55), _green_pr(56)]

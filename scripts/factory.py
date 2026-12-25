@@ -387,18 +387,29 @@ def count_active_issue_locks() -> dict[str, int]:
     return counts
 
 
-def count_active_review_locks() -> int:
-    """Count pr-<N>.lock flocks tagged "review" that are currently held by
-    live factory processes, so review_open_prs() can cap its per-tick review
-    dispatch to the remaining FACTORY_REVIEW_CONCURRENCY slots ACROSS
-    overlapping ticks (a tick reviewing 3 PRs must stop a second tick from
-    starting 3 more). CI-recovery locks are tagged "recovery" and untagged
-    legacy/other locks never count here."""
-    count = 0
+def live_pr_locks() -> dict[int, str]:
+    """Map PR numbers to their recorded lock metadata (e.g. "review" or
+    "recovery") by probing the pr-<N>.lock flocks currently held across all
+    concurrent factory ticks, mirroring live_issue_locks(). review_open_prs()
+    uses this to exclude PRs already locked by another overlapping tick
+    BEFORE applying the review concurrency cap, so unlocked newly opened PRs
+    are never starved behind in-flight locks."""
+    locks: dict[int, str] = {}
     for path, metadata in _live_stage_locks("pr-*.lock"):
-        if re.fullmatch(r"pr-\d+\.lock", path.name) and metadata.strip() == "review":
-            count += 1
-    return count
+        match = re.fullmatch(r"pr-(\d+)\.lock", path.name)
+        if match:
+            locks[int(match.group(1))] = metadata
+    return locks
+
+
+def count_active_review_locks() -> int:
+    """Count live pr-<N>.lock flocks tagged "review", so review_open_prs()
+    can cap its per-tick review dispatch to the remaining
+    FACTORY_REVIEW_CONCURRENCY slots ACROSS overlapping ticks (a tick
+    reviewing 3 PRs must stop a second tick from starting 3 more). CI-recovery
+    locks are tagged "recovery" and untagged legacy/other locks never count
+    here."""
+    return sum(1 for meta in live_pr_locks().values() if meta.strip() == "review")
 
 
 def run(
@@ -3000,11 +3011,32 @@ def review_open_prs() -> bool:
         log(f"PR review: no open factory PR(s) awaiting review ({len(prs)} total).")
         return True
 
-    # Cross-tick review concurrency cap: count the pr-<N>.lock flocks tagged
-    # "review" that other overlapping ticks currently hold, so the TOTAL
-    # in-flight Neon reviews never exceed FACTORY_REVIEW_CONCURRENCY (a tick
-    # reviewing 3 PRs must not let a second tick start 3 more).
-    active_reviews = count_active_review_locks()
+    # Probe the pr-<N>.lock flocks live across all overlapping ticks ONCE
+    # and use the same snapshot for both safety checks below.
+    live_pr = live_pr_locks()
+
+    # Skip PRs already locked by another overlapping tick (in-flight review
+    # or CI recovery that has not yet recorded last_reviewed_sha) BEFORE
+    # applying the review_slots cap: slicing locked PRs into the cap would
+    # make review_single_pr() skip them on the held lock and starve unlocked
+    # newly opened PRs even when review slots are actually free.
+    held = [pr for pr in candidates if pr["number"] in live_pr]
+    for pr in held:
+        log(
+            f"[PR #{pr['number']}] Review/fix loop already running in another "
+            "factory tick (PR lock held); skipping this tick."
+        )
+    if held:
+        candidates = [pr for pr in candidates if pr["number"] not in live_pr]
+        if not candidates:
+            return all_ok
+
+    # Cross-tick review concurrency cap: derive the in-flight review count
+    # from the same live pr-lock snapshot (only review-tagged locks consume a
+    # slot), so the TOTAL in-flight Neon reviews never exceed
+    # FACTORY_REVIEW_CONCURRENCY (a tick reviewing 3 PRs must not let a
+    # second tick start 3 more).
+    active_reviews = sum(1 for meta in live_pr.values() if meta.strip() == "review")
     review_slots = max(0, REVIEW_CONCURRENCY - active_reviews)
     if review_slots == 0:
         log(
