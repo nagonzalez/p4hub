@@ -263,6 +263,47 @@ pub struct P4User {
     pub auth_method: Option<String>,
 }
 
+/// A Perforce group as reported by `p4 -ztag groups`, tagged with the commit
+/// server that reported it.
+///
+/// Mirrors the complete field set real `p4 -ztag groups` output can report.
+/// `Option` fields are those real servers omit for some groups (groups without
+/// an `email` or `FullName` are common).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct P4Group {
+    /// Commit server that reported this group (`ServerID` / commit root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this group's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this group.
+    pub server_id: String,
+    /// Group name reported by `p4 -ztag groups` (`Group`).
+    pub group: String,
+    /// Group type reported by `p4 -ztag groups` (`Type`, e.g. `standard`,
+    /// `virtual`); optional.
+    pub group_type: Option<String>,
+    /// Owner reported by `p4 -ztag groups` (`Owner`); optional.
+    pub owner: Option<String>,
+    /// Email address reported by `p4 -ztag groups` (`Email`); optional.
+    pub email: Option<String>,
+    /// Full name reported by `p4 -ztag groups` (`FullName`); optional.
+    pub full_name: Option<String>,
+    /// Space-separated member list reported by `p4 -ztag groups` (`Members`);
+    /// optional for empty groups.
+    pub members: Option<String>,
+    /// Epoch seconds when the group object was last updated (`Update`).
+    pub update: Option<i64>,
+    /// Epoch seconds of the group's last server access (`Access`).
+    pub access: Option<i64>,
+    /// Number of times the group has been referenced/accessed (`AccessCount`).
+    pub access_count: Option<u64>,
+    /// Authentication method reported by `p4 -ztag groups` (`AuthMethod`);
+    /// optional.
+    pub auth_method: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -518,6 +559,13 @@ pub trait P4Client: Send + Sync {
     /// `commit_servers` optionally limits the fan-out to the given commit
     /// server identifiers; `None` queries every configured server.
     async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error>;
+    /// Lists Perforce groups across every configured commit server, each
+    /// attributed to the commit server that reported it.
+    ///
+    /// `commit_servers` optionally limits the fan-out to the given commit
+    /// server identifiers; `None` queries every configured server.
+    async fn list_groups(&self, commit_servers: Option<&[String]>)
+        -> Result<Vec<P4Group>, P4Error>;
 }
 
 /// Normalizes and de-duplicates an optional commit server filter.

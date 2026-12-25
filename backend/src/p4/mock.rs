@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     summarize_servers, validate_depot_name, Changelist, Depot, HealthStatus, P4Client, P4Error,
-    P4User, ServerNode, ServerRole, Stream, TopologySnapshot,
+    P4Group, P4User, ServerNode, ServerRole, Stream, TopologySnapshot,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -398,6 +398,90 @@ fn mock_changes() -> Vec<Changelist> {
     ]
 }
 
+/// Realistic Perforce groups spanning both mock commit servers, mirroring the
+/// complete `p4 -ztag groups` field set. Standard groups are fully populated;
+/// the virtual `ci-runners` group omits the optional `email` and `FullName`
+/// fields the way real servers omit them for some groups.
+fn mock_groups() -> Vec<P4Group> {
+    vec![
+        P4Group {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            group: "gamedevs".into(),
+            group_type: Some("standard".into()),
+            owner: Some("alice".into()),
+            email: Some("gamedevs@example.com".into()),
+            full_name: Some("Game Developers".into()),
+            members: Some("alice bob carol dave".into()),
+            update: Some(1_740_000_000),
+            access: Some(1_740_086_400),
+            access_count: Some(4_521),
+            auth_method: Some("perforce".into()),
+        },
+        P4Group {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            group: "release-managers".into(),
+            group_type: Some("standard".into()),
+            owner: Some("alice".into()),
+            email: Some("release-managers@example.com".into()),
+            full_name: Some("Release Managers".into()),
+            members: Some("alice erin".into()),
+            update: Some(1_739_900_000),
+            access: Some(1_740_000_000),
+            access_count: Some(312),
+            auth_method: Some("perforce".into()),
+        },
+        P4Group {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            group: "ci-runners".into(),
+            group_type: Some("virtual".into()),
+            owner: Some("build-service".into()),
+            email: None,
+            full_name: None,
+            members: None,
+            update: Some(1_736_480_000),
+            access: Some(1_740_000_000),
+            access_count: Some(128_402),
+            auth_method: Some("none".into()),
+        },
+        P4Group {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            group: "eu-devops".into(),
+            group_type: Some("standard".into()),
+            owner: Some("franz".into()),
+            email: Some("eu-devops@example.com".into()),
+            full_name: Some("EU DevOps".into()),
+            members: Some("franz lena hana".into()),
+            update: Some(1_739_500_000),
+            access: Some(1_740_000_000),
+            access_count: Some(812),
+            auth_method: Some("ldap".into()),
+        },
+        P4Group {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            group: "tools-team".into(),
+            group_type: Some("standard".into()),
+            owner: Some("franz".into()),
+            email: Some("tools@example.com".into()),
+            full_name: Some("EU Tools Team".into()),
+            members: Some("franz lena".into()),
+            update: Some(1_739_200_000),
+            access: Some(1_739_900_000),
+            access_count: Some(97),
+            auth_method: Some("ldap".into()),
+        },
+    ]
+}
+
 /// Realistic Perforce users spanning both mock commit servers, mirroring the
 /// complete `p4 -ztag users` field set. Human users match the changelist
 /// authors above; service/monitor accounts omit the optional `email` and
@@ -605,6 +689,16 @@ impl P4Client for MockP4Client {
         Ok(mock_users()
             .into_iter()
             .filter(|user| mock_commit_server_matches(&user.commit_server, commit_servers))
+            .collect())
+    }
+
+    async fn list_groups(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<P4Group>, P4Error> {
+        Ok(mock_groups()
+            .into_iter()
+            .filter(|group| mock_commit_server_matches(&group.commit_server, commit_servers))
             .collect())
     }
 
@@ -867,6 +961,88 @@ mod tests {
             assert_eq!(change.commit_group, change.commit_server);
             assert_eq!(change.server_id, change.commit_server);
         }
+    }
+
+    /// Every mock group is attributed to one of the two mock commit servers,
+    /// carries the full `p4 -ztag groups` field set (including the optional
+    /// fields some groups omit), and answers to `commitServer` filters spelled
+    /// either as the `ServerID` or the `p4` server name.
+    #[tokio::test]
+    async fn mock_groups_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client;
+        let groups = client.list_groups(None).await.expect("groups");
+        assert_eq!(groups.len(), 5);
+        for group in &groups {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == group.commit_server),
+                "unattributed group {}",
+                group.group
+            );
+            assert_eq!(group.commit_group, group.commit_server);
+            assert_eq!(group.server_id, group.commit_server);
+        }
+
+        // Fully populated groups keep every reported field.
+        let gamedevs = groups
+            .iter()
+            .find(|group| group.group == "gamedevs")
+            .expect("gamedevs group");
+        assert_eq!(gamedevs.group_type.as_deref(), Some("standard"));
+        assert_eq!(gamedevs.owner.as_deref(), Some("alice"));
+        assert_eq!(gamedevs.email.as_deref(), Some("gamedevs@example.com"));
+        assert_eq!(gamedevs.full_name.as_deref(), Some("Game Developers"));
+        assert_eq!(gamedevs.members.as_deref(), Some("alice bob carol dave"));
+        assert_eq!(gamedevs.access_count, Some(4_521));
+
+        // Groups without optional fields serialize them as null.
+        let runners = groups
+            .iter()
+            .find(|group| group.group == "ci-runners")
+            .expect("ci-runners group");
+        assert!(runners.email.is_none());
+        assert!(runners.full_name.is_none());
+        assert!(runners.members.is_none());
+    }
+
+    /// `commitServer` filters narrow the mock groups to the matching commit
+    /// servers (filters arrive normalized upstream, like every other endpoint);
+    /// unknown or empty filters match nothing.
+    #[tokio::test]
+    async fn mock_groups_filter_by_commit_server() {
+        let client = MockP4Client;
+        let eu = client
+            .list_groups(filters(Some("commit-eu-central")).as_deref())
+            .await
+            .expect("filtered groups");
+        assert_eq!(eu.len(), 2);
+        assert!(eu
+            .iter()
+            .all(|group| group.commit_server == "commit-eu-central"));
+
+        // The p4 server-name spelling matches the same servers.
+        let by_name = client
+            .list_groups(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("filtered groups");
+        assert_eq!(by_name.len(), 2);
+
+        // Comma-joined filters are split into multiple servers.
+        let both = client
+            .list_groups(filters(Some("commit-us-west,commit-eu-central")).as_deref())
+            .await
+            .expect("filtered groups");
+        assert_eq!(both.len(), 5);
+
+        // Unknown identifiers match nothing.
+        assert!(client
+            .list_groups(filters(Some("nowhere")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+        // An empty filter list matches nothing.
+        assert!(client.list_groups(Some(&[])).await.unwrap().is_empty());
     }
 
     /// Every mock user is attributed to one of the two mock commit servers,

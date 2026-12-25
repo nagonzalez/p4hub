@@ -4,7 +4,7 @@ use tokio::process::Command;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     stamp_commit_groups, summarize_servers, validate_depot_name, Changelist, Depot, HealthStatus,
-    P4Client, P4Error, P4User, ServerNode, ServerRole, Stream, TopologySnapshot,
+    P4Client, P4Error, P4Group, P4User, ServerNode, ServerRole, Stream, TopologySnapshot,
 };
 use async_trait::async_trait;
 
@@ -746,6 +746,37 @@ pub fn user_from_record(record: &HashMap<String, String>) -> Option<P4User> {
     })
 }
 
+/// Maps one `p4 -ztag groups` record onto a typed [`P4Group`], preserving
+/// every field reported by real `p4 -ztag groups` output.
+///
+/// Real servers omit some fields for some groups (groups without an `email`
+/// or `FullName` are common), so those stay optional. Records without a
+/// `Group` name are skipped. [`P4Group::commit_server`] is stamped by the
+/// multi-commit fan-out in [`P4Client::list_groups`](super::P4Client::list_groups).
+pub fn group_from_record(record: &HashMap<String, String>) -> Option<P4Group> {
+    let group = ztag_field(record, &["Group", "group"])?.to_string();
+    Some(P4Group {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        group,
+        group_type: ztag_field(record, &["Type", "type", "GroupType", "grouptype"])
+            .map(str::to_string),
+        owner: ztag_field(record, &["Owner", "owner"]).map(str::to_string),
+        email: ztag_field(record, &["Email", "email"]).map(str::to_string),
+        full_name: ztag_field(record, &["FullName", "fullName", "fullname"]).map(str::to_string),
+        members: ztag_field(record, &["Members", "members"]).map(str::to_string),
+        update: ztag_field(record, &["Update", "update"])
+            .and_then(|update| update.parse::<i64>().ok()),
+        access: ztag_field(record, &["Access", "access"])
+            .and_then(|access| access.parse::<i64>().ok()),
+        access_count: ztag_field(record, &["AccessCount", "accessCount", "accesscount"])
+            .and_then(|count| count.parse::<u64>().ok()),
+        auth_method: ztag_field(record, &["AuthMethod", "authMethod", "authmethod"])
+            .map(str::to_string),
+    })
+}
+
 /// True when `version` carries a real server version rather than the
 /// `"unknown"` placeholder (or an empty value) reported before a
 /// `p4 -ztag info` enrichment ran.
@@ -1009,12 +1040,89 @@ impl P4Client for CliP4Client {
         }
         Ok(users)
     }
+
+    /// Runs `p4 -ztag groups` concurrently across every configured commit
+    /// server (Parallelize-First) and merges the results, tagging each group
+    /// with the `ServerID` of the connection it came from.
+    ///
+    /// A server that connects successfully but denies `p4 groups` (protected
+    /// installations, non-super/admin connections) is logged and skipped
+    /// rather than failing the whole request, so one server's permission gap
+    /// never hides the other servers' groups. `info` probe failures still
+    /// propagate (see [`CliP4Client::commit_server_targets`]) so
+    /// `?commitServer=` filters never silently degrade into empty results.
+    async fn list_groups(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<P4Group>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            queries.spawn(async move {
+                let outcome = client.run_ztag(target.port.as_deref(), &["groups"]).await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(
+                joined.map_err(|err| {
+                    P4Error::CommandFailed(format!("p4 groups probe failed: {err}"))
+                })?,
+            );
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut groups = Vec::new();
+        let mut seen = HashSet::new();
+        for (_, target, outcome) in ordered {
+            let records = match outcome {
+                Ok(records) => records,
+                Err(err) => {
+                    // Insufficient permissions (or any per-server failure)
+                    // must not break the other commit servers: log and skip.
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag groups failed; skipping this commit server"
+                    );
+                    continue;
+                }
+            };
+            for record in &records {
+                let Some(mut group) = group_from_record(record) else {
+                    continue;
+                };
+                group.commit_server.clone_from(&target.id);
+                group.commit_group.clone_from(&target.commit_group);
+                group.server_id.clone_from(&target.id);
+                // One server can report a group name only once; other commit
+                // servers legitimately report the same name.
+                if seen.insert((target.id.clone(), group.group.clone())) {
+                    groups.push(group);
+                }
+            }
+        }
+        Ok(groups)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        changelist_from_record, depot_from_record, node_from_info, parse_ztag,
+        changelist_from_record, depot_from_record, group_from_record, node_from_info, parse_ztag,
         server_node_from_record, server_role_from_service_token, server_role_from_services,
         server_role_from_type, stream_from_record, user_from_record, HealthStatus, ServerRole,
     };
@@ -1447,6 +1555,65 @@ Reviewed-by: QA. Fixes #4812.
     fn user_from_record_skips_records_without_a_user_name() {
         let record = HashMap::from([("Update".to_string(), "1740000000".to_string())]);
         assert!(user_from_record(&record).is_none());
+    }
+
+    /// Realistic `p4 -ztag groups` fixture: one fully populated group and one
+    /// group omitting the optional `email`/`FullName`/`Members` fields, shaped
+    /// like verbatim server output.
+    const GROUPS_FIXTURE: &str = "\
+... Group gamedevs
+... Type standard
+... Owner alice
+... Email gamedevs@example.com
+... FullName Game Developers
+... Members alice bob dave
+... Update 1740000000
+... Access 1740086400
+... AccessCount 4521
+... AuthMethod perforce
+
+... Group ci-builders
+... Type standard
+... Owner build-service
+... Update 1736480000
+... Access 1740000000
+... AccessCount 128402
+... AuthMethod none
+";
+
+    #[test]
+    fn parses_ztag_group_records() {
+        let records = parse_ztag(GROUPS_FIXTURE);
+        assert_eq!(records.len(), 2);
+
+        let gamedevs = group_from_record(&records[0]).expect("gamedevs");
+        assert_eq!(gamedevs.group, "gamedevs");
+        assert_eq!(gamedevs.group_type.as_deref(), Some("standard"));
+        assert_eq!(gamedevs.owner.as_deref(), Some("alice"));
+        assert_eq!(gamedevs.email.as_deref(), Some("gamedevs@example.com"));
+        assert_eq!(gamedevs.full_name.as_deref(), Some("Game Developers"));
+        assert_eq!(gamedevs.members.as_deref(), Some("alice bob dave"));
+        assert_eq!(gamedevs.update, Some(1_740_000_000));
+        assert_eq!(gamedevs.access, Some(1_740_086_400));
+        assert_eq!(gamedevs.access_count, Some(4_521));
+        assert_eq!(gamedevs.auth_method.as_deref(), Some("perforce"));
+
+        // Optional fields real servers omit for other groups stay `None`
+        // instead of failing the record.
+        let builders = group_from_record(&records[1]).expect("ci-builders");
+        assert_eq!(builders.group, "ci-builders");
+        assert_eq!(builders.email, None);
+        assert_eq!(builders.full_name, None);
+        assert_eq!(builders.members, None);
+        assert_eq!(builders.owner.as_deref(), Some("build-service"));
+        assert_eq!(builders.access_count, Some(128_402));
+        assert_eq!(builders.auth_method.as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn group_from_record_skips_records_without_a_group_name() {
+        let record = HashMap::from([("Update".to_string(), "1740000000".to_string())]);
+        assert!(group_from_record(&record).is_none());
     }
 
     /// Realistic `p4 -ztag servers` fixture: one commit server, one edge, one
@@ -2639,6 +2806,20 @@ esac"#
     '... Type regular' '... AuthMethod ldap' ;;
   esac
   ;;
+*groups*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... Group gamedevs' '... Type standard' '... Owner alice' \
+    '... Email gamedevs@example.com' '... FullName Game Developers' \
+    '... Members alice bob' '... Update 1740000000' '... Access 1740086400' \
+    '... AccessCount 4521' '... AuthMethod perforce' ;;
+  *) printf '%s\n' \
+    '... Group tools-team' '... Type standard' '... Owner franz' \
+    '... Email tools@example.com' '... FullName EU Tools Team' \
+    '... Members franz lena' '... Update 1739500000' '... Access 1740000000' \
+    '... AccessCount 812' '... AuthMethod ldap' ;;
+  esac
+  ;;
 esac"#,
             )
         }
@@ -2841,6 +3022,88 @@ esac"#,
             let users = client.list_users(None).await.expect("users");
             let users: Vec<&str> = users.iter().map(|user| user.user.as_str()).collect();
             assert_eq!(users, vec!["alice"]);
+        }
+
+        /// `list_groups` shells out to `p4 -ztag groups` on every configured
+        /// commit server, tagging each group with the `ServerID` of the
+        /// connection it came from, preserving the full field set, and
+        /// honoring `commitServer` filters.
+        #[tokio::test]
+        async fn list_groups_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_p4("multi-commit-groups"));
+
+            let groups = client.list_groups(None).await.expect("groups");
+            let attributed: Vec<(&str, &str)> = groups
+                .iter()
+                .map(|group| (group.group.as_str(), group.commit_server.as_str()))
+                .collect();
+            // Results are re-ordered by configured port index, so commit-a's
+            // groups always precede commit-b's regardless of completion order.
+            assert_eq!(
+                attributed,
+                vec![("gamedevs", "commit-a"), ("tools-team", "commit-b")]
+            );
+
+            // The complete `p4 -ztag groups` field set survives parsing.
+            let gamedevs = &groups[0];
+            assert_eq!(gamedevs.group_type.as_deref(), Some("standard"));
+            assert_eq!(gamedevs.owner.as_deref(), Some("alice"));
+            assert_eq!(gamedevs.email.as_deref(), Some("gamedevs@example.com"));
+            assert_eq!(gamedevs.full_name.as_deref(), Some("Game Developers"));
+            assert_eq!(gamedevs.members.as_deref(), Some("alice bob"));
+            assert_eq!(gamedevs.update, Some(1_740_000_000));
+            assert_eq!(gamedevs.access, Some(1_740_086_400));
+            assert_eq!(gamedevs.access_count, Some(4_521));
+            assert_eq!(gamedevs.auth_method.as_deref(), Some("perforce"));
+            // Composite commit-server identity is stamped per connection.
+            assert_eq!(gamedevs.commit_group, "commit-a");
+            assert_eq!(gamedevs.server_id, "commit-a");
+
+            // `commitServer` filters narrow the fan-out; an empty filter list
+            // and unknown identifiers match nothing.
+            let filtered = client
+                .list_groups(Some(&filters("commit-b")))
+                .await
+                .expect("filtered groups");
+            let names: Vec<&str> = filtered.iter().map(|group| group.group.as_str()).collect();
+            assert_eq!(names, vec!["tools-team"]);
+            assert!(client.list_groups(Some(&[])).await.unwrap().is_empty());
+            assert!(client
+                .list_groups(Some(&filters("commit-zzz")))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        /// A commit server that denies `p4 groups` (protected installation,
+        /// non-super/admin connection) must not fail the whole request: the
+        /// other commit servers' groups are still returned.
+        #[tokio::test]
+        async fn list_groups_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "groups-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*groups*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... Group gamedevs' '... Owner alice' ;;
+  *) echo 'User not authorized to run this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let groups = client.list_groups(None).await.expect("groups");
+            let names: Vec<&str> = groups.iter().map(|group| group.group.as_str()).collect();
+            assert_eq!(names, vec!["gamedevs"]);
         }
 
         /// Changelists from independent commit servers are merged newest-first

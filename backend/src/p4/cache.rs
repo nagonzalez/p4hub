@@ -33,7 +33,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
-use super::{Changelist, Depot, P4Client, P4Error, P4User, Stream, TopologySnapshot};
+use super::{Changelist, Depot, P4Client, P4Error, P4Group, P4User, Stream, TopologySnapshot};
 
 /// Whether a cached value was served, recomputed, or bypassed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +68,7 @@ pub struct CacheTtls {
     pub streams: Duration,
     pub changes: Duration,
     pub users: Duration,
+    pub groups: Duration,
 }
 
 impl Default for CacheTtls {
@@ -78,8 +79,10 @@ impl Default for CacheTtls {
             streams: Duration::from_secs(30),
             changes: Duration::from_secs(10),
             // User accounts change far less frequently than changelists or
-            // streams, so they get the longest default TTL.
+            // streams, so they get the longest default TTL. Groups are
+            // similarly slow-moving membership data and share the TTL.
             users: Duration::from_secs(300),
+            groups: Duration::from_secs(300),
         }
     }
 }
@@ -94,6 +97,7 @@ impl CacheTtls {
             streams: env_duration("P4HUB_CACHE_TTL_STREAMS_SECS", 30),
             changes: env_duration("P4HUB_CACHE_TTL_CHANGES_SECS", 10),
             users: env_duration("P4HUB_CACHE_TTL_USERS_SECS", 300),
+            groups: env_duration("P4HUB_CACHE_TTL_GROUPS_SECS", 300),
         }
     }
 }
@@ -1099,6 +1103,20 @@ impl CachedP4Client {
         })
         .await
     }
+
+    pub async fn list_groups_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<P4Group>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached("groups", &params, self.ttls.groups, refresh, move || {
+            let servers = servers.clone();
+            async move { self.inner.list_groups(servers.as_deref()).await }
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -1142,6 +1160,15 @@ impl P4Client for CachedP4Client {
 
     async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error> {
         self.list_users_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_groups(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<P4Group>, P4Error> {
+        self.list_groups_cached(commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1226,6 +1253,15 @@ mod tests {
             &self,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<P4User>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_groups(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<P4Group>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
@@ -2244,5 +2280,6 @@ mod tests {
         assert_eq!(ttls.streams, Duration::from_secs(30));
         assert_eq!(ttls.changes, Duration::from_secs(10));
         assert_eq!(ttls.users, Duration::from_secs(300));
+        assert_eq!(ttls.groups, Duration::from_secs(300));
     }
 }

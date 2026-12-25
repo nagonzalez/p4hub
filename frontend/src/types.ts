@@ -168,3 +168,32 @@ export interface P4User {
   /** Authentication method (`perforce`, `ldap`, `winid`, `sso`, `none`, ...); `null` when not reported. */
   authMethod: string | null;
 }
+
+export interface P4Group {
+  /** Identifier of the commit server that reported this group (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this group's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server that reported this group. */
+  serverId: string;
+  /** Group name reported by `p4 -ztag groups`. */
+  group: string;
+  /** Group type (`standard`, `virtual`, ...); `null` when not reported. */
+  groupType: string | null;
+  /** Owner of the group; `null` when not reported. */
+  owner: string | null;
+  /** Email address; `null` when the server omits it. */
+  email: string | null;
+  /** Full name; `null` when the server omits it. */
+  fullName: string | null;
+  /** Space-separated member list; `null` for empty groups. */
+  members: string | null;
+  /** Last update time (unix epoch seconds) reported by `p4 -ztag groups`. */
+  update: number | null;
+  /** Last access time (unix epoch seconds) reported by `p4 -ztag groups`. */
+  access: number | null;
+  /** Number of times the group has been accessed/referenced. */
+  accessCount: number | null;
+  /** Authentication method (`perforce`, `ldap`, ...); `null` when not reported. */
+  authMethod: string | null;
+}

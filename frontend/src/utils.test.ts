@@ -8,11 +8,12 @@ import {
   formatRole,
   formatTimestamp,
   formatUptime,
+  groupMatchesQuery,
   streamKind,
   uniqueCommitServers,
   userMatchesQuery,
 } from './utils';
-import type { Changelist, P4User, Stream } from './types';
+import type { Changelist, P4Group, P4User, Stream } from './types';
 
 describe('formatters', () => {
   it('formats uptime across minutes, hours, and days', () => {
@@ -173,6 +174,57 @@ describe('userMatchesQuery', () => {
     const sparse = user({ email: null, fullName: null, userType: null, authMethod: null });
     expect(userMatchesQuery(sparse, 'alice')).toBe(true);
     expect(userMatchesQuery(sparse, 'example.com')).toBe(false);
+  });
+});
+
+describe('groupMatchesQuery', () => {
+  const group = (overrides: Partial<P4Group> = {}): P4Group => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    group: 'gamedevs',
+    groupType: 'standard',
+    owner: 'alice',
+    email: 'gamedevs@example.com',
+    fullName: 'Game Developers',
+    members: 'alice bob carol',
+    update: 1_740_000_000,
+    access: 1_740_086_400,
+    accessCount: 4_521,
+    authMethod: 'perforce',
+    ...overrides,
+  });
+
+  it('matches every group when the query is empty or blank', () => {
+    expect(groupMatchesQuery(group(), '')).toBe(true);
+    expect(groupMatchesQuery(group(), '   ')).toBe(true);
+  });
+
+  it('matches group name, owner, email, full name, type, and members case-insensitively', () => {
+    const entry = group();
+    expect(groupMatchesQuery(entry, 'GAMEDEVS')).toBe(true);
+    expect(groupMatchesQuery(entry, 'ALICE')).toBe(true);
+    expect(groupMatchesQuery(entry, 'example.com')).toBe(true);
+    expect(groupMatchesQuery(entry, 'game developers')).toBe(true);
+    expect(groupMatchesQuery(entry, 'STANDARD')).toBe(true);
+    expect(groupMatchesQuery(entry, 'bob')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(groupMatchesQuery(group(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates groups with missing optional fields', () => {
+    const sparse = group({
+      email: null,
+      fullName: null,
+      members: null,
+      groupType: null,
+      owner: null,
+    });
+    expect(groupMatchesQuery(sparse, 'gamedevs')).toBe(true);
+    expect(groupMatchesQuery(sparse, 'example.com')).toBe(false);
+    expect(groupMatchesQuery(sparse, 'bob')).toBe(false);
   });
 });
 
