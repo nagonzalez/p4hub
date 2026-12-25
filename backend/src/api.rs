@@ -7,7 +7,12 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::p4::{Depot, P4Client, Stream, TopologySnapshot};
+use crate::p4::{Changelist, Depot, P4Client, P4Error, Stream, TopologySnapshot};
+
+/// Default number of changelists returned by `GET /api/v1/changes`.
+pub const DEFAULT_CHANGES_LIMIT: usize = 25;
+/// Maximum number of changelists accepted by `GET /api/v1/changes`.
+pub const MAX_CHANGES_LIMIT: usize = 200;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -68,4 +73,40 @@ pub async fn streams(
         .await
         .map(Json)
         .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChangesQuery {
+    /// Maximum number of changelists to return (default 25, capped at 200).
+    pub limit: Option<usize>,
+    /// Optional depot filter, e.g. `?depot=game` or `?depot=//game`.
+    pub depot: Option<String>,
+}
+
+pub async fn changes(
+    State(state): State<AppState>,
+    Query(query): Query<ChangesQuery>,
+) -> Result<Json<Vec<Changelist>>, (StatusCode, String)> {
+    // `p4 changes -m` requires a positive integer; reject 0 instead of letting
+    // it surface as a 502 from the p4 CLI, and clamp oversized limits.
+    let limit = match query.limit {
+        Some(0) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "limit must be a positive integer (>= 1)".to_string(),
+            ))
+        }
+        Some(limit) => limit.min(MAX_CHANGES_LIMIT),
+        None => DEFAULT_CHANGES_LIMIT,
+    };
+    state
+        .p4
+        .list_changes(limit, query.depot.as_deref())
+        .await
+        .map(Json)
+        .map_err(|err| match err {
+            // Invalid depot filters / limits are client errors, not p4 faults.
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })
 }

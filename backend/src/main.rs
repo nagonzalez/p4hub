@@ -23,6 +23,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/topology", get(api::topology))
         .route("/api/v1/depots", get(api::depots))
         .route("/api/v1/streams", get(api::streams))
+        .route("/api/v1/changes", get(api::changes))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -175,7 +176,7 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 5);
 
         let call_req = Request::builder()
             .method("POST")
@@ -310,5 +311,223 @@ mod tests {
         let text = call_json["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("//game/main"));
         assert!(!text.contains("//engine"));
+    }
+
+    #[tokio::test]
+    async fn changes_endpoint_returns_mock_changelists_with_full_field_set() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/changes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let changes = json.as_array().unwrap();
+        // Default limit is 25; the mock dataset has 8 changelists.
+        assert_eq!(changes.len(), 8);
+
+        let newest = &changes[0];
+        assert_eq!(newest["change"], 48_231);
+        assert_eq!(newest["time"], 1_740_086_400);
+        assert_eq!(newest["user"], "alice");
+        assert_eq!(newest["client"], "alice_game_ws");
+        assert_eq!(newest["status"], "submitted");
+        assert_eq!(newest["changeType"], "public");
+        assert_eq!(newest["path"], "//game/main/...");
+        assert!(newest["description"].as_str().unwrap().contains('\n'));
+
+        // Numbered pending changelists surface with real `status: pending`
+        // plus a creation time and change type, matching `p4 -ztag changes -l`.
+        let pending = changes
+            .iter()
+            .find(|change| change["status"] == "pending")
+            .expect("pending changelist");
+        assert!(pending["time"].is_number());
+        assert_eq!(pending["changeType"], "public");
+    }
+
+    #[tokio::test]
+    async fn changes_endpoint_rejects_zero_limit_and_caps_oversized_limits() {
+        let zero = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/changes?limit=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zero.status(), StatusCode::BAD_REQUEST);
+
+        let capped = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/changes?limit=1000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(capped.status(), StatusCode::OK);
+        let body = to_bytes(capped.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        // limit is capped at MAX_CHANGES_LIMIT (200); the mock has 8 entries.
+        assert_eq!(json.as_array().unwrap().len(), 8);
+    }
+
+    #[tokio::test]
+    async fn changes_endpoint_rejects_invalid_depot_filter() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/changes?depot=game%23have")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn changes_endpoint_supports_limit_and_depot_filter() {
+        let limited = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/changes?limit=2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::OK);
+        let body = to_bytes(limited.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 2);
+
+        let filtered = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/changes?depot=//engine")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered.status(), StatusCode::OK);
+        let body = to_bytes(filtered.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let changes = json.as_array().unwrap();
+        assert_eq!(changes.len(), 3);
+        assert!(changes
+            .iter()
+            .all(|change| change["path"].as_str().unwrap().starts_with("//engine/")));
+    }
+
+    #[tokio::test]
+    async fn mcp_p4_list_changes_tool_works() {
+        let list_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_list_changes",
+                        "arguments": { "limit": 2, "depot": "game" }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let list_res = test_app().oneshot(list_req).await.unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
+        let list_json: Value = serde_json::from_slice(&list_body).unwrap();
+        let text = list_json["result"]["content"][0]["text"].as_str().unwrap();
+        let changes: Value = serde_json::from_str(text).unwrap();
+        let changes = changes.as_array().unwrap();
+        assert_eq!(changes.len(), 2);
+        assert!(changes
+            .iter()
+            .all(|change| change["path"].as_str().unwrap().starts_with("//game/")));
+        assert!(text.contains("alice"));
+    }
+
+    #[tokio::test]
+    async fn mcp_p4_list_changes_tool_validates_limit() {
+        // `limit: 0`, negative, and non-integer values must fail with
+        // -32602 instead of reaching `p4 changes -m`.
+        for limit in [json!(0), json!(-1), json!("10")] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "p4_list_changes",
+                            "arguments": { "limit": limit }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            let body_json: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body_json["error"]["code"], -32602, "limit {limit:?}");
+            assert!(body_json["result"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_p4_list_changes_tool_validates_depot() {
+        // Invalid depot names (e.g. containing `#` spec syntax) and non-string
+        // `depot` values must fail with -32602 instead of silently passing.
+        for depot in [
+            json!("game#have"),
+            json!(123),
+            json!(true),
+            json!(["game"]),
+            json!(null),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "p4_list_changes",
+                            "arguments": { "depot": depot }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            let body_json: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body_json["error"]["code"], -32602, "depot {depot:?}");
+            assert!(body_json["result"].is_null());
+        }
     }
 }

@@ -94,6 +94,19 @@ List Perforce streams, optionally filtered to a single depot.
 
 - **Output:** JSON array of streams, each with `stream` (e.g. `//game/main`), `name`, `depot`, `streamType`, `parent` (`null` for root streams), `owner`, and `description`.
 
+### `p4_list_changes`
+
+List recent submitted and pending Perforce changelists with author, client, status, timestamp, and description.
+
+- **Input schema:**
+
+  | Argument | Type | Required | Description |
+  | --- | --- | --- | --- |
+  | `limit` | integer | no | Maximum number of changelists to return (default `25`, capped at `200`). |
+  | `depot` | string | no | Optional depot name (e.g. `"game"` or `"//game"`) to limit changelists to that depot. |
+
+- **Output:** JSON array of changelists, each with `change`, `time` (unix epoch seconds; `null` only when `p4` omits the field), `user`, `client`, `status`, `changeType` (`null` when not reported), `path` (`null` when not reported), and `description` (multiline-safe).
+
 ## Example `curl` requests
 
 Replace `localhost:3001` with your p4hub host/port if different.
@@ -186,6 +199,19 @@ curl -s http://localhost:3001/mcp \
     "id": 7,
     "method": "tools/call",
     "params": { "name": "p4_list_streams", "arguments": { "depot": "game" } }
+  }'
+```
+
+### Call `p4_list_changes`
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 8,
+    "method": "tools/call",
+    "params": { "name": "p4_list_changes", "arguments": { "limit": 10, "depot": "game" } }
   }'
 ```
 

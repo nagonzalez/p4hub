@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import ChangesView from './ChangesView';
 import DepotsStreamsView from './DepotsStreamsView';
 import { useTheme, type ThemeMode } from './theme';
 import type { HealthStatus, ServerNode, ServerRole, TopologySnapshot } from './types';
@@ -36,11 +37,12 @@ const STATUS_BADGE: Record<HealthStatus, string> = {
     'bg-rose-500/10 text-rose-700 ring-1 ring-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300',
 };
 
-type Tab = 'topology' | 'depots';
+type Tab = 'topology' | 'depots' | 'changes';
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'topology', label: 'Topology' },
   { id: 'depots', label: 'Depots & Streams' },
+  { id: 'changes', label: 'Changelists' },
 ];
 
 const ROLES: ServerRole[] = [
@@ -586,7 +588,9 @@ export default function App() {
       </header>
 
       <main className="mx-auto max-w-7xl px-6 py-8">
-        {tab === 'topology' ? <TopologyView /> : <DepotsStreamsView />}
+        {tab === 'topology' && <TopologyView />}
+        {tab === 'depots' && <DepotsStreamsView />}
+        {tab === 'changes' && <ChangesView />}
       </main>
     </div>
   );

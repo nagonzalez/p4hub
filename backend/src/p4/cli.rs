@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use tokio::process::Command;
 
 use super::{
-    normalize_depot_filter, summarize_servers, Depot, HealthStatus, P4Client, P4Error, ServerNode,
-    ServerRole, Stream, TopologySnapshot,
+    normalize_depot_filter, summarize_servers, validate_depot_name, Changelist, Depot,
+    HealthStatus, P4Client, P4Error, ServerNode, ServerRole, Stream, TopologySnapshot,
 };
 use async_trait::async_trait;
 
@@ -399,6 +399,38 @@ pub fn stream_from_record(record: &HashMap<String, String>) -> Stream {
     }
 }
 
+/// Maps one `p4 -ztag changes -l` record onto a typed [`Changelist`],
+/// preserving every field reported by real `p4 -ztag changes -l` output.
+///
+/// Real `p4 changes` never reports `status new` (that value only appears in an
+/// unsaved `p4 change -o` form); numbered pending changelists report `status
+/// pending` along with their creation `time`, `changeType`, and `desc`. All of
+/// `time`, `changeType`, and `path` stay optional. Records without a numeric
+/// `change` are skipped.
+pub fn changelist_from_record(record: &HashMap<String, String>) -> Option<Changelist> {
+    let change = ztag_field(record, &["change", "Change"])?
+        .parse::<u64>()
+        .ok()?;
+    Some(Changelist {
+        change,
+        time: ztag_field(record, &["time", "Time"]).and_then(|time| time.parse::<i64>().ok()),
+        user: ztag_field(record, &["user", "User"])
+            .unwrap_or_default()
+            .to_string(),
+        client: ztag_field(record, &["client", "Client"])
+            .unwrap_or_default()
+            .to_string(),
+        status: ztag_field(record, &["status", "Status"])
+            .unwrap_or_default()
+            .to_string(),
+        change_type: ztag_field(record, &["changeType", "ChangeType"]).map(str::to_string),
+        path: ztag_field(record, &["path", "Path"]).map(str::to_string),
+        description: ztag_field(record, &["desc", "Description"])
+            .unwrap_or_default()
+            .to_string(),
+    })
+}
+
 #[async_trait]
 impl P4Client for CliP4Client {
     fn provider_name(&self) -> &'static str {
@@ -447,13 +479,45 @@ impl P4Client for CliP4Client {
             None => streams,
         })
     }
+
+    async fn list_changes(
+        &self,
+        limit: usize,
+        depot: Option<&str>,
+    ) -> Result<Vec<Changelist>, P4Error> {
+        if limit == 0 {
+            return Err(P4Error::InvalidInput(
+                "changelist limit must be at least 1".to_string(),
+            ));
+        }
+        let limit_arg = limit.to_string();
+        let mut args: Vec<String> = vec![
+            "changes".to_string(),
+            "-l".to_string(),
+            "-m".to_string(),
+            limit_arg,
+        ];
+        if let Some(raw_depot) = depot {
+            // Reject metacharacters/specifiers before they reach the file spec
+            // and skip the path argument entirely for empty filters so p4 is
+            // never invoked with an invalid `///...` spec.
+            let depot = validate_depot_name(raw_depot)?;
+            if !depot.is_empty() {
+                args.push(format!("//{depot}/..."));
+            }
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+
+        let records = self.run_ztag(None, &arg_refs).await?;
+        Ok(records.iter().filter_map(changelist_from_record).collect())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        depot_from_record, parse_ztag, server_node_from_record, server_role_from_type,
-        stream_from_record, HealthStatus, ServerRole,
+        changelist_from_record, depot_from_record, parse_ztag, server_node_from_record,
+        server_role_from_type, stream_from_record, HealthStatus, ServerRole,
     };
     use crate::p4::{group_by_commit_server, summarize_servers};
     use std::collections::HashMap;
@@ -729,6 +793,110 @@ line three
         );
     }
 
+    /// Realistic `p4 -ztag changes -l` reference output: one submitted
+    /// changelist whose multiline `desc` contains an embedded blank line and a
+    /// trailing blank line, one submitted changelist missing optional fields,
+    /// and one numbered pending changelist. Real `p4 -ztag changes` reports
+    /// pending changelists as `status pending` (never `new`, which only appears
+    /// in an unsaved `p4 change -o` form), normally with `time`, `changeType`,
+    /// and `desc`. Multiline `desc` continuation lines are plain text (no
+    /// `... ` prefix), exactly as real `p4 -ztag` output reports them.
+    const CHANGES_FIXTURE: &str = "\
+... change 48231
+... time 1740086400
+... user alice
+... client game_ws
+... status submitted
+... changeType public
+... path //game/main/...
+... desc Added coastal biome terrain tiles and LOD definitions.
+
+Reviewed-by: QA. Fixes #4812.
+
+... change 48230
+... time 1740000000
+... user bob
+... client engine_ws
+... status submitted
+... desc Fixed platform crash on shutdown.
+
+... change 48229
+... time 1739913600
+... user carol
+... client tools_ws
+... status pending
+... changeType public
+... desc WIP terrain tiles for review.
+";
+
+    #[test]
+    fn parse_ztag_changes_fixture_keeps_multiline_desc_records() {
+        let records = parse_ztag(CHANGES_FIXTURE);
+        assert_eq!(
+            records.len(),
+            3,
+            "blank lines inside and after desc must not split changelist records"
+        );
+
+        let submitted = changelist_from_record(&records[0]).expect("submitted changelist");
+        assert_eq!(submitted.change, 48231);
+        assert_eq!(submitted.time, Some(1_740_086_400));
+        assert_eq!(submitted.user, "alice");
+        assert_eq!(submitted.client, "game_ws");
+        assert_eq!(submitted.status, "submitted");
+        assert_eq!(submitted.change_type.as_deref(), Some("public"));
+        assert_eq!(submitted.path.as_deref(), Some("//game/main/..."));
+        assert_eq!(
+            submitted.description,
+            "Added coastal biome terrain tiles and LOD definitions.\n\nReviewed-by: QA. Fixes #4812."
+        );
+
+        let second = changelist_from_record(&records[1]).expect("second changelist");
+        assert_eq!(second.change, 48230);
+        assert_eq!(second.change_type, None);
+        assert_eq!(second.path, None);
+        assert_eq!(second.description, "Fixed platform crash on shutdown.");
+
+        // Numbered pending changelists report `status pending` with a real
+        // creation `time`, `changeType`, and `desc`.
+        let pending = changelist_from_record(&records[2]).expect("pending changelist");
+        assert_eq!(pending.change, 48229);
+        assert_eq!(pending.time, Some(1_739_913_600));
+        assert_eq!(pending.user, "carol");
+        assert_eq!(pending.client, "tools_ws");
+        assert_eq!(pending.status, "pending");
+        assert_eq!(pending.change_type.as_deref(), Some("public"));
+        assert_eq!(pending.description, "WIP terrain tiles for review.");
+    }
+
+    #[test]
+    fn changelist_from_record_maps_missing_optional_fields_to_none() {
+        // A minimal record keeps `time`, `changeType`, and `path` optional.
+        let record = HashMap::from([
+            ("change".to_string(), "48228".to_string()),
+            ("status".to_string(), "pending".to_string()),
+        ]);
+        let change = changelist_from_record(&record).expect("minimal changelist");
+        assert_eq!(change.change, 48228);
+        assert_eq!(change.time, None);
+        assert_eq!(change.change_type, None);
+        assert_eq!(change.path, None);
+        assert_eq!(change.user, "");
+        assert_eq!(change.description, "");
+    }
+
+    #[test]
+    fn changelist_from_record_skips_records_without_numeric_change() {
+        let mut record = HashMap::from([
+            ("user".to_string(), "alice".to_string()),
+            ("status".to_string(), "submitted".to_string()),
+        ]);
+        assert!(changelist_from_record(&record).is_none());
+
+        record.insert("change".to_string(), "not-a-number".to_string());
+        assert!(changelist_from_record(&record).is_none());
+    }
+
     /// Realistic `p4 -ztag servers` fixture: one commit server, one edge, one
     /// forwarding replica two hops below the edge, and one build replica.
     const SERVERS_FIXTURE: &str = "\
@@ -937,7 +1105,7 @@ line three
     #[cfg(unix)]
     mod fake_p4_topology {
         use super::*;
-        use crate::p4::{cli::CliP4Client, P4Client};
+        use crate::p4::{cli::CliP4Client, P4Client, P4Error};
         use std::os::unix::fs::PermissionsExt;
         use std::sync::OnceLock;
 
@@ -1065,6 +1233,78 @@ esac"#,
             // No serverID reported by info → defaults to "primary".
             assert_eq!(node.id, "primary");
             assert_eq!(node.address, "ssl:p4.example.com:1666");
+        }
+
+        /// Verifies `list_changes` shells out to `p4 -ztag changes -l -m <limit>
+        /// [//<depot>/...]` and parses the changelist records it emits, including
+        /// the unfiltered path, empty-depot skipping, and input validation.
+        #[tokio::test]
+        async fn list_changes_runs_ztag_changes_with_limit_and_depot_filter() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let args_file = std::env::temp_dir().join("p4hub-fake-p4-changes-args.txt");
+            let _ = std::fs::remove_file(&args_file);
+            // Quoted so temp paths with spaces cannot break the shell command.
+            let args_path = args_file.to_string_lossy();
+            let binary = write_fake_p4(
+                "changes-args",
+                &format!(
+                    r#"printf '%s\n' "$*" > '{args_path}'
+printf '%s\n' \
+  '... change 48231' \
+  '... time 1740086400' \
+  '... user alice' \
+  '... client game_ws' \
+  '... status submitted' \
+  '... desc Added terrain.'"#
+                ),
+            );
+            let client = client_with(binary);
+
+            let changes = client
+                .list_changes(50, Some("//game"))
+                .await
+                .expect("changes");
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].change, 48231);
+            assert_eq!(changes[0].description, "Added terrain.");
+
+            let args = std::fs::read_to_string(&args_file).expect("read captured args");
+            assert_eq!(args.trim(), "-ztag changes -l -m 50 //game/...");
+
+            // Unfiltered call: no file spec argument at all.
+            let _ = std::fs::remove_file(&args_file);
+            client
+                .list_changes(25, None)
+                .await
+                .expect("unfiltered changes");
+            let args = std::fs::read_to_string(&args_file).expect("read captured args");
+            assert_eq!(args.trim(), "-ztag changes -l -m 25");
+
+            // Empty / slash-only filters normalize to nothing: the invalid
+            // `///...` spec must never reach p4.
+            let _ = std::fs::remove_file(&args_file);
+            client
+                .list_changes(10, Some("//"))
+                .await
+                .expect("empty depot filter");
+            let args = std::fs::read_to_string(&args_file).expect("read captured args");
+            assert_eq!(args.trim(), "-ztag changes -l -m 10");
+
+            // Invalid input is rejected before p4 is invoked.
+            assert!(matches!(
+                client.list_changes(0, None).await,
+                Err(P4Error::InvalidInput(_))
+            ));
+            assert!(matches!(
+                client.list_changes(10, Some("bad@name")).await,
+                Err(P4Error::InvalidInput(_))
+            ));
+            assert!(matches!(
+                client.list_changes(10, Some("depot#1")).await,
+                Err(P4Error::InvalidInput(_))
+            ));
+
+            let _ = std::fs::remove_file(&args_file);
         }
     }
 }

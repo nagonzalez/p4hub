@@ -2,7 +2,8 @@ use axum::{extract::State, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::api::AppState;
+use crate::api::{AppState, DEFAULT_CHANGES_LIMIT, MAX_CHANGES_LIMIT};
+use crate::p4::P4Error;
 
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcRequest {
@@ -96,6 +97,25 @@ pub async fn handle_mcp(
                             },
                             "additionalProperties": false
                         }
+                    },
+                    {
+                        "name": "p4_list_changes",
+                        "description": "List recent submitted and pending Perforce changelists with author, client, status, timestamp, and (multiline-safe) description.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "limit": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "description": "Maximum number of changelists to return (default 25, capped at 200)."
+                                },
+                                "depot": {
+                                    "type": "string",
+                                    "description": "Optional depot name (e.g. \"game\" or \"//game\") to limit changelists to that depot."
+                                }
+                            },
+                            "additionalProperties": false
+                        }
                     }
                 ]
             }),
@@ -157,6 +177,65 @@ pub async fn handle_mcp(
                             ))
                         }
                         Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
+                "p4_list_changes" => {
+                    let args = req.params.get("arguments");
+                    // Enforce the advertised `"type": "string"` schema: a
+                    // non-string `depot` must be rejected instead of silently
+                    // coerced to `None` (which would skip the depot filter).
+                    let depot = match args.and_then(|args| args.get("depot")) {
+                        None => None,
+                        Some(value) => match value.as_str() {
+                            Some(depot) => Some(depot),
+                            None => {
+                                return Json(JsonRpcResponse::err(
+                                    id,
+                                    -32602,
+                                    "Invalid params: 'depot' must be a string",
+                                ))
+                            }
+                        },
+                    };
+                    // Enforce the advertised `minimum: 1` schema and reject
+                    // non-integer values instead of silently defaulting: `p4
+                    // changes -m` requires a positive integer. Clamp on `u64`
+                    // first so oversized values are capped identically on 32
+                    // and 64-bit targets.
+                    let limit = match args.and_then(|args| args.get("limit")) {
+                        None => DEFAULT_CHANGES_LIMIT,
+                        Some(value) => match value.as_u64() {
+                            Some(limit) if limit >= 1 => {
+                                limit.min(MAX_CHANGES_LIMIT as u64) as usize
+                            }
+                            _ => {
+                                return Json(JsonRpcResponse::err(
+                                    id,
+                                    -32602,
+                                    "Invalid params: 'limit' must be an integer >= 1",
+                                ))
+                            }
+                        },
+                    };
+                    match state.p4.list_changes(limit, depot).await {
+                        Ok(changes) => {
+                            let text = serde_json::to_string_pretty(&changes).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(
+                            id,
+                            match err {
+                                // Invalid arguments are client errors, not p4 faults.
+                                P4Error::InvalidInput(_) => -32602,
+                                _ => -32000,
+                            },
+                            err.to_string(),
+                        )),
                     }
                 }
                 other => Json(JsonRpcResponse::err(

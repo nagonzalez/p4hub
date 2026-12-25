@@ -11,6 +11,10 @@ pub enum P4Error {
     CommandFailed(String),
     #[error("failed to parse p4 output: {0}")]
     ParseError(String),
+    /// Caller-supplied input (e.g. depot filter or changelist limit) is not
+    /// safe or valid to forward to `p4`; surfaces as HTTP 400 / MCP -32602.
+    #[error("invalid request input: {0}")]
+    InvalidInput(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,6 +115,29 @@ pub struct Stream {
     pub parent_view: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Changelist {
+    /// Changelist number reported by `p4 -ztag changes` (`change`).
+    pub change: u64,
+    /// Submit/create time reported by `p4 -ztag changes` (`time`); numbered
+    /// pending changelists report their creation time here.
+    pub time: Option<i64>,
+    pub user: String,
+    pub client: String,
+    /// Raw `status` value as reported by `p4 changes` (`submitted`, `pending`,
+    /// `suspended`, ...). `new` only appears in an unsaved `p4 change -o` form
+    /// and is never emitted by `p4 changes`.
+    pub status: String,
+    /// Change type as reported by p4 (`public`, `restricted`, ...).
+    pub change_type: Option<String>,
+    /// Depot path associated with the changelist, when reported.
+    pub path: Option<String>,
+    /// Changelist description, mapped from the multiline `desc` field and
+    /// made multiline-safe by [`parse_ztag`](crate::p4::cli::parse_ztag).
+    pub description: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -177,12 +204,43 @@ pub fn normalize_depot_filter(raw: &str) -> String {
         .to_string()
 }
 
+/// Validates a user-supplied depot filter before it is interpolated into a
+/// Perforce file spec (`//<depot>/...`).
+///
+/// Returns the normalized depot name. An empty or whitespace-only filter
+/// normalizes to an empty string, which callers treat as "no filter". Non-empty
+/// names containing Perforce metacharacters or path/revision/wildcard
+/// specifiers (`/`, `@`, `#`, `*`, `%`, `...`, whitespace, ...) are rejected
+/// with [`P4Error::InvalidInput`] so they never reach the `p4` CLI. The
+/// relative-path segments `.` and `..` are also rejected: they are valid
+/// names for no depot and would produce invalid specs like `//./...`.
+pub fn validate_depot_name(raw: &str) -> Result<String, P4Error> {
+    let normalized = normalize_depot_filter(raw);
+    let safe = !normalized.contains("...")
+        && !matches!(normalized.as_str(), "." | "..")
+        && normalized
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if normalized.is_empty() || safe {
+        Ok(normalized)
+    } else {
+        Err(P4Error::InvalidInput(format!(
+            "invalid depot name {raw:?}: depot names must not contain path, revision, or wildcard specifiers"
+        )))
+    }
+}
+
 #[async_trait]
 pub trait P4Client: Send + Sync {
     fn provider_name(&self) -> &'static str;
     async fn get_topology(&self) -> Result<TopologySnapshot, P4Error>;
     async fn list_depots(&self) -> Result<Vec<Depot>, P4Error>;
     async fn list_streams(&self, depot: Option<&str>) -> Result<Vec<Stream>, P4Error>;
+    async fn list_changes(
+        &self,
+        limit: usize,
+        depot: Option<&str>,
+    ) -> Result<Vec<Changelist>, P4Error>;
 }
 
 pub fn summarize_servers(provider: &str, servers: Vec<ServerNode>) -> TopologySnapshot {
@@ -315,5 +373,38 @@ mod tests {
         assert_eq!(normalize_depot_filter("//game"), "game");
         assert_eq!(normalize_depot_filter("//game/"), "game");
         assert_eq!(normalize_depot_filter("  //game  "), "game");
+    }
+
+    #[test]
+    fn validates_depot_names_against_spec_metacharacters() {
+        // Safe names pass through normalized.
+        assert_eq!(validate_depot_name("game").unwrap(), "game");
+        assert_eq!(
+            validate_depot_name("//game_dev-1.2").unwrap(),
+            "game_dev-1.2"
+        );
+
+        // Empty/whitespace/slash-only filters normalize to "" (no filter).
+        assert_eq!(validate_depot_name("").unwrap(), "");
+        assert_eq!(validate_depot_name("  ").unwrap(), "");
+        assert_eq!(validate_depot_name("//").unwrap(), "");
+
+        // Metacharacters and specifiers are rejected.
+        for invalid in [
+            "game@1",
+            "game#have",
+            "game*",
+            "game%20",
+            "game dev",
+            "game/...",
+            "...",
+            ".",
+            "..",
+        ] {
+            assert!(
+                matches!(validate_depot_name(invalid), Err(P4Error::InvalidInput(_))),
+                "{invalid:?} should be rejected"
+            );
+        }
     }
 }

@@ -331,6 +331,69 @@ An unknown `depot` filter returns an empty array (`200 OK`, `[]`), not an error.
 
 ---
 
+## `GET /api/v1/changes`
+
+Lists recent submitted and pending changelists (backed by `p4 -ztag changes -l`),
+optionally limited and filtered by depot.
+
+**Query parameters**
+
+| Parameter | Type   | Required | Description                                                              |
+|-----------|--------|----------|--------------------------------------------------------------------------|
+| `limit`   | int    | no       | Maximum changelists to return. Default `25`, capped at `200`. `limit=0` returns `400 Bad Request`. |
+| `depot`   | string | no       | Depot filter. Accepts `game`, `//game`, or `//game/`; limits results to changelists in that depot. Omit to list all. |
+
+Invalid input returns `400 Bad Request`: `limit=0` (or a non-integer limit), and a `depot` filter containing path/revision/wildcard specifiers (including `.` and `..`).
+
+**Example request**
+
+```bash
+curl "http://localhost:8080/api/v1/changes?limit=10"
+curl "http://localhost:8080/api/v1/changes?depot=game"
+```
+
+**Example response** — `200 OK`
+
+```json
+[
+  {
+    "change": 48231,
+    "time": 1740086400,
+    "user": "alice",
+    "client": "alice_game_ws",
+    "status": "submitted",
+    "changeType": "public",
+    "path": "//game/main/...",
+    "description": "Added coastal biome terrain tiles and LOD definitions.\n\nReviewed-by: QA."
+  },
+  {
+    "change": 48228,
+    "time": 1739900000,
+    "user": "alice",
+    "client": "alice_game_ws",
+    "status": "pending",
+    "changeType": "public",
+    "path": "//game/dev/...",
+    "description": "WIP: streaming landscape grass culling."
+  }
+]
+```
+
+`Changelist` fields:
+
+| Field         | Type            | Description                                                        |
+|---------------|-----------------|--------------------------------------------------------------------|
+| `change`      | integer         | Changelist number.                                                 |
+| `time`        | integer \| null | Create time (unix epoch seconds); numbered pending changelists report their creation time, `null` only when `p4` omits the field. |
+| `user`        | string          | Author user.                                                       |
+| `client`      | string          | Client workspace the change was submitted from.                    |
+| `status`      | string          | Raw p4 status (`submitted`, `pending`, `suspended`, `deleted`).    |
+| `changeType`  | string \| null  | Change type (`public`, `restricted`, ...); `null` when not reported. |
+| `path`        | string \| null  | Depot path associated with the changelist, when reported.           |
+| `description` | string          | Changelist description; multiline-safe (embedded blank lines preserved). |
+
+---
+
 ## Endpoint summary
 
 | Method | Path                 | Description                                  |
@@ -339,3 +402,4 @@ An unknown `depot` filter returns an empty array (`200 OK`, `[]`), not an error.
 | GET    | `/api/v1/topology`   | Server topology snapshot with summary and commit-server groups. |
 | GET    | `/api/v1/depots`     | All depots.                                  |
 | GET    | `/api/v1/streams`    | Streams, optionally filtered by `?depot=`.   |
+| GET    | `/api/v1/changes`    | Recent changelists, with `?limit=` and `?depot=` filters. |

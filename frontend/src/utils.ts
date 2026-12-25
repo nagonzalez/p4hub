@@ -1,4 +1,4 @@
-import type { ServerRole, Stream } from './types';
+import type { Changelist, ServerRole, Stream } from './types';
 
 export function formatUptime(seconds: number): string {
   if (seconds <= 0) return '0m';
@@ -22,6 +22,32 @@ export function formatEpoch(seconds: number): string {
     month: 'short',
     day: 'numeric',
   });
+}
+
+/** Formats unix epoch seconds as a compact date + time for changelist tables. */
+export function formatTimestamp(seconds: number): string {
+  return new Date(seconds * 1000).toLocaleString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+/** Case-insensitive changelist search across CL number, user, client, path, and description. */
+export function changeMatchesQuery(change: Changelist, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    String(change.change).includes(needle) ||
+    change.status.toLowerCase().includes(needle) ||
+    change.user.toLowerCase().includes(needle) ||
+    change.client.toLowerCase().includes(needle) ||
+    (change.path?.toLowerCase().includes(needle) ?? false) ||
+    change.description.toLowerCase().includes(needle)
+  );
 }
 
 export function formatRole(role: ServerRole): string {

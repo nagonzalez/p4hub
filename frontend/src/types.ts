@@ -82,3 +82,20 @@ export interface Stream {
   baseParent: string | null;
   parentView: string | null;
 }
+
+export interface Changelist {
+  /** Changelist number reported by `p4 -ztag changes`. */
+  change: number;
+  /** Create time (unix epoch seconds); numbered pending changelists report their creation time here (`null` only when `p4` omits it). */
+  time: number | null;
+  user: string;
+  client: string;
+  /** Raw status as reported by `p4 changes` (`submitted`, `pending`, ...). */
+  status: string;
+  /** Change type as reported by p4 (`public`, `restricted`, ...). */
+  changeType: string | null;
+  /** Depot path associated with the changelist, when reported. */
+  path: string | null;
+  /** Multiline-safe changelist description. */
+  description: string;
+}
