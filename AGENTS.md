@@ -23,6 +23,20 @@ See [docs/SOFTWARE_FACTORY.md](docs/SOFTWARE_FACTORY.md) for the full software f
 
 ---
 
+## Parallelize-First Factory Principle (Mandatory)
+
+Every agent and factory component must design orchestration, reviews, verification, and issue batching to **maximize safe concurrency** — sequential-by-accident pipelines are a defect, not a default:
+
+- **Run PR reviews concurrently with issue dispatch.** Reviewing open factory PRs (Gemini Neon review loop) must never block or serialize work on new `ready` issues; both progress on the same tick.
+- **Fan out multi-server `p4` queries concurrently.** Any operation that queries multiple commit servers (REST, MCP, `CliP4Client`, orchestrator health probes) must issue the per-server queries in parallel, not sequentially.
+- **Parallelize independent CI/verification steps.** Hygiene, backend checks (`fmt`/`clippy`/`test`), and frontend checks (`typecheck`/`test`/`build`) are independent and must run concurrently whenever the harness allows.
+- **Structure issues into non-overlapping slices.** Epics must be decomposed so parallel workers touch disjoint files/areas, allowing multiple workers to run simultaneously without conflicts.
+- **Never sacrifice correctness or isolation for throughput.** Respect hardware/quota concurrency caps (`BASALT_MAX_CONCURRENCY`, `FACTORY_BURST_CONCURRENCY`) and keep every worker in its own `git worktree` branch — parallelism never means sharing branches or exceeding capacity.
+
+See [docs/SOFTWARE_FACTORY.md](docs/SOFTWARE_FACTORY.md) for the full Parallelism & Throughput design.
+
+---
+
 ## Secrets, Privacy & Security Rules
 
 - **Never commit secrets or local `.env` files** (`.env`, `.env.local`, `.env.*.local`).
