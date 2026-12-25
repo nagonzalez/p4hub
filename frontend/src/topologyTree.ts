@@ -14,6 +14,25 @@ export interface TopologyFilters {
 
 export const NO_FILTERS: TopologyFilters = { region: 'all', role: 'all' };
 
+/** Canonical display order for role filter pills. */
+export const ROLE_ORDER: ServerRole[] = [
+  'standard',
+  'commit-server',
+  'depot-master',
+  'edge-server',
+  'forwarding-replica',
+  'replica',
+  'build-server',
+  'standby',
+  'forwarding-standby',
+  'depot-standby',
+  'workspace-server',
+  'p4auth',
+  'p4change',
+  'proxy',
+  'broker',
+];
+
 /** Returns true when a node passes the region/role filters. */
 export function nodeMatchesFilters(node: ServerNode, filters: TopologyFilters): boolean {
   if (filters.region !== 'all' && node.region !== filters.region) return false;
@@ -147,4 +166,14 @@ export function filterTopologyForest(
 /** Collects the distinct regions present in a server list, sorted for display. */
 export function uniqueRegions(servers: ServerNode[]): string[] {
   return [...new Set(servers.map((server) => server.region))].sort();
+}
+
+/**
+ * Collects the roles actually present in a server list in canonical display
+ * order, so the role filter bar only shows pills for live role types and stays
+ * uncluttered for smaller topologies.
+ */
+export function uniqueRoles(servers: ServerNode[]): ServerRole[] {
+  const present = new Set(servers.map((server) => server.role));
+  return ROLE_ORDER.filter((role) => present.has(role));
 }

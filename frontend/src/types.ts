@@ -1,8 +1,20 @@
+/** Every official Helix Core server/service role (kebab-case JSON identifiers). */
 export type ServerRole =
+  | 'standard'
   | 'commit-server'
   | 'edge-server'
   | 'forwarding-replica'
-  | 'build-replica';
+  | 'replica'
+  | 'build-server'
+  | 'standby'
+  | 'forwarding-standby'
+  | 'depot-master'
+  | 'depot-standby'
+  | 'workspace-server'
+  | 'p4auth'
+  | 'p4change'
+  | 'proxy'
+  | 'broker';
 
 export type HealthStatus = 'healthy' | 'degraded' | 'offline';
 

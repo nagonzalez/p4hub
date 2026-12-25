@@ -257,37 +257,76 @@ pub fn depot_from_record(record: &HashMap<String, String>) -> Depot {
     }
 }
 
-/// Maps a `p4 -ztag servers` `Type` value onto a typed [`ServerRole`].
+/// Maps one official Perforce `Services:` or `Type` token onto a typed
+/// [`ServerRole`], or `None` when the token is not a recognized service name.
 ///
-/// `p4` spells server types inconsistently across versions (`commit`,
-/// `standalone`, `edge`, `forward`, `forwarding replica`, `build replica`, ...),
-/// so matching is case-insensitive and tolerates spaces, underscores, and
-/// hyphens. Unknown or missing types default to [`ServerRole::ForwardingReplica`]:
-/// such nodes stay out of commit groups unless their `ReplicatingFrom` chain
-/// resolves to a known commit server.
-pub fn server_role_from_type(raw: &str) -> ServerRole {
+/// `p4` spells service names inconsistently across commands and versions
+/// (`commit`, `standalone`, `edge`, `forward`, `forwarding replica`, `replica`,
+/// `build replica`, `build-server`, `proxy`, `broker`, `P4AUTH`, ...), so
+/// matching is case-insensitive and tolerates spaces, underscores, and hyphens.
+/// Capability tokens such as `r=1` or `p=1` never match and return `None`.
+pub fn server_role_from_service_token(raw: &str) -> Option<ServerRole> {
     let normalized = raw.trim().to_ascii_lowercase();
     let normalized = normalized.replace([' ', '_'], "-");
     match normalized.as_str() {
-        "commit" | "standalone" => ServerRole::CommitServer,
-        "edge" => ServerRole::EdgeServer,
-        "build" | "build-replica" => ServerRole::BuildReplica,
-        "forward" | "forwarding" | "forward-replica" | "forwarding-replica" | "replica" => {
-            ServerRole::ForwardingReplica
-        }
-        _ => ServerRole::ForwardingReplica,
+        "standard" => Some(ServerRole::Standard),
+        "commit" | "standalone" | "commit-server" => Some(ServerRole::CommitServer),
+        "edge" | "edge-server" => Some(ServerRole::EdgeServer),
+        "forward"
+        | "forwarding"
+        | "forward-replica"
+        | "forwarding-replica"
+        | "forward-replication" => Some(ServerRole::ForwardingReplica),
+        "replica" => Some(ServerRole::Replica),
+        "build" | "build-replica" | "build-server" => Some(ServerRole::BuildServer),
+        "standby" => Some(ServerRole::Standby),
+        "forward-standby" | "forwarding-standby" => Some(ServerRole::ForwardingStandby),
+        "depot-master" => Some(ServerRole::DepotMaster),
+        "depot-standby" => Some(ServerRole::DepotStandby),
+        "workspace" | "workspace-server" => Some(ServerRole::WorkspaceServer),
+        "p4auth" => Some(ServerRole::P4Auth),
+        "p4change" => Some(ServerRole::P4Change),
+        "proxy" | "p4p" => Some(ServerRole::Proxy),
+        "broker" | "p4broker" => Some(ServerRole::Broker),
+        _ => None,
     }
+}
+
+/// Maps a `p4 -ztag servers` `Type` value onto a typed [`ServerRole`].
+///
+/// Unknown or missing types default to [`ServerRole::ForwardingReplica`]:
+/// such nodes stay out of commit groups unless their `ReplicatingFrom` chain
+/// resolves to a primary (commit/standard/depot-master) server.
+pub fn server_role_from_type(raw: &str) -> ServerRole {
+    server_role_from_service_token(raw).unwrap_or(ServerRole::ForwardingReplica)
+}
+
+/// Derives a [`ServerRole`] from a `p4 -ztag servers` `Services` value.
+///
+/// `Services` may enumerate service role names (e.g. `commit-server standard`)
+/// alongside capability flags (e.g. `r=1 p=1 c=1 l=1`); the whole value is
+/// first matched as a single (possibly multi-word) service name, then its
+/// space-separated tokens are scanned left to right and the first token that
+/// maps to a known role wins. Capability tokens are skipped. Returns `None`
+/// when no part of the value names a known service.
+pub fn server_role_from_services(raw: &str) -> Option<ServerRole> {
+    server_role_from_service_token(raw).or_else(|| {
+        raw.split_whitespace()
+            .find_map(server_role_from_service_token)
+    })
 }
 
 /// Maps one `p4 -ztag servers` record onto a typed [`ServerNode`].
 ///
-/// Returns `None` for records without a `ServerID`. `ReplicatingFrom` becomes
+/// Returns `None` for records without a `ServerID`. The role is derived from
+/// the `Services` field when it names a known service (e.g. `proxy`, `broker`),
+/// otherwise from the `Type` field. `ReplicatingFrom` becomes
 /// the node's `parent_id` (ignored when empty or self-referential), which lets
-/// [`group_by_commit_server`](super::group_by_commit_server) attach edges and
-/// replicas to the right commit server root. The remaining record fields
-/// (`Services`, `Description`, ...) are parsed by [`parse_ztag`] and available
-/// for future health/load enrichment; `ServerNode` currently maps only the
-/// topology-defining fields.
+/// [`group_by_commit_server`](super::group_by_commit_server) attach edges,
+/// replicas, proxies, brokers, and standbys to the right primary server root.
+/// The remaining record fields (`Description`, ...) are parsed by [`parse_ztag`]
+/// and available for future health/load enrichment; `ServerNode` currently maps
+/// only the topology-defining fields.
 pub fn server_node_from_record(record: &HashMap<String, String>) -> Option<ServerNode> {
     let id = record
         .get("ServerID")
@@ -298,7 +337,14 @@ pub fn server_node_from_record(record: &HashMap<String, String>) -> Option<Serve
         return None;
     }
 
-    let role = server_role_from_type(record.get("Type").map(String::as_str).unwrap_or(""));
+    // A recognized service name in `Services` outranks the `Type` field;
+    // capability-only `Services` values (e.g. `r=1 p=1`) fall through.
+    let role = record
+        .get("Services")
+        .and_then(|services| server_role_from_services(services))
+        .unwrap_or_else(|| {
+            server_role_from_type(record.get("Type").map(String::as_str).unwrap_or(""))
+        });
     let address = record
         .get("Address")
         .map(String::as_str)
@@ -517,7 +563,8 @@ impl P4Client for CliP4Client {
 mod tests {
     use super::{
         changelist_from_record, depot_from_record, parse_ztag, server_node_from_record,
-        server_role_from_type, stream_from_record, HealthStatus, ServerRole,
+        server_role_from_service_token, server_role_from_services, server_role_from_type,
+        stream_from_record, HealthStatus, ServerRole,
     };
     use crate::p4::{group_by_commit_server, summarize_servers};
     use std::collections::HashMap;
@@ -1000,7 +1047,7 @@ Reviewed-by: QA. Fixes #4812.
                 ("commit-sjc", ServerRole::CommitServer),
                 ("edge-iad", ServerRole::EdgeServer),
                 ("fwd-lhr", ServerRole::ForwardingReplica),
-                ("build-pdx", ServerRole::BuildReplica),
+                ("build-pdx", ServerRole::BuildServer),
             ]
         );
 
@@ -1048,27 +1095,280 @@ Reviewed-by: QA. Fixes #4812.
     #[test]
     fn maps_server_type_variants_to_roles() {
         let cases: &[(&str, ServerRole)] = &[
+            ("standard", ServerRole::Standard),
+            ("Standard ", ServerRole::Standard),
             ("commit", ServerRole::CommitServer),
             ("Commit", ServerRole::CommitServer),
             ("standalone", ServerRole::CommitServer),
+            ("commit-server", ServerRole::CommitServer),
             ("edge", ServerRole::EdgeServer),
             ("Edge ", ServerRole::EdgeServer),
+            ("edge-server", ServerRole::EdgeServer),
             ("forward", ServerRole::ForwardingReplica),
             ("forwarding", ServerRole::ForwardingReplica),
             ("forwarding replica", ServerRole::ForwardingReplica),
             ("forwarding-replica", ServerRole::ForwardingReplica),
-            ("replica", ServerRole::ForwardingReplica),
-            ("build", ServerRole::BuildReplica),
-            ("build replica", ServerRole::BuildReplica),
-            ("build-replica", ServerRole::BuildReplica),
-            ("BUILD_REPLICA", ServerRole::BuildReplica),
+            ("replica", ServerRole::Replica),
+            ("build", ServerRole::BuildServer),
+            ("build replica", ServerRole::BuildServer),
+            ("build-replica", ServerRole::BuildServer),
+            ("build-server", ServerRole::BuildServer),
+            ("BUILD_REPLICA", ServerRole::BuildServer),
+            ("standby", ServerRole::Standby),
+            ("forwarding standby", ServerRole::ForwardingStandby),
+            ("forwarding-standby", ServerRole::ForwardingStandby),
+            ("depot master", ServerRole::DepotMaster),
+            ("depot-master", ServerRole::DepotMaster),
+            ("depot_standby", ServerRole::DepotStandby),
+            ("depot-standby", ServerRole::DepotStandby),
+            ("workspace-server", ServerRole::WorkspaceServer),
+            ("workspace", ServerRole::WorkspaceServer),
+            ("P4AUTH", ServerRole::P4Auth),
+            ("p4auth", ServerRole::P4Auth),
+            ("P4CHANGE", ServerRole::P4Change),
+            ("p4change", ServerRole::P4Change),
+            ("proxy", ServerRole::Proxy),
+            ("p4p", ServerRole::Proxy),
+            ("broker", ServerRole::Broker),
+            ("p4broker", ServerRole::Broker),
             // Unknown types stay out of commit groups unless parented.
-            ("broker", ServerRole::ForwardingReplica),
+            ("publish", ServerRole::ForwardingReplica),
             ("", ServerRole::ForwardingReplica),
         ];
         for (raw, expected) in cases {
             assert_eq!(&server_role_from_type(raw), expected, "type {raw:?}");
         }
+    }
+
+    #[test]
+    fn services_field_maps_known_service_names_and_skips_capability_flags() {
+        // Capability-only flags (r/p/c/l) never name a role.
+        assert_eq!(server_role_from_services("r=1 p=1 c=1 l=1"), None);
+        assert_eq!(server_role_from_services("local"), None);
+        assert_eq!(server_role_from_services(""), None);
+
+        // A recognized role token wins; capability tokens are skipped.
+        assert_eq!(
+            server_role_from_services("commit-server standard"),
+            Some(ServerRole::CommitServer)
+        );
+        assert_eq!(
+            server_role_from_services("r=1 p=1 proxy"),
+            Some(ServerRole::Proxy)
+        );
+        assert_eq!(
+            server_role_from_services("c=1 broker p4broker"),
+            Some(ServerRole::Broker)
+        );
+        assert_eq!(
+            server_role_from_services("P4AUTH"),
+            Some(ServerRole::P4Auth)
+        );
+        assert_eq!(
+            server_role_from_services("Depot_Standby"),
+            Some(ServerRole::DepotStandby)
+        );
+        assert_eq!(
+            server_role_from_services("Forwarding Standby"),
+            Some(ServerRole::ForwardingStandby)
+        );
+
+        // Token-level lookup returns None for unrecognized names.
+        assert_eq!(server_role_from_service_token("r=1"), None);
+        assert_eq!(
+            server_role_from_service_token("Standby"),
+            Some(ServerRole::Standby)
+        );
+    }
+
+    /// `p4 -ztag servers` output from a topology exercising every supported
+    /// official service role: a standard server fronted by a proxy, a commit
+    /// server with a broker and a standby, a depot-master/depot-standby pair,
+    /// a replica tree, and dedicated P4AUTH/P4CHANGE/workspace services.
+    const SERVERS_ROLES_FIXTURE: &str = "\
+... ServerID standard-sjc
+... Type standalone
+... Address 10.0.1.10:1666
+... Services standard r=1 p=1 c=1 l=1
+... State idle
+... Description Standard server (San Jose)
+
+... ServerID proxy-sjc
+... Type proxy
+... Address 10.0.1.11:1666
+... Services proxy r=1 p=1
+... ReplicatingFrom standard-sjc
+... State idle
+... Description Proxy (p4p, San Jose)
+
+... ServerID commit-fra
+... Type commit
+... Address 10.0.2.20:1666
+... Services commit-server standard
+... State idle
+... Description Commit server (Frankfurt)
+
+... ServerID broker-fra
+... Type broker
+... Address 10.0.2.21:1666
+... Services broker
+... ReplicatingFrom commit-fra
+... State idle
+... Description Broker (Frankfurt)
+
+... ServerID standby-fra
+... Type standby
+... Address 10.0.2.22:1666
+... Services standby
+... ReplicatingFrom commit-fra
+... State idle
+... Description Standby (Frankfurt)
+
+... ServerID depot-master-iad
+... Type depot master
+... Address 10.0.3.30:1666
+... Services depot-master
+... State idle
+... Description Depot master (Ashburn)
+
+... ServerID depot-standby-iad
+... Type depot standby
+... Address 10.0.3.31:1666
+... Services depot-standby
+... ReplicatingFrom depot-master-iad
+... State idle
+... Description Depot standby (Ashburn)
+
+... ServerID replica-lhr
+... Type replica
+... Address 10.0.4.40:1666
+... Services replica
+... ReplicatingFrom commit-fra
+... State idle
+... Description Replica (London)
+
+... ServerID build-pdx
+... Type build replica
+... Address 10.0.4.41:1666
+... Services build-server
+... ReplicatingFrom commit-fra
+... State idle
+... Description Build server (Portland)
+
+... ServerID auth-sjc
+... Type P4AUTH
+... Address 10.0.1.12:1666
+... Services P4AUTH
+... Description P4AUTH service (San Jose)
+
+... ServerID change-sjc
+... Type P4CHANGE
+... Address 10.0.1.13:1666
+... Services P4CHANGE
+... Description P4CHANGE service (San Jose)
+
+... ServerID ws-nrt
+... Type workspace-server
+... Address 10.0.5.50:1666
+... Services workspace-server
+... ReplicatingFrom standard-sjc
+... State idle
+... Description Workspace server (Tokyo)
+";
+
+    #[test]
+    fn maps_every_official_service_role_from_servers_records() {
+        let records = parse_ztag(SERVERS_ROLES_FIXTURE);
+        assert_eq!(records.len(), 12);
+
+        let nodes: Vec<_> = records.iter().filter_map(server_node_from_record).collect();
+        assert_eq!(nodes.len(), 12);
+
+        let roles: Vec<(&str, ServerRole)> = nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node.role.clone()))
+            .collect();
+        assert_eq!(
+            roles,
+            vec![
+                ("standard-sjc", ServerRole::Standard),
+                ("proxy-sjc", ServerRole::Proxy),
+                ("commit-fra", ServerRole::CommitServer),
+                ("broker-fra", ServerRole::Broker),
+                ("standby-fra", ServerRole::Standby),
+                ("depot-master-iad", ServerRole::DepotMaster),
+                ("depot-standby-iad", ServerRole::DepotStandby),
+                ("replica-lhr", ServerRole::Replica),
+                ("build-pdx", ServerRole::BuildServer),
+                ("auth-sjc", ServerRole::P4Auth),
+                ("change-sjc", ServerRole::P4Change),
+                ("ws-nrt", ServerRole::WorkspaceServer),
+            ]
+        );
+
+        // Proxy/broker/standby nodes attach via ReplicatingFrom chains.
+        let parents: Vec<(&str, Option<&str>)> = nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node.parent_id.as_deref()))
+            .collect();
+        assert_eq!(
+            parents,
+            vec![
+                ("standard-sjc", None),
+                ("proxy-sjc", Some("standard-sjc")),
+                ("commit-fra", None),
+                ("broker-fra", Some("commit-fra")),
+                ("standby-fra", Some("commit-fra")),
+                ("depot-master-iad", None),
+                ("depot-standby-iad", Some("depot-master-iad")),
+                ("replica-lhr", Some("commit-fra")),
+                ("build-pdx", Some("commit-fra")),
+                ("auth-sjc", None),
+                ("change-sjc", None),
+                ("ws-nrt", Some("standard-sjc")),
+            ]
+        );
+    }
+
+    #[test]
+    fn groups_full_service_role_topology_under_primary_roots() {
+        let records = parse_ztag(SERVERS_ROLES_FIXTURE);
+        let servers: Vec<_> = records.iter().filter_map(server_node_from_record).collect();
+
+        let groups = group_by_commit_server(&servers);
+        assert_eq!(groups.len(), 3);
+
+        let group_ids: Vec<(&str, Vec<&str>)> = groups
+            .iter()
+            .map(|group| {
+                (
+                    group.commit_server.id.as_str(),
+                    group.members.iter().map(|m| m.id.as_str()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            group_ids,
+            vec![
+                // Standard server roots proxy + workspace server members.
+                ("standard-sjc", vec!["proxy-sjc", "ws-nrt"]),
+                // Commit server roots broker, standby, replica, and build server.
+                (
+                    "commit-fra",
+                    vec!["broker-fra", "standby-fra", "replica-lhr", "build-pdx"]
+                ),
+                // Depot master roots its depot standby.
+                ("depot-master-iad", vec!["depot-standby-iad"]),
+            ]
+        );
+
+        // P4AUTH/P4CHANGE services have no parent and are not primary roots,
+        // so they stay in `servers` but out of groups.
+        let snapshot = summarize_servers("cli", servers);
+        assert_eq!(snapshot.summary.total_servers, 12);
+        assert_eq!(snapshot.summary.commit_server_count, 3);
+        let grouped: usize = groups.iter().map(|group| group.member_count).sum();
+        assert_eq!(grouped, 7);
     }
 
     #[test]

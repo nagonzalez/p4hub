@@ -50,16 +50,39 @@ export function changeMatchesQuery(change: Changelist, query: string): boolean {
   );
 }
 
+/** Human-readable label for every official Helix Core server/service role. */
 export function formatRole(role: ServerRole): string {
   switch (role) {
+    case 'standard':
+      return 'Standard Server';
     case 'commit-server':
       return 'Commit Server';
     case 'edge-server':
       return 'Edge Server';
     case 'forwarding-replica':
       return 'Forwarding Replica';
-    case 'build-replica':
-      return 'Build Replica';
+    case 'replica':
+      return 'Replica';
+    case 'build-server':
+      return 'Build Server';
+    case 'standby':
+      return 'Standby';
+    case 'forwarding-standby':
+      return 'Forwarding Standby';
+    case 'depot-master':
+      return 'Depot Master';
+    case 'depot-standby':
+      return 'Depot Standby';
+    case 'workspace-server':
+      return 'Workspace Server';
+    case 'p4auth':
+      return 'P4AUTH Server';
+    case 'p4change':
+      return 'P4CHANGE Server';
+    case 'proxy':
+      return 'Proxy';
+    case 'broker':
+      return 'Broker';
   }
 }
 
