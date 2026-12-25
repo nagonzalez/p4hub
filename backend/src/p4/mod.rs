@@ -111,6 +111,27 @@ pub struct Stream {
     pub parent_view: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Changelist {
+    /// Changelist number reported by `p4 -ztag changes` (`change`).
+    pub change: u64,
+    /// Submit/create time reported by `p4 -ztag changes` (`time`); pending
+    /// changelists report no time.
+    pub time: Option<i64>,
+    pub user: String,
+    pub client: String,
+    /// Raw `status` value as reported by p4 (`submitted`, `new`, `pending`, ...).
+    pub status: String,
+    /// Change type as reported by p4 (`public`, `restricted`, ...).
+    pub change_type: Option<String>,
+    /// Depot path associated with the changelist, when reported.
+    pub path: Option<String>,
+    /// Changelist description, mapped from the multiline `desc` field and
+    /// made multiline-safe by [`parse_ztag`](crate::p4::cli::parse_ztag).
+    pub description: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -183,6 +204,11 @@ pub trait P4Client: Send + Sync {
     async fn get_topology(&self) -> Result<TopologySnapshot, P4Error>;
     async fn list_depots(&self) -> Result<Vec<Depot>, P4Error>;
     async fn list_streams(&self, depot: Option<&str>) -> Result<Vec<Stream>, P4Error>;
+    async fn list_changes(
+        &self,
+        limit: usize,
+        depot: Option<&str>,
+    ) -> Result<Vec<Changelist>, P4Error>;
 }
 
 pub fn summarize_servers(provider: &str, servers: Vec<ServerNode>) -> TopologySnapshot {

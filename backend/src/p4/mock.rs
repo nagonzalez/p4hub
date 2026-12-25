@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 
 use super::{
-    normalize_depot_filter, summarize_servers, Depot, HealthStatus, P4Client, P4Error, ServerNode,
-    ServerRole, Stream, TopologySnapshot,
+    normalize_depot_filter, summarize_servers, Changelist, Depot, HealthStatus, P4Client, P4Error,
+    ServerNode, ServerRole, Stream, TopologySnapshot,
 };
 
 /// Realistic multi-site enterprise Helix Core mock dataset with multiple commit
@@ -162,6 +162,94 @@ fn mock_streams() -> Vec<Stream> {
     ]
 }
 
+/// Recent changelists (newest first) mixing submitted and pending changes
+/// across every mock depot, mirroring `p4 -ztag changes -l` field semantics.
+fn mock_changes() -> Vec<Changelist> {
+    vec![
+        Changelist {
+            change: 48_231,
+            time: Some(1_740_086_400),
+            user: "alice".into(),
+            client: "alice_game_ws".into(),
+            status: "submitted".into(),
+            change_type: Some("public".into()),
+            path: Some("//game/main/...".into()),
+            description:
+                "Added coastal biome terrain tiles and LOD definitions.\n\nReviewed-by: QA.".into(),
+        },
+        Changelist {
+            change: 48_230,
+            time: Some(1_740_000_000),
+            user: "bob".into(),
+            client: "bob_engine_ws".into(),
+            status: "submitted".into(),
+            change_type: Some("public".into()),
+            path: Some("//engine/dev/...".into()),
+            description: "Fixed platform crash on renderer shutdown.".into(),
+        },
+        Changelist {
+            change: 48_229,
+            time: Some(1_739_913_600),
+            user: "carol".into(),
+            client: "carol_tools_ws".into(),
+            status: "submitted".into(),
+            change_type: Some("public".into()),
+            path: Some("//tools/...".into()),
+            description: "Bumped CI image to node:22-slim and pinned pnpm.".into(),
+        },
+        Changelist {
+            change: 48_228,
+            time: None,
+            user: "alice".into(),
+            client: "alice_game_ws".into(),
+            status: "new".into(),
+            change_type: None,
+            path: Some("//game/dev/...".into()),
+            description: "WIP: streaming landscape grass culling.".into(),
+        },
+        Changelist {
+            change: 48_227,
+            time: Some(1_739_827_200),
+            user: "dave".into(),
+            client: "dave_engine_ws".into(),
+            status: "submitted".into(),
+            change_type: Some("restricted".into()),
+            path: Some("//engine/main/...".into()),
+            description: "Security patch: hardened asset decryption key handling.".into(),
+        },
+        Changelist {
+            change: 48_226,
+            time: Some(1_739_740_800),
+            user: "carol".into(),
+            client: "carol_tools_ws".into(),
+            status: "submitted".into(),
+            change_type: Some("public".into()),
+            path: Some("//spec/...".into()),
+            description: "Added shared forms for the Q3 content review pipeline.".into(),
+        },
+        Changelist {
+            change: 48_225,
+            time: None,
+            user: "bob".into(),
+            client: "bob_engine_ws".into(),
+            status: "new".into(),
+            change_type: None,
+            path: Some("//engine/dev/...".into()),
+            description: "Spike: multithreaded texture decompression.".into(),
+        },
+        Changelist {
+            change: 48_224,
+            time: Some(1_739_654_400),
+            user: "erin".into(),
+            client: "erin_game_ws".into(),
+            status: "submitted".into(),
+            change_type: Some("public".into()),
+            path: Some("//game/main/...".into()),
+            description: "Integrated r2025.2 release branch fixes into mainline.".into(),
+        },
+    ]
+}
+
 #[async_trait]
 impl P4Client for MockP4Client {
     fn provider_name(&self) -> &'static str {
@@ -180,6 +268,25 @@ impl P4Client for MockP4Client {
                 Some(depot) => stream.depot == *depot,
                 None => true,
             })
+            .collect())
+    }
+
+    async fn list_changes(
+        &self,
+        limit: usize,
+        depot: Option<&str>,
+    ) -> Result<Vec<Changelist>, P4Error> {
+        let filter = depot.map(normalize_depot_filter);
+        Ok(mock_changes()
+            .into_iter()
+            .filter(|change| match &filter {
+                Some(depot) => change
+                    .path
+                    .as_deref()
+                    .is_some_and(|path| path.starts_with(&format!("//{depot}/"))),
+                None => true,
+            })
+            .take(limit)
             .collect())
     }
 

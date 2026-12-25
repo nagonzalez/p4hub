@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { formatEpoch, formatLag, formatRole, formatUptime, streamKind } from './utils';
-import type { Stream } from './types';
+import {
+  changeMatchesQuery,
+  formatEpoch,
+  formatLag,
+  formatRole,
+  formatTimestamp,
+  formatUptime,
+  streamKind,
+} from './utils';
+import type { Changelist, Stream } from './types';
 
 describe('formatters', () => {
   it('formats uptime across minutes, hours, and days', () => {
@@ -20,6 +28,13 @@ describe('formatters', () => {
     // Assertions stay locale/timezone-agnostic by checking the year only.
     expect(formatEpoch(1_740_000_000)).toContain('2025');
     expect(formatEpoch(1_163_031_536)).toContain('2006');
+  });
+
+  it('formats p4 epoch timestamps as date and time', () => {
+    // Assertions stay locale/timezone-agnostic by checking the year only.
+    expect(formatTimestamp(1_740_086_400)).toContain('2025');
+    // Includes a time component (HH:MM) in addition to the date.
+    expect(formatTimestamp(1_740_086_400)).toMatch(/\d{1,2}:\d{2}/);
   });
 
   it('formats server role labels', () => {
@@ -56,5 +71,43 @@ describe('streamKind', () => {
   it('falls back to group for non-conventional stream names', () => {
     expect(streamKind(stream('//game/hotfix/cpu-perf'))).toBe('group');
     expect(streamKind(stream('//tools/automation'))).toBe('group');
+  });
+});
+
+describe('changeMatchesQuery', () => {
+  const change = (overrides: Partial<Changelist> = {}): Changelist => ({
+    change: 48_231,
+    time: 1_740_086_400,
+    user: 'alice',
+    client: 'alice_game_ws',
+    status: 'submitted',
+    changeType: 'public',
+    path: '//game/main/...',
+    description: 'Added coastal biome terrain tiles.',
+    ...overrides,
+  });
+
+  it('matches every changelist when the query is empty or blank', () => {
+    expect(changeMatchesQuery(change(), '')).toBe(true);
+    expect(changeMatchesQuery(change(), '   ')).toBe(true);
+  });
+
+  it('matches CL number, user, client, path, and description case-insensitively', () => {
+    const entry = change();
+    expect(changeMatchesQuery(entry, '48231')).toBe(true);
+    expect(changeMatchesQuery(entry, 'ALICE')).toBe(true);
+    expect(changeMatchesQuery(entry, 'game_ws')).toBe(true);
+    expect(changeMatchesQuery(entry, '//game/')).toBe(true);
+    expect(changeMatchesQuery(entry, 'coastal')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(changeMatchesQuery(change(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates changelists with missing optional fields', () => {
+    const sparse = change({ path: null, changeType: null, description: '' });
+    expect(changeMatchesQuery(sparse, '48231')).toBe(true);
+    expect(changeMatchesQuery(sparse, '//game')).toBe(false);
   });
 });

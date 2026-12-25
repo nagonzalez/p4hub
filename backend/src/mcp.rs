@@ -2,7 +2,7 @@ use axum::{extract::State, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::api::AppState;
+use crate::api::{AppState, DEFAULT_CHANGES_LIMIT, MAX_CHANGES_LIMIT};
 
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcRequest {
@@ -96,6 +96,25 @@ pub async fn handle_mcp(
                             },
                             "additionalProperties": false
                         }
+                    },
+                    {
+                        "name": "p4_list_changes",
+                        "description": "List recent submitted and pending Perforce changelists with author, client, status, timestamp, and (multiline-safe) description.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "limit": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "description": "Maximum number of changelists to return (default 25, capped at 200)."
+                                },
+                                "depot": {
+                                    "type": "string",
+                                    "description": "Optional depot name (e.g. \"game\" or \"//game\") to limit changelists to that depot."
+                                }
+                            },
+                            "additionalProperties": false
+                        }
                     }
                 ]
             }),
@@ -149,6 +168,30 @@ pub async fn handle_mcp(
                     match state.p4.list_streams(depot).await {
                         Ok(streams) => {
                             let text = serde_json::to_string_pretty(&streams).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
+                "p4_list_changes" => {
+                    let args = req.params.get("arguments");
+                    let depot = args
+                        .and_then(|args| args.get("depot"))
+                        .and_then(Value::as_str);
+                    let limit = args
+                        .and_then(|args| args.get("limit"))
+                        .and_then(Value::as_u64)
+                        .and_then(|limit| usize::try_from(limit).ok())
+                        .unwrap_or(DEFAULT_CHANGES_LIMIT)
+                        .min(MAX_CHANGES_LIMIT);
+                    match state.p4.list_changes(limit, depot).await {
+                        Ok(changes) => {
+                            let text = serde_json::to_string_pretty(&changes).unwrap_or_default();
                             Json(JsonRpcResponse::ok(
                                 id,
                                 json!({

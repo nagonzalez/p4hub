@@ -7,7 +7,12 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::p4::{Depot, P4Client, Stream, TopologySnapshot};
+use crate::p4::{Changelist, Depot, P4Client, Stream, TopologySnapshot};
+
+/// Default number of changelists returned by `GET /api/v1/changes`.
+pub const DEFAULT_CHANGES_LIMIT: usize = 25;
+/// Maximum number of changelists accepted by `GET /api/v1/changes`.
+pub const MAX_CHANGES_LIMIT: usize = 200;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -65,6 +70,30 @@ pub async fn streams(
     state
         .p4
         .list_streams(query.depot.as_deref())
+        .await
+        .map(Json)
+        .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChangesQuery {
+    /// Maximum number of changelists to return (default 25, capped at 200).
+    pub limit: Option<usize>,
+    /// Optional depot filter, e.g. `?depot=game` or `?depot=//game`.
+    pub depot: Option<String>,
+}
+
+pub async fn changes(
+    State(state): State<AppState>,
+    Query(query): Query<ChangesQuery>,
+) -> Result<Json<Vec<Changelist>>, (StatusCode, String)> {
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_CHANGES_LIMIT)
+        .min(MAX_CHANGES_LIMIT);
+    state
+        .p4
+        .list_changes(limit, query.depot.as_deref())
         .await
         .map(Json)
         .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))

@@ -23,6 +23,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/topology", get(api::topology))
         .route("/api/v1/depots", get(api::depots))
         .route("/api/v1/streams", get(api::streams))
+        .route("/api/v1/changes", get(api::changes))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -175,7 +176,7 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 5);
 
         let call_req = Request::builder()
             .method("POST")
@@ -310,5 +311,111 @@ mod tests {
         let text = call_json["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("//game/main"));
         assert!(!text.contains("//engine"));
+    }
+
+    #[tokio::test]
+    async fn changes_endpoint_returns_mock_changelists_with_full_field_set() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/changes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let changes = json.as_array().unwrap();
+        // Default limit is 25; the mock dataset has 8 changelists.
+        assert_eq!(changes.len(), 8);
+
+        let newest = &changes[0];
+        assert_eq!(newest["change"], 48_231);
+        assert_eq!(newest["time"], 1_740_086_400);
+        assert_eq!(newest["user"], "alice");
+        assert_eq!(newest["client"], "alice_game_ws");
+        assert_eq!(newest["status"], "submitted");
+        assert_eq!(newest["changeType"], "public");
+        assert_eq!(newest["path"], "//game/main/...");
+        assert!(newest["description"].as_str().unwrap().contains('\n'));
+
+        // Pending changelists surface with `status: new` and a null time.
+        let pending = changes
+            .iter()
+            .find(|change| change["status"] == "new")
+            .expect("pending changelist");
+        assert!(pending["time"].is_null());
+        assert!(pending["changeType"].is_null());
+    }
+
+    #[tokio::test]
+    async fn changes_endpoint_supports_limit_and_depot_filter() {
+        let limited = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/changes?limit=2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::OK);
+        let body = to_bytes(limited.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 2);
+
+        let filtered = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/changes?depot=//engine")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered.status(), StatusCode::OK);
+        let body = to_bytes(filtered.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let changes = json.as_array().unwrap();
+        assert_eq!(changes.len(), 3);
+        assert!(changes
+            .iter()
+            .all(|change| change["path"].as_str().unwrap().starts_with("//engine/")));
+    }
+
+    #[tokio::test]
+    async fn mcp_p4_list_changes_tool_works() {
+        let list_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_list_changes",
+                        "arguments": { "limit": 2, "depot": "game" }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let list_res = test_app().oneshot(list_req).await.unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
+        let list_json: Value = serde_json::from_slice(&list_body).unwrap();
+        let text = list_json["result"]["content"][0]["text"].as_str().unwrap();
+        let changes: Value = serde_json::from_str(text).unwrap();
+        let changes = changes.as_array().unwrap();
+        assert_eq!(changes.len(), 2);
+        assert!(changes
+            .iter()
+            .all(|change| change["path"].as_str().unwrap().starts_with("//game/")));
+        assert!(text.contains("alice"));
     }
 }
