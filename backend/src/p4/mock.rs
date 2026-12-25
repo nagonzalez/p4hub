@@ -4,7 +4,8 @@ use super::{
     summarize_servers, HealthStatus, P4Client, P4Error, ServerNode, ServerRole, TopologySnapshot,
 };
 
-/// Realistic multi-site enterprise Helix Core mock dataset for local dev and CI.
+/// Realistic multi-site enterprise Helix Core mock dataset with multiple commit
+/// environments for local dev and CI.
 #[derive(Debug, Default, Clone)]
 pub struct MockP4Client;
 
@@ -95,6 +96,54 @@ impl P4Client for MockP4Client {
                 uptime_seconds: 5_011_200,
                 cpu_percent: 68.0,
                 memory_percent: 72.1,
+            },
+            ServerNode {
+                id: "commit-eu-central".into(),
+                name: "p4-commit-02".into(),
+                role: ServerRole::CommitServer,
+                region: "eu-central-1".into(),
+                address: "ssl:p4-commit-02.internal:1666".into(),
+                version: "P4D/LINUX26X86_64/2025.2/2714820".into(),
+                status: HealthStatus::Healthy,
+                parent_id: None,
+                replication_lag_ms: 0,
+                active_users: 173,
+                active_commands: 19,
+                uptime_seconds: 2_678_400,
+                cpu_percent: 38.7,
+                memory_percent: 57.4,
+            },
+            ServerNode {
+                id: "edge-ap-southeast".into(),
+                name: "p4-edge-sin-01".into(),
+                role: ServerRole::EdgeServer,
+                region: "ap-southeast-1".into(),
+                address: "ssl:p4-edge-sin-01.internal:1666".into(),
+                version: "P4D/LINUX26X86_64/2025.2/2714820".into(),
+                status: HealthStatus::Healthy,
+                parent_id: Some("commit-eu-central".into()),
+                replication_lag_ms: 140,
+                active_users: 96,
+                active_commands: 11,
+                uptime_seconds: 1_296_000,
+                cpu_percent: 29.4,
+                memory_percent: 51.2,
+            },
+            ServerNode {
+                id: "forwarding-ap-south".into(),
+                name: "p4-forward-bom-01".into(),
+                role: ServerRole::ForwardingReplica,
+                region: "ap-south-1".into(),
+                address: "ssl:p4-forward-bom-01.internal:1666".into(),
+                version: "P4D/LINUX26X86_64/2025.2/2714820".into(),
+                status: HealthStatus::Healthy,
+                parent_id: Some("edge-ap-southeast".into()),
+                replication_lag_ms: 460,
+                active_users: 31,
+                active_commands: 6,
+                uptime_seconds: 864_000,
+                cpu_percent: 22.6,
+                memory_percent: 44.8,
             },
         ];
 

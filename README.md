@@ -10,7 +10,7 @@ Designed to run close to your `p4d` servers inside a LAN or VPC, `p4hub` wraps t
 
 The initial milestone (v0.1) focuses on visibility and a solid foundation:
 
-- **Server Health & Edge/Commit Topology Dashboard** — at-a-glance health for your Perforce servers, including edge/commit topology.
+- **Server Health & Edge/Commit Topology Dashboard** — at-a-glance health for your Perforce servers, including edge/commit topology across multi-commit environments with several independent commit servers.
 - **Official `p4` CLI integration** — structured `-ztag` / `-G` output parsed behind a clean client interface, paired with a mock provider for fast local and CI testing.
 - **API & MCP surface** — every capability exposed via REST/RPC API and MCP, ready for automation and agent workflows from day one.
 

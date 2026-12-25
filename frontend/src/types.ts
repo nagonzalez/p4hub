@@ -25,6 +25,7 @@ export interface ServerNode {
 
 export interface TopologySummary {
   totalServers: number;
+  commitServerCount: number;
   healthyServers: number;
   degradedServers: number;
   offlineServers: number;
@@ -33,8 +34,15 @@ export interface TopologySummary {
   maxReplicationLagMs: number;
 }
 
+export interface CommitServerGroup {
+  commitServer: ServerNode;
+  members: ServerNode[];
+  memberCount: number;
+}
+
 export interface TopologySnapshot {
   provider: string;
   summary: TopologySummary;
   servers: ServerNode[];
+  groups: CommitServerGroup[];
 }
