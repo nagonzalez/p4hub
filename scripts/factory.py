@@ -21,6 +21,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -34,6 +35,10 @@ WORKER_IMAGE = os.environ.get("FACTORY_WORKER_IMAGE", "p4hub-worker")
 BASALT_MODEL = os.environ.get("BASALT_MODEL", "qwen4")
 MAX_CONCURRENCY = int(os.environ.get("BASALT_MAX_CONCURRENCY", "2"))
 MAX_RETRIES = int(os.environ.get("FACTORY_MAX_RETRIES", "2"))
+# Phase 4 hybrid escalation: optional shell command that hands an issue off to
+# a cloud engine (e.g. Antigravity `agy` + Gemini Neon). Empty = disabled.
+# Receives FACTORY_ISSUE_NUMBER, FACTORY_WORKTREE, FACTORY_PROMPT_FILE in env.
+ESCALATE_CMD = os.environ.get("FACTORY_ESCALATE_CMD", "").strip()
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKTREES_DIR = REPO_ROOT.parent / f"{REPO_ROOT.name}-worktrees"
@@ -117,8 +122,15 @@ def fetch_ready_issues(issue_number: int | None = None) -> list[dict]:
             print(f"[skip] #{num}: already labeled in-progress or needs-human")
             continue
         if "tier:cloud" in labels:
-            print(f"[skip] #{num}: labeled tier:cloud (handle via Antigravity)")
-            continue
+            if ESCALATE_CMD:
+                print(f"[#{num}] tier:cloud issue routed to escalation (FACTORY_ESCALATE_CMD)")
+                issue["escalate_only"] = True
+            else:
+                print(
+                    f"[skip] #{num}: labeled tier:cloud but FACTORY_ESCALATE_CMD is "
+                    "not set (handle via Antigravity manually)"
+                )
+                continue
 
         # Filter comments strictly to allowlisted maintainers (anti-prompt-injection)
         safe_comments = [
@@ -228,6 +240,45 @@ def run_verification_gate(worktree: Path) -> tuple[bool, str]:
     return True, "All local verification checks passed."
 
 
+def run_escalation(issue: dict, worktree: Path, prompt: str) -> tuple[bool, str]:
+    """Hand an issue off to the configured cloud escalation command.
+
+    The prompt is written to a temp file and the command is invoked with
+    FACTORY_ISSUE_NUMBER, FACTORY_WORKTREE, and FACTORY_PROMPT_FILE in its
+    environment. The command is executed through a shell.
+    """
+    num = issue["number"]
+    log(f"[#{num}] Escalating via FACTORY_ESCALATE_CMD...")
+    fd, prompt_path = tempfile.mkstemp(prefix=f"p4hub-issue-{num}-", suffix=".md")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(prompt)
+        env = {
+            **os.environ,
+            "FACTORY_ISSUE_NUMBER": str(num),
+            "FACTORY_WORKTREE": str(worktree),
+            "FACTORY_PROMPT_FILE": prompt_path,
+        }
+        res = subprocess.run(
+            ESCALATE_CMD,
+            shell=True,
+            cwd=str(worktree),
+            env=env,
+            text=True,
+            capture_output=True,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "escalation command exited non-zero").strip()
+            log(f"[#{num}] Escalation command failed: {detail[:300]}")
+            return False, f"Escalation command failed:\n{detail[-2000:]}"
+        return True, (res.stdout or "").strip()
+    finally:
+        try:
+            os.unlink(prompt_path)
+        except OSError:
+            pass
+
+
 def set_labels(issue_num: int, add: list[str] | None = None, remove: list[str] | None = None) -> None:
     cmd = ["gh", "issue", "edit", str(issue_num), "--repo", REPO]
     for lbl in add or []:
@@ -261,50 +312,84 @@ def process_issue(issue: dict) -> bool:
         retry_error: str | None = None
         last_summary = ""
         verified = False
+        escalated = False
+        prompt = build_prompt(issue)
 
-        for attempt in range(1, MAX_RETRIES + 1):
-            print(f"[#{num}] Running pi worker (attempt {attempt}/{MAX_RETRIES})...")
-            prompt = build_prompt(issue, retry_error=retry_error)
-            worker_res = run(
-                [
-                    "docker",
-                    "run",
-                    "--rm",
-                    "-e",
-                    "BASALT_API_KEY",
-                    "-e",
-                    "CARGO_TARGET_DIR=/cargo-target",
-                    "-v",
-                    "p4hub-cargo-registry:/usr/local/cargo/registry",
-                    "-v",
-                    "p4hub-cargo-target:/cargo-target",
-                    "-v",
-                    f"{worktree}:/workspace",
-                    WORKER_IMAGE,
-                    "--offline",
-                    "--no-session",
-                    "--provider",
-                    "basalt",
-                    "--model",
-                    BASALT_MODEL,
-                    "-p",
-                    prompt,
-                ],
-                check=False,
-            )
-            last_summary = (worker_res.stdout or "").strip()
-            if worker_res.returncode != 0:
-                retry_error = (worker_res.stderr or worker_res.stdout or "Worker exited non-zero").strip()
-                print(f"[#{num}] Worker error: {retry_error[:300]}")
-                continue
-
-            ok, gate_msg = run_verification_gate(worktree)
+        if issue.get("escalate_only"):
+            # tier:cloud with FACTORY_ESCALATE_CMD configured: skip local worker.
+            ok, summary = run_escalation(issue, worktree, prompt)
+            escalated = ok
+            last_summary = summary
             if ok:
-                verified = True
-                print(f"[#{num}] Verification gate passed.")
-                break
-            retry_error = gate_msg
-            print(f"[#{num}] Verification gate failed: {gate_msg}")
+                ok, gate_msg = run_verification_gate(worktree)
+                if ok:
+                    verified = True
+                    print(f"[#{num}] Verification gate passed after escalation.")
+                else:
+                    retry_error = gate_msg
+                    print(f"[#{num}] Verification gate failed after escalation: {gate_msg}")
+        else:
+            for attempt in range(1, MAX_RETRIES + 1):
+                print(f"[#{num}] Running pi worker (attempt {attempt}/{MAX_RETRIES})...")
+                prompt = build_prompt(issue, retry_error=retry_error)
+                worker_res = run(
+                    [
+                        "docker",
+                        "run",
+                        "--rm",
+                        "-e",
+                        "BASALT_API_KEY",
+                        "-e",
+                        "CARGO_TARGET_DIR=/cargo-target",
+                        "-v",
+                        "p4hub-cargo-registry:/usr/local/cargo/registry",
+                        "-v",
+                        "p4hub-cargo-target:/cargo-target",
+                        "-v",
+                        f"{worktree}:/workspace",
+                        WORKER_IMAGE,
+                        "--offline",
+                        "--no-session",
+                        "--provider",
+                        "basalt",
+                        "--model",
+                        BASALT_MODEL,
+                        "-p",
+                        prompt,
+                    ],
+                    check=False,
+                )
+                last_summary = (worker_res.stdout or "").strip()
+                if worker_res.returncode != 0:
+                    retry_error = (worker_res.stderr or worker_res.stdout or "Worker exited non-zero").strip()
+                    print(f"[#{num}] Worker error: {retry_error[:300]}")
+                    continue
+
+                ok, gate_msg = run_verification_gate(worktree)
+                if ok:
+                    verified = True
+                    print(f"[#{num}] Verification gate passed.")
+                    break
+                retry_error = gate_msg
+                print(f"[#{num}] Verification gate failed: {gate_msg}")
+
+            # Phase 4: local retries exhausted -> optionally escalate to cloud.
+            if not verified and ESCALATE_CMD:
+                log(
+                    f"[#{num}] Local worker exhausted {MAX_RETRIES} retries; "
+                    "escalating to cloud engine."
+                )
+                ok, summary = run_escalation(issue, worktree, build_prompt(issue, retry_error=retry_error))
+                escalated = ok
+                if ok:
+                    last_summary = summary
+                    ok, gate_msg = run_verification_gate(worktree)
+                    if ok:
+                        verified = True
+                        print(f"[#{num}] Verification gate passed after escalation.")
+                    else:
+                        retry_error = gate_msg
+                        print(f"[#{num}] Verification gate failed after escalation: {gate_msg}")
 
         # Check if worker actually changed anything
         status = run(["git", "status", "--porcelain"], cwd=worktree).stdout.strip()
@@ -333,9 +418,14 @@ def process_issue(issue: dict) -> bool:
         run(["git", "commit", "-m", commit_msg], cwd=worktree)
         run(["git", "push", "-u", "origin", branch], cwd=worktree)
 
+        engine_note = (
+            "Escalated to the cloud engine via `FACTORY_ESCALATE_CMD` after local retries were exhausted.\n\n"
+            if escalated
+            else f"Automated PR created by `scripts/factory.py` using `pi` + Basalt (`{BASALT_MODEL}`).\n\n"
+        )
         pr_body = (
             f"Closes #{num}\n\n"
-            f"Automated PR created by `scripts/factory.py` using `pi` + Basalt (`{BASALT_MODEL}`).\n\n"
+            f"{engine_note}"
             f"### Worker Summary\n{last_summary[:3000] or '(no summary returned)'}\n"
         )
         pr_res = run(

@@ -154,8 +154,38 @@ An autonomous coding agent triggered by GitHub Issues is a high-value target for
 | :--- | :--- | :--- | :--- |
 | **Architect, Planner & Reviewer** | Antigravity (App / `agy` CLI) | **Gemini Neon** | System design, decomposing epics into small issues, hard debugging, PR reviews |
 | **Default Execution Workers** (max 2 parallel) | `pi` + `varlock run` | **Basalt `qwen4`** | Well-scoped features, tests, refactors, docs, and test-fix retry loops |
-| **Escalation** | Antigravity (`agy` CLI / App) | **Gemini Neon** | Issues labeled `tier:cloud`, or local workers that fail verification after max retries |
+| **Escalation** | Antigravity (`agy` CLI / App) | **Gemini Neon** | Issues labeled `tier:cloud`, or local workers that fail verification after max retries — wired via the `FACTORY_ESCALATE_CMD` hook (see below) |
 | **Optional Burst** | Antigravity (`agy` CLI / App) | **Gemini Helium** | Issues labeled `burst-ok` when both Basalt slots (`2/2`) are busy and Google AI Pro quota has headroom |
+
+---
+
+## Phase 4 Hybrid Escalation Hook (`FACTORY_ESCALATE_CMD`)
+
+The orchestrator supports an optional cloud escalation hook via the `FACTORY_ESCALATE_CMD` environment variable (default: empty / disabled). It is executed through a shell and receives the issue context via environment variables:
+
+- `FACTORY_ISSUE_NUMBER` — the GitHub issue number being worked on.
+- `FACTORY_WORKTREE` — the isolated git worktree path (`../p4hub-worktrees/issue-<N>`) containing the branch `factory/issue-<N>`.
+- `FACTORY_PROMPT_FILE` — path to a temporary file with the full worker prompt (issue body, allowlisted comments, and any prior verification-failure context).
+
+Behavior:
+
+1. **`tier:cloud` issues** are escalated immediately (the local `qwen4` worker is skipped) when `FACTORY_ESCALATE_CMD` is configured. When it is not set, the orchestrator skips the issue with a clear log line so a human can handle it via Antigravity manually.
+2. **Exhausted local retries:** if the local `qwen4` worker fails the verification gate `FACTORY_MAX_RETRIES` times and `FACTORY_ESCALATE_CMD` is set, the issue is escalated with the latest failure context. If the hook is not set, the issue is labeled `needs-human` (existing behavior) with an explanatory comment.
+3. **Same gate after escalation:** whatever the escalation command produces in the worktree must still pass the full verification gate before a PR is opened; failures fall back to the `needs-human` path.
+
+Example: `FACTORY_ESCALATE_CMD='agy --prompt-file "$FACTORY_PROMPT_FILE" --worktree "$FACTORY_WORKTREE"'`.
+
+---
+
+## Observability Boundary (OTel / Grafana / Loki)
+
+We deliberately **do not build custom telemetry, metrics storage, or alerting UI inside `p4hub`** (neither in the Rust backend nor the React frontend, nor in the factory scripts). This is an explicit architectural decision to keep the codebase focused on its core value and to adopt boring, well-maintained infrastructure instead:
+
+- **Traces & metrics:** p4hub services instrument with standard **OpenTelemetry (OTel)** SDKs and export via OTLP to an external collector.
+- **Logs:** structured logs are shipped to **Loki** (e.g., via Promtail/Alloy); no custom log store or log viewer is built in-app.
+- **Dashboards & alerts:** visualized and alerted on with off-the-shelf **Grafana** against OTel/Loki/Prometheus datasources; p4hub never embeds its own metrics dashboard or alerting UI.
+
+Consequence for contributors and factory workers: any observability requirement (health visibility, latency metrics, alert rules) is satisfied by emitting OTel-compatible telemetry and configuring Grafana/Loki externally — never by adding in-house telemetry code.
 
 ---
 
@@ -164,7 +194,7 @@ An autonomous coding agent triggered by GitHub Issues is a high-value target for
 - `ready` — Approved for the orchestrator to pick up.
 - `in-progress` — Currently assigned to an active worker worktree.
 - `tier:local` *(default)* — Route to `pi` + Basalt `qwen4`.
-- `tier:cloud` — Route directly to Antigravity (**Gemini Neon**).
+- `tier:cloud` — Route directly to Antigravity (**Gemini Neon**) via `FACTORY_ESCALATE_CMD` (see [Phase 4 Hybrid Escalation Hook](#phase-4-hybrid-escalation-hook-factory_escalate_cmd)). If the hook is not configured, the orchestrator skips the issue with a log line.
 - `burst-ok` — Allowed to overflow to **Gemini Helium** if Basalt is saturated.
 - `needs-human` — Applied automatically if a worker exhausts retries or hits an ambiguity.
 
@@ -184,4 +214,4 @@ An autonomous coding agent triggered by GitHub Issues is a high-value target for
 2. **Phase 1 — `p4hub` Foundation & Verification Gate:** Choose `p4hub` tech stack, scaffold repo, and establish the fast automated verification gate (`lint`, `typecheck`, `test`, `build`).
 3. **Phase 2 — Single Local Worker:** Install `pi`, wire it to `basalt.noeg.ai`, and validate end-to-end execution on a real issue in a `git worktree`.
 4. **Phase 3 — Lightweight Orchestrator:** Add the in-repo orchestrator to watch `ready` GitHub Issues, run up to 2 parallel `pi` workers, and open PRs via `gh`.
-5. **Phase 4 — Hybrid Escalation & Burst:** Connect retry escalation to **Gemini Neon** and optional backlog bursting to **Gemini Helium**.
+5. **Phase 4 — Hybrid Escalation & Burst:** Connect retry escalation to **Gemini Neon** and optional backlog bursting to **Gemini Helium**. Escalation is wired through the `FACTORY_ESCALATE_CMD` hook (disabled by default); observability stays outside the product via the OTel/Grafana/Loki boundary.
