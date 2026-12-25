@@ -288,7 +288,25 @@ Consequence for contributors and factory workers: any observability requirement 
 - `tier:local` *(default)* — Route to `pi` + Basalt `qwen4`.
 - `tier:cloud` — Route directly to Antigravity (**Gemini Neon**) via `FACTORY_ESCALATE_CMD` (see [Phase 4 Hybrid Escalation Hook](#phase-4-hybrid-escalation-hook-factory_escalate_cmd)). If the hook is not configured, the orchestrator skips the issue with a log line.
 - `burst-ok` — Allowed to overflow to the cloud burst pool (**Gemini Helium**, falling back to **Claude Sonnet**) if Basalt is saturated.
-- `needs-human` — Applied automatically if a worker exhausts retries or hits an ambiguity.
+- `needs-human` — Applied automatically if a worker exhausts retries or hits an ambiguity, or if the dependency DAG scheduler detects a dependency cycle (see below).
+
+---
+
+## Dynamic Issue Dependency DAG Scheduler
+
+Interdependent issues no longer need humans to manually hold back the `ready` label: an issue may be labeled `ready` immediately at creation time and the factory automatically holds it until its upstream work merges.
+
+- **Dependency directives:** an issue body can declare upstreams with `Depends-On: #98` or `Blocked-By: #97, #98` (case-insensitive, comma-separated). Only references on directive lines count — stray `#123` mentions in prose are ignored, and self-references are dropped.
+- **Frontier gating per tick:** on every dispatch tick the orchestrator builds the DAG over open `ready` issues (upstream states fetched concurrently), dispatches only the **unblocked frontier** (issues whose upstreams are all closed/merged) up to the normal Basalt + burst concurrency caps, and holds blocked issues with a clear log line — they keep `ready` and are re-evaluated on the very next tick, so an issue dispatches automatically once its upstream PR merges.
+- **Cycle detection:** upstreams are resolved recursively (bounded by `FACTORY_DEP_MAX_RESOLVE`) and the DAG is verified acyclic each tick using Tarjan's strongly connected components algorithm, so every cycle member is deterministically reported regardless of traversal order. Issues on a dependency cycle can never unblock, so each cycle member gets an explanatory comment and the `needs-human` label — idempotently (issues already carrying `needs-human` are never re-commented) and only for allowlisted maintainers' issues (public-repo trust boundary: the factory never comments on or labels non-allowlisted issues). A human fixes the declarations (or closes/merges one issue) and removes the label to re-queue; a `ready` issue that merely depends on a cycle member stays held and dispatches automatically once the cycle is resolved.
+- **Safe holds:** unfetchable or unknown upstreams are treated as still open, so an issue is never dispatched ahead of an unverifiable dependency. `FACTORY_DAG_ENABLED=false` disables the scheduler entirely.
+- **Visualization:** `python3 scripts/factory.py --dag` renders the active DAG as ASCII + a Mermaid snippet, annotating each node as `ready`, `blocked` (with the upstreams it waits on), `in-progress`, `in-review` (open factory PR), `merged`, `cycle`, or `open`.
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `FACTORY_DAG_ENABLED` | `"true"` | Enable/disable the dependency DAG scheduler. |
+| `FACTORY_DEP_MAX_RESOLVE` | `"100"` | Max upstream issue fetches per tick for recursive DAG resolution. |
+| `FACTORY_DEP_FETCH_CONCURRENCY` | `"8"` | Concurrent upstream issue state fetches. |
 
 ---
 
