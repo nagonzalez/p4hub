@@ -37,9 +37,22 @@ describe('formatters', () => {
     expect(formatTimestamp(1_740_086_400)).toMatch(/\d{1,2}:\d{2}/);
   });
 
-  it('formats server role labels', () => {
+  it('formats server role labels for every official Helix Core role', () => {
+    expect(formatRole('standard')).toBe('Standard Server');
     expect(formatRole('commit-server')).toBe('Commit Server');
     expect(formatRole('edge-server')).toBe('Edge Server');
+    expect(formatRole('forwarding-replica')).toBe('Forwarding Replica');
+    expect(formatRole('replica')).toBe('Replica');
+    expect(formatRole('build-server')).toBe('Build Server');
+    expect(formatRole('standby')).toBe('Standby');
+    expect(formatRole('forwarding-standby')).toBe('Forwarding Standby');
+    expect(formatRole('depot-master')).toBe('Depot Master');
+    expect(formatRole('depot-standby')).toBe('Depot Standby');
+    expect(formatRole('workspace-server')).toBe('Workspace Server');
+    expect(formatRole('p4auth')).toBe('P4AUTH Server');
+    expect(formatRole('p4change')).toBe('P4CHANGE Server');
+    expect(formatRole('proxy')).toBe('Proxy');
+    expect(formatRole('broker')).toBe('Broker');
   });
 });
 

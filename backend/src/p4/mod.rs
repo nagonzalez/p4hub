@@ -17,13 +17,58 @@ pub enum P4Error {
     InvalidInput(String),
 }
 
+/// Every official Helix Core server/service role reported by `p4 servers`.
+///
+/// Serialized as kebab-case JSON identifiers (`commit-server`,
+/// `forwarding-replica`, ...). `BuildServer` additionally accepts the legacy
+/// `build-replica` identifier on deserialization.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum ServerRole {
+    /// Standard (standalone) Server.
+    Standard,
+    /// Commit Server.
     CommitServer,
+    /// Edge Server.
     EdgeServer,
+    /// Forwarding Replica.
     ForwardingReplica,
-    BuildReplica,
+    /// Replica.
+    Replica,
+    /// Build Server (legacy `build-replica` alias accepted).
+    #[serde(alias = "build-replica")]
+    BuildServer,
+    /// Standby.
+    Standby,
+    /// Forwarding Standby.
+    ForwardingStandby,
+    /// Depot Master.
+    DepotMaster,
+    /// Depot Standby.
+    DepotStandby,
+    /// Workspace Server.
+    WorkspaceServer,
+    /// P4AUTH Server.
+    #[serde(rename = "p4auth")]
+    P4Auth,
+    /// P4CHANGE Server.
+    #[serde(rename = "p4change")]
+    P4Change,
+    /// Proxy (`p4p`).
+    Proxy,
+    /// Broker (`p4broker`).
+    Broker,
+}
+
+impl ServerRole {
+    /// True when this role can root a commit group as a primary/root server
+    /// (a parentless Standard, Commit, or Depot Master server).
+    pub fn is_commit_root(&self) -> bool {
+        matches!(
+            self,
+            ServerRole::CommitServer | ServerRole::Standard | ServerRole::DepotMaster
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -148,15 +193,27 @@ pub struct TopologySnapshot {
     pub groups: Vec<CommitServerGroup>,
 }
 
+/// True when a node can root its own commit group: a `standard`,
+/// `commit-server`, or `depot-master` server with **no** `parent_id`.
+///
+/// A root-capable role that reports a parent (e.g. a `standard` or
+/// `depot-master` server replicating from a commit server) is a downstream
+/// member of its parent's tree, never a root of its own group.
+fn is_primary_root(node: &ServerNode) -> bool {
+    node.parent_id.is_none() && node.role.is_commit_root()
+}
+
 /// Walks the `parent_id` chain from `start` toward its commit server root.
 ///
-/// Returns `None` when the chain hits a cycle, a dangling parent reference, or a
-/// root that is not a commit server, so callers can safely skip the node.
+/// Returns `None` when the chain hits a cycle, a dangling parent reference, or
+/// a node that is not a primary root (a parentless commit/standard/depot-master
+/// server), so callers can safely skip the node. Root-capable roles that still
+/// have a `parent_id` are walked through to the true parentless root.
 fn resolve_commit_root<'a>(servers: &'a [ServerNode], start: &'a ServerNode) -> Option<&'a str> {
     let mut current = start;
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     loop {
-        if current.role == ServerRole::CommitServer {
+        if is_primary_root(current) {
             return Some(&current.id);
         }
         if !seen.insert(current.id.as_str()) {
@@ -167,15 +224,19 @@ fn resolve_commit_root<'a>(servers: &'a [ServerNode], start: &'a ServerNode) -> 
     }
 }
 
-/// Groups every non-commit server under the commit server that roots its parent chain.
+/// Groups every downstream server under the primary server that roots its parent chain.
 ///
-/// In multi-commit environments there are several independent commit servers; each
-/// edge/replica tree is attached to its own commit root. Servers with unresolvable
-/// roots (cycles, dangling parents) are omitted from groups but remain in `servers`.
+/// Roots are parentless (`parent_id` is `None`) `standard`, `commit-server`,
+/// and `depot-master` servers; in multi-commit environments there are several
+/// independent roots, and each edge/replica/proxy/broker/standby tree is
+/// attached to its own root. Root-capable roles that report a `parent_id`
+/// attach to their parent's tree instead of rooting a group of their own.
+/// Servers with unresolvable roots (cycles, dangling parents) are omitted from
+/// groups but remain in `servers`.
 pub fn group_by_commit_server(servers: &[ServerNode]) -> Vec<CommitServerGroup> {
     servers
         .iter()
-        .filter(|s| s.role == ServerRole::CommitServer)
+        .filter(|s| is_primary_root(s))
         .map(|commit_server| {
             let members: Vec<ServerNode> = servers
                 .iter()
@@ -264,10 +325,7 @@ pub fn summarize_servers(provider: &str, servers: Vec<ServerNode>) -> TopologySn
         .map(|s| s.replication_lag_ms)
         .max()
         .unwrap_or(0);
-    let commit_server_count = servers
-        .iter()
-        .filter(|s| s.role == ServerRole::CommitServer)
-        .count();
+    let commit_server_count = servers.iter().filter(|s| is_primary_root(s)).count();
     let groups = group_by_commit_server(&servers);
 
     TopologySnapshot {
@@ -352,6 +410,115 @@ mod tests {
         let groups = group_by_commit_server(&servers);
         assert_eq!(groups.len(), 1);
         assert!(groups[0].members.is_empty());
+    }
+
+    #[test]
+    fn groups_downstream_roles_under_standard_and_depot_master_roots() {
+        let servers = vec![
+            node("standard-sjc", ServerRole::Standard, None),
+            node("depot-master-fra", ServerRole::DepotMaster, None),
+            node("proxy-sjc", ServerRole::Proxy, Some("standard-sjc")),
+            node("standby-sjc", ServerRole::Standby, Some("standard-sjc")),
+            node("edge-fra", ServerRole::EdgeServer, Some("depot-master-fra")),
+            node(
+                "fwd-standby-fra",
+                ServerRole::ForwardingStandby,
+                Some("edge-fra"),
+            ),
+            node("replica-a", ServerRole::Replica, Some("edge-fra")),
+        ];
+
+        let groups = group_by_commit_server(&servers);
+        assert_eq!(groups.len(), 2);
+
+        let group1 = groups
+            .iter()
+            .find(|g| g.commit_server.id == "standard-sjc")
+            .unwrap();
+        assert_eq!(group1.member_count, 2);
+        let member_ids: Vec<&str> = group1.members.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(member_ids, vec!["proxy-sjc", "standby-sjc"]);
+
+        let group2 = groups
+            .iter()
+            .find(|g| g.commit_server.id == "depot-master-fra")
+            .unwrap();
+        let member_ids: Vec<&str> = group2.members.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(member_ids, vec!["edge-fra", "fwd-standby-fra", "replica-a"]);
+
+        // Primary roots also count toward the commit server summary count.
+        let snapshot = summarize_servers("mock", servers);
+        assert_eq!(snapshot.summary.commit_server_count, 2);
+    }
+
+    #[test]
+    fn parented_standard_and_depot_master_nodes_do_not_root_their_own_groups() {
+        let servers = vec![
+            node("commit-1", ServerRole::CommitServer, None),
+            // Root-capable roles WITH a parent are downstream members, not roots.
+            node("standard-repl", ServerRole::Standard, Some("commit-1")),
+            node(
+                "depot-master-repl",
+                ServerRole::DepotMaster,
+                Some("standard-repl"),
+            ),
+            // Descendants resolve past a parented root-capable role to the
+            // true parentless root.
+            node("edge-a", ServerRole::EdgeServer, Some("depot-master-repl")),
+            // A standard server with a dangling parent stays ungrouped.
+            node("standard-dangling", ServerRole::Standard, Some("ghost")),
+        ];
+
+        let groups = group_by_commit_server(&servers);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].commit_server.id, "commit-1");
+        let member_ids: Vec<&str> = groups[0].members.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            member_ids,
+            vec!["standard-repl", "depot-master-repl", "edge-a"]
+        );
+
+        // Parented standard/depot-master servers do not inflate the summary
+        // commit server count.
+        let snapshot = summarize_servers("mock", servers);
+        assert_eq!(snapshot.summary.commit_server_count, 1);
+        assert_eq!(snapshot.groups.len(), 1);
+    }
+
+    #[test]
+    fn server_role_serializes_as_kebab_case_with_legacy_alias() {
+        use serde_json::json;
+
+        let cases: &[(&str, ServerRole)] = &[
+            ("standard", ServerRole::Standard),
+            ("commit-server", ServerRole::CommitServer),
+            ("edge-server", ServerRole::EdgeServer),
+            ("forwarding-replica", ServerRole::ForwardingReplica),
+            ("replica", ServerRole::Replica),
+            ("build-server", ServerRole::BuildServer),
+            ("standby", ServerRole::Standby),
+            ("forwarding-standby", ServerRole::ForwardingStandby),
+            ("depot-master", ServerRole::DepotMaster),
+            ("depot-standby", ServerRole::DepotStandby),
+            ("workspace-server", ServerRole::WorkspaceServer),
+            ("p4auth", ServerRole::P4Auth),
+            ("p4change", ServerRole::P4Change),
+            ("proxy", ServerRole::Proxy),
+            ("broker", ServerRole::Broker),
+        ];
+        for (identifier, role) in cases {
+            assert_eq!(
+                serde_json::to_string(role).unwrap(),
+                format!("\"{identifier}\"")
+            );
+            let parsed: ServerRole = serde_json::from_value(json!(identifier)).unwrap();
+            assert_eq!(&parsed, role);
+        }
+
+        // The legacy `build-replica` identifier still deserializes into the
+        // Build Server role.
+        let legacy: ServerRole = serde_json::from_value(json!("build-replica")).unwrap();
+        assert_eq!(legacy, ServerRole::BuildServer);
     }
 
     #[test]

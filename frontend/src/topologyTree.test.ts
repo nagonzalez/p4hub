@@ -6,6 +6,8 @@ import {
   getParentChain,
   nodeMatchesFilters,
   uniqueRegions,
+  uniqueRoles,
+  effectiveRoleFilter,
 } from './topologyTree';
 import type { ServerNode, ServerRole } from './types';
 
@@ -42,7 +44,7 @@ const replica1 = server('replica-a', {
   region: 'ap-southeast',
 });
 const replica2 = server('replica-b', {
-  role: 'build-replica',
+  role: 'build-server',
   parentId: 'replica-a',
 });
 const lone = server('commit-eu', { role: 'commit-server', parentId: null, region: 'eu-central' });
@@ -148,7 +150,7 @@ describe('filterTopologyForest', () => {
   });
 
   it('filters by role', () => {
-    const roots = filterTopologyForest(servers, { region: 'all', role: 'build-replica' });
+    const roots = filterTopologyForest(servers, { region: 'all', role: 'build-server' });
     expect(roots.map((root) => root.node.id)).toEqual(['replica-b']);
   });
 
@@ -171,5 +173,72 @@ describe('filterTopologyForest', () => {
 describe('uniqueRegions', () => {
   it('returns distinct sorted regions', () => {
     expect(uniqueRegions([commit, edge, lone])).toEqual(['ap-southeast', 'eu-central', 'us-west']);
+  });
+});
+
+describe('proxy, broker, and standby role trees', () => {
+  it('groups proxy, broker, and standby nodes under their parents', () => {
+    const proxy = server('proxy-us', { role: 'proxy', parentId: 'commit-us' });
+    const broker = server('broker-eu', { role: 'broker', parentId: 'commit-eu' });
+    const standby = server('standby-us', { role: 'standby', parentId: 'commit-us' });
+    const fwdStandby = server('fwd-standby', {
+      role: 'forwarding-standby',
+      parentId: 'edge-ap',
+    });
+
+    const roots = buildTopologyForest([commit, edge, proxy, standby, broker, fwdStandby, lone]);
+    expect(roots.map((root) => root.node.id)).toEqual(['commit-us', 'commit-eu']);
+
+    const us = roots[0]!;
+    expect(us.children.map((child) => child.node.id)).toEqual(['edge-ap', 'proxy-us', 'standby-us']);
+    expect(us.children[0]!.children.map((child) => child.node.id)).toEqual(['fwd-standby']);
+    expect(countDescendants(us)).toBe(4);
+    expect(roots[1]!.children.map((child) => child.node.id)).toEqual(['broker-eu']);
+  });
+
+  it('filters the forest down to a single new role', () => {
+    const proxy = server('proxy-us', { role: 'proxy', parentId: 'commit-us' });
+    const roots = filterTopologyForest([commit, edge, proxy], {
+      region: 'all',
+      role: 'proxy',
+    });
+    expect(roots.map((root) => root.node.id)).toEqual(['proxy-us']);
+  });
+});
+
+describe('uniqueRoles', () => {
+  it('returns only present roles in canonical order', () => {
+    const proxy = server('proxy-us', { role: 'proxy', parentId: 'commit-us' });
+    const standby = server('standby-us', { role: 'standby', parentId: 'commit-us' });
+    const roles = uniqueRoles([commit, edge, replica1, proxy, standby]);
+    expect(roles).toEqual([
+      'commit-server',
+      'edge-server',
+      'forwarding-replica',
+      'standby',
+      'proxy',
+    ]);
+  });
+
+  it('returns an empty list for an empty server list', () => {
+    expect(uniqueRoles([])).toEqual([]);
+  });
+});
+
+describe('effectiveRoleFilter', () => {
+  const roles: ServerRole[] = ['commit-server', 'edge-server', 'replica'];
+
+  it('keeps a selected role that is still present in the topology', () => {
+    expect(effectiveRoleFilter('replica', roles)).toBe('replica');
+  });
+
+  it('passes through the all filter unchanged', () => {
+    expect(effectiveRoleFilter('all', roles)).toBe('all');
+    expect(effectiveRoleFilter('all', [])).toBe('all');
+  });
+
+  it('falls back to all when the selected role disappears after a refresh', () => {
+    expect(effectiveRoleFilter('proxy', roles)).toBe('all');
+    expect(effectiveRoleFilter('broker', [])).toBe('all');
   });
 });

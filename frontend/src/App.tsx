@@ -1,17 +1,27 @@
 import {
   Activity,
   ArrowLeftRight,
+  Boxes,
+  Copy,
   Cpu,
   Database,
+  FileDiff,
+  Globe,
   Hammer,
+  KeyRound,
   MapPin,
   Monitor,
   Moon,
+  Network,
+  Power,
+  RefreshCcw,
   RefreshCw,
   Server,
+  ServerCog,
   Sun,
   Terminal,
   Users,
+  Warehouse,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -25,6 +35,8 @@ import {
   filterTopologyForest,
   getParentChain,
   uniqueRegions,
+  uniqueRoles,
+  effectiveRoleFilter,
   type TopologyTreeNode,
 } from './topologyTree';
 
@@ -45,25 +57,40 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'changes', label: 'Changelists' },
 ];
 
-const ROLES: ServerRole[] = [
-  'commit-server',
-  'edge-server',
-  'forwarding-replica',
-  'build-replica',
-];
-
 const ROLE_ICON: Record<ServerRole, typeof Server> = {
+  standard: ServerCog,
   'commit-server': Database,
   'edge-server': Server,
   'forwarding-replica': ArrowLeftRight,
-  'build-replica': Hammer,
+  replica: Copy,
+  'build-server': Hammer,
+  standby: Power,
+  'forwarding-standby': RefreshCcw,
+  'depot-master': Warehouse,
+  'depot-standby': Boxes,
+  'workspace-server': Monitor,
+  p4auth: KeyRound,
+  p4change: FileDiff,
+  proxy: Globe,
+  broker: Network,
 };
 
 const ROLE_TONE: Record<ServerRole, string> = {
+  standard: 'text-teal-600 dark:text-teal-400',
   'commit-server': 'text-violet-600 dark:text-violet-400',
   'edge-server': 'text-indigo-600 dark:text-indigo-400',
   'forwarding-replica': 'text-sky-600 dark:text-sky-400',
-  'build-replica': 'text-amber-600 dark:text-amber-400',
+  replica: 'text-cyan-600 dark:text-cyan-400',
+  'build-server': 'text-amber-600 dark:text-amber-400',
+  standby: 'text-slate-500 dark:text-slate-400',
+  'forwarding-standby': 'text-fuchsia-600 dark:text-fuchsia-400',
+  'depot-master': 'text-emerald-600 dark:text-emerald-400',
+  'depot-standby': 'text-green-600 dark:text-green-400',
+  'workspace-server': 'text-blue-600 dark:text-blue-400',
+  p4auth: 'text-rose-600 dark:text-rose-400',
+  p4change: 'text-orange-600 dark:text-orange-400',
+  proxy: 'text-lime-600 dark:text-lime-400',
+  broker: 'text-pink-600 dark:text-pink-400',
 };
 
 const STATUS_DOT: Record<HealthStatus, string> = {
@@ -425,12 +452,23 @@ function TopologyView() {
     () => (snapshot ? uniqueRegions(snapshot.servers) : []),
     [snapshot],
   );
+  // Only render role filter pills for roles actually present in the topology.
+  const roles = useMemo(
+    () => (snapshot ? uniqueRoles(snapshot.servers) : []),
+    [snapshot],
+  );
+  // A selected role that no longer exists after a refresh falls back to 'all'
+  // so the topology never renders empty with no active pill visible.
+  const activeRoleFilter = effectiveRoleFilter(roleFilter, roles);
   const forest = useMemo(
     () =>
       snapshot
-        ? filterTopologyForest(snapshot.servers, { region: regionFilter, role: roleFilter })
+        ? filterTopologyForest(snapshot.servers, {
+            region: regionFilter,
+            role: activeRoleFilter,
+          })
         : [],
-    [snapshot, regionFilter, roleFilter],
+    [snapshot, regionFilter, activeRoleFilter],
   );
 
   return (
@@ -509,8 +547,8 @@ function TopologyView() {
             />
             <FilterPills
               label="role"
-              options={ROLES}
-              value={roleFilter}
+              options={roles}
+              value={activeRoleFilter}
               onChange={(value) => setRoleFilter(value as ServerRole | 'all')}
             />
           </div>

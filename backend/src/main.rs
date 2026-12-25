@@ -125,7 +125,7 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
         let json: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["summary"]["totalServers"], 8);
+        assert_eq!(json["summary"]["totalServers"], 11);
         assert_eq!(json["summary"]["commitServerCount"], 2);
         assert_eq!(json["summary"]["degradedServers"], 1);
         assert_eq!(json["groups"].as_array().unwrap().len(), 2);
@@ -157,9 +157,17 @@ mod tests {
             .iter()
             .map(|m| m["id"].as_str().unwrap())
             .collect();
-        // Includes a forwarding replica two hops below the edge (multi-hop parent chain).
-        assert_eq!(member_ids, vec!["edge-ap-southeast", "forwarding-ap-south"]);
-        assert_eq!(eu_group["memberCount"], 2);
+        // Includes a forwarding replica two hops below the edge (multi-hop parent chain)
+        // plus the downstream proxy and broker nodes.
+        assert_eq!(
+            member_ids,
+            vec![
+                "edge-ap-southeast",
+                "broker-eu-central",
+                "forwarding-ap-south"
+            ]
+        );
+        assert_eq!(eu_group["memberCount"], 3);
     }
 
     #[tokio::test]
