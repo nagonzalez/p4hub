@@ -59,7 +59,7 @@ function DepotRow({ depot }: { depot: Depot }) {
         {depot.extra && (
           <p
             className="inline-flex max-w-full items-center gap-1 truncate text-[11px] text-slate-400 dark:text-slate-500"
-            title="Remote depot server"
+            title={`Remote depot server: ${depot.extra}`}
           >
             <Globe className="h-3 w-3 shrink-0" aria-hidden="true" />
             <span className="truncate font-mono">{depot.extra}</span>
@@ -74,9 +74,9 @@ function DepotRow({ depot }: { depot: Depot }) {
           </p>
         )}
       </td>
-      <td className="max-w-64 px-4 py-3">
+      <td className="px-4 py-3">
         <p
-          className="truncate text-sm text-slate-700 dark:text-slate-300"
+          className="max-w-64 truncate text-sm text-slate-700 dark:text-slate-300"
           title={depot.description}
         >
           {depot.description || <EmptyCell />}
@@ -202,12 +202,14 @@ export default function DepotsStreamsView() {
     () => uniqueCommitServers([...depots, ...streams]),
     [depots, streams],
   );
-  // A stale selection (server no longer present after refresh) is ignored so
-  // the tables never render empty with no active pill visible.
-  const activeServers = useMemo(
-    () => selectedServers.filter((server) => commitServerOptions.includes(server)),
-    [selectedServers, commitServerOptions],
-  );
+  // Prune stale selections (a server that dropped out after a refresh) from
+  // state so a stale choice cannot silently reactivate when it reappears.
+  useEffect(() => {
+    setSelectedServers((current) => {
+      const pruned = current.filter((server) => commitServerOptions.includes(server));
+      return pruned.length === current.length ? current : pruned;
+    });
+  }, [commitServerOptions]);
 
   const query = search.trim().toLowerCase();
 
@@ -215,19 +217,19 @@ export default function DepotsStreamsView() {
     () =>
       depots.filter(
         (depot) =>
-          commitServerMatches(depot.commitServer, activeServers) &&
+          commitServerMatches(depot.commitServer, selectedServers) &&
           (!query ||
             depot.name.toLowerCase().includes(query) ||
             depot.map.toLowerCase().includes(query) ||
             depot.description.toLowerCase().includes(query)),
       ),
-    [depots, activeServers, query],
+    [depots, selectedServers, query],
   );
 
   const filteredStreams = useMemo(() => {
     const filterDepot = depotFilter === 'all' ? null : depotFilter.replace(/^\/\//, '');
     return streams.filter((stream) => {
-      if (!commitServerMatches(stream.commitServer, activeServers)) return false;
+      if (!commitServerMatches(stream.commitServer, selectedServers)) return false;
       if (filterDepot !== null && stream.depot !== filterDepot) return false;
       if (!query) return true;
       return (
@@ -237,7 +239,7 @@ export default function DepotsStreamsView() {
         stream.description.toLowerCase().includes(query)
       );
     });
-  }, [streams, activeServers, depotFilter, query]);
+  }, [streams, selectedServers, depotFilter, query]);
 
   // Distinct depot names across commit servers for the depot filter dropdown.
   const depotOptions = useMemo(
@@ -289,7 +291,7 @@ export default function DepotsStreamsView() {
 
       <CommitServerFilter
         servers={commitServerOptions}
-        selected={activeServers}
+        selected={selectedServers}
         onChange={setSelectedServers}
       />
 

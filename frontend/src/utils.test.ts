@@ -148,6 +148,18 @@ describe('commit server filtering helpers', () => {
     expect(uniqueCommitServers([])).toEqual([]);
   });
 
+  it('ignores empty and whitespace-only commit server IDs', () => {
+    const entities = [
+      { commitServer: 'commit-us-west' },
+      { commitServer: '' },
+      { commitServer: '   ' },
+      { commitServer: 'p4-commit-01' },
+      { commitServer: 'commit-us-west' },
+    ];
+    expect(uniqueCommitServers(entities)).toEqual(['commit-us-west', 'p4-commit-01']);
+    expect(uniqueCommitServers([{ commitServer: '' }, { commitServer: '  ' }])).toEqual([]);
+  });
+
   it('treats the empty selection as the All pill matching every server', () => {
     expect(commitServerMatches('commit-us-west', [])).toBe(true);
     expect(commitServerMatches('commit-eu-central', [])).toBe(true);
