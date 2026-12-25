@@ -1028,5 +1028,324 @@ class DeployLockTests(_StateDirTestCase):
         self.assertTrue(any("deploy.lock held" in m for m in logged))
 
 
+class LessonsBudgetTests(unittest.TestCase):
+    """Hygiene: docs/LESSONS_LEARNED.md stays within its strict line budget
+    and is referenced by the repo standards + worker prompts."""
+
+    REQUIRED_SECTIONS = (
+        "Rust / Axum",
+        "React / TypeScript",
+        "Perforce / p4 -ztag",
+        "Shell / Docker",
+        "Factory",
+    )
+
+    def _lessons_path(self) -> Path:
+        return factory.REPO_ROOT / "docs" / "LESSONS_LEARNED.md"
+
+    def test_committed_lessons_file_within_80_line_budget(self) -> None:
+        path = self._lessons_path()
+        self.assertTrue(path.exists(), "docs/LESSONS_LEARNED.md must exist")
+        lines = path.read_text().splitlines()
+        self.assertLessEqual(
+            len(lines),
+            factory.LESSONS_MAX_LINES,
+            f"docs/LESSONS_LEARNED.md exceeds its {factory.LESSONS_MAX_LINES}-line budget",
+        )
+
+    def test_lessons_file_covers_all_required_sections(self) -> None:
+        text = self._lessons_path().read_text()
+        for section in self.REQUIRED_SECTIONS:
+            self.assertIn(section, text)
+
+    def test_agents_md_references_lessons_file(self) -> None:
+        agents_md = (factory.REPO_ROOT / "AGENTS.md").read_text()
+        self.assertIn("docs/LESSONS_LEARNED.md", agents_md)
+
+    def test_enforce_lessons_budget_truncates_overflow(self) -> None:
+        text = "\n\n".join(f"- lesson {i}" for i in range(120)) + "\n\n\n"
+        result = factory.enforce_lessons_budget(text)
+        self.assertLessEqual(len(result.splitlines()), factory.LESSONS_MAX_LINES)
+        self.assertEqual(result.splitlines()[0], "- lesson 0")
+
+    def test_worker_prompts_inject_lessons_block(self) -> None:
+        # Every pi/agy worker prompt (issue dispatch, CI recovery, review
+        # fixes) must carry the lessons-learned block.
+        issue = {"number": 1, "title": "t", "body": "b", "comments": []}
+        pr = {"title": "PR", "headRefName": "factory/issue-1"}
+        prompts = [
+            factory.build_prompt(issue),
+            factory.build_recovery_prompt(pr, "log", 1, 1),
+            factory.build_review_fix_prompt(pr, None, {"summary": "s", "findings": []}, 1),
+        ]
+        for prompt in prompts:
+            self.assertIn("Lessons Learned", prompt)
+
+
+class DistillerTests(_StateDirTestCase):
+    """Closed-loop review distiller (docs/LESSONS_LEARNED.md budgeted memory)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.lessons = self.state_dir / "LESSONS_LEARNED.md"
+        self.lessons.write_text(
+            "# Lessons Learned\n\n## Factory\n\n- keep it short\n"
+        )
+
+    def _patch_lessons(self):
+        return mock.patch.object(factory, "LESSONS_FILE", self.lessons)
+
+    def test_should_update_false_is_a_clean_noop(self) -> None:
+        pr = {"number": 105, "title": "PR", "url": "u"}
+        factory.update_pr_review_state(
+            lambda st: st.setdefault("105", {}).update(
+                {"rounds": 1, "last_findings": "- **high** `x.ts`: stale fetch"}
+            )
+        )
+        with (
+            self._patch_lessons(),
+            mock.patch.object(
+                factory,
+                "select_cloud_model",
+                return_value=("gemini-4-neon-medium", "quota ok"),
+            ),
+            mock.patch.object(
+                factory,
+                "run_cloud_distill",
+                return_value=(
+                    0,
+                    json.dumps(
+                        {
+                            "should_update": False,
+                            "summary": "one-off typo, not a recurring lesson",
+                            "updated_markdown": "",
+                        }
+                    ),
+                    False,
+                ),
+            ),
+            mock.patch.object(factory, "run") as mock_run,
+            mock.patch.object(factory, "arm_auto_merge") as mock_merge,
+            mock.patch.object(factory, "log"),
+        ):
+            result = factory.distill_lessons_from_pr(pr, "sha105")
+        # No git/gh work, no PR, no auto-merge, no state mutation.
+        self.assertFalse(result)
+        mock_run.assert_not_called()
+        mock_merge.assert_not_called()
+        self.assertNotIn("distilled_sha", factory.load_pr_review_state()["105"])
+
+    def test_should_update_true_opens_lessons_pr(self) -> None:
+        pr = {"number": 105, "title": "feat: x", "url": "u"}
+        updated = "# Lessons Learned\n\n## Factory\n\n- new recurring lesson\n"
+        worktrees = self.state_dir / "worktrees"
+
+        def _fake_run(cmd, **_kwargs):
+            if cmd[:2] == ["git", "status"]:
+                return _completed(0, stdout=" M docs/LESSONS_LEARNED.md\n")
+            if cmd[:3] == ["gh", "pr", "create"]:
+                return _completed(
+                    0, stdout=f"https://github.com/{factory.REPO}/pull/106\n"
+                )
+            return _completed(0)
+
+        with (
+            self._patch_lessons(),
+            mock.patch.object(factory, "WORKTREES_DIR", worktrees),
+            mock.patch.object(
+                factory,
+                "select_cloud_model",
+                return_value=("gemini-4-neon-medium", "quota ok"),
+            ),
+            mock.patch.object(
+                factory,
+                "run_cloud_distill",
+                return_value=(
+                    0,
+                    json.dumps(
+                        {
+                            "should_update": True,
+                            "summary": "recurring useEffect fetch pitfall",
+                            "updated_markdown": updated,
+                        }
+                    ),
+                    False,
+                ),
+            ),
+            mock.patch.object(factory, "run", side_effect=_fake_run) as mock_run,
+            mock.patch.object(factory, "arm_auto_merge", return_value=True) as mock_merge,
+            mock.patch.object(factory, "AUTO_MERGE", True),
+            mock.patch.object(factory, "log"),
+        ):
+            result = factory.distill_lessons_from_pr(pr, "sha105")
+        self.assertTrue(result)
+        commands = [c.args[0] for c in mock_run.call_args_list]
+        # Dedicated factory/lessons-pr-<N> branch off origin/main.
+        self.assertIn(
+            [
+                "git",
+                "worktree",
+                "add",
+                "-b",
+                "factory/lessons-pr-105",
+                str(worktrees / "lessons-pr-105"),
+                "origin/main",
+            ],
+            commands,
+        )
+        # Small docs PR with the mandated title, auto-merge armed.
+        pr_create = next(c for c in commands if c[:3] == ["gh", "pr", "create"])
+        self.assertIn("docs: distill lessons from PR #105", pr_create)
+        self.assertIn("factory/lessons-pr-105", pr_create)
+        mock_merge.assert_called_once()
+        # The PR is marked as distilled so a later tick never re-distills it.
+        state = factory.load_pr_review_state()
+        self.assertEqual(state["105"]["distilled_sha"], "sha105")
+
+    def test_overlong_model_output_is_truncated_to_budget(self) -> None:
+        pr = {"number": 105, "title": "t", "url": "u"}
+        long_md = "\n".join(f"- lesson {i}" for i in range(120)) + "\n"
+        with (
+            self._patch_lessons(),
+            mock.patch.object(
+                factory,
+                "select_cloud_model",
+                return_value=("gemini-4-neon-medium", "quota ok"),
+            ),
+            mock.patch.object(
+                factory,
+                "run_cloud_distill",
+                return_value=(
+                    0,
+                    json.dumps(
+                        {
+                            "should_update": True,
+                            "summary": "s",
+                            "updated_markdown": long_md,
+                        }
+                    ),
+                    False,
+                ),
+            ),
+            mock.patch.object(factory, "_open_lessons_pr", return_value=True) as mock_open,
+            mock.patch.object(factory, "log"),
+        ):
+            self.assertTrue(factory.distill_lessons_from_pr(pr, "sha105"))
+        pushed = mock_open.call_args.args[2]
+        self.assertLessEqual(len(pushed.splitlines()), factory.LESSONS_MAX_LINES)
+
+    def test_distiller_skips_when_no_cloud_model_available(self) -> None:
+        pr = {"number": 105, "title": "t", "url": "u"}
+        with (
+            self._patch_lessons(),
+            mock.patch.object(factory, "select_cloud_model", return_value=(None, "quota low")),
+            mock.patch.object(factory, "run") as mock_run,
+            mock.patch.object(factory, "log"),
+        ):
+            self.assertFalse(factory.distill_lessons_from_pr(pr, "sha105"))
+        mock_run.assert_not_called()
+
+    def test_parse_distill_json_handles_fenced_and_enveloped_output(self) -> None:
+        payload = {"should_update": True, "summary": "s", "updated_markdown": "m"}
+        self.assertEqual(factory.parse_distill_json(json.dumps(payload)), payload)
+        self.assertEqual(
+            factory.parse_distill_json(f"Sure!\n```json\n{json.dumps(payload)}\n```"),
+            payload,
+        )
+        self.assertEqual(
+            factory.parse_distill_json(
+                json.dumps({"structured_output": payload, "result": "done"})
+            ),
+            payload,
+        )
+        self.assertIsNone(factory.parse_distill_json("no json here"))
+
+    def test_distillation_failure_never_blocks_approved_pr(self) -> None:
+        # The Distiller runs strictly AFTER auto-merge is armed and swallows
+        # every failure: the approved feature PR still merges cleanly.
+        pr = _green_pr(105)
+        factory.update_pr_review_state(
+            lambda st: st.setdefault("105", {}).update({"rounds": 1})
+        )
+        with (
+            mock.patch.object(factory, "DISTILL_LESSONS_ENABLED", True),
+            mock.patch.object(
+                factory,
+                "fetch_linked_issue",
+                return_value={
+                    "number": 100,
+                    "title": "t",
+                    "body": "b",
+                    "author": {"login": "nagonzalez"},
+                },
+            ),
+            mock.patch.object(factory, "fetch_pr_diff", return_value="diff"),
+            mock.patch.object(
+                factory,
+                "run_cloud_pr_review",
+                return_value=(
+                    0,
+                    json.dumps({"verdict": "APPROVE", "summary": "ok", "findings": []}),
+                    False,
+                ),
+            ),
+            mock.patch.object(
+                factory,
+                "select_cloud_model",
+                return_value=("gemini-4-neon-medium", "ok"),
+            ),
+            mock.patch.object(
+                factory,
+                "distill_lessons_from_pr",
+                side_effect=RuntimeError("distiller exploded"),
+            ) as mock_distill,
+            mock.patch.object(factory, "arm_auto_merge", return_value=True) as mock_merge,
+            mock.patch.object(factory, "AUTO_MERGE", True),
+            mock.patch.object(factory, "run", return_value=_completed(0)),
+            mock.patch.object(factory, "log"),
+        ):
+            ok = factory.review_single_pr(pr, "gemini-4-neon-medium")
+        self.assertTrue(ok)
+        mock_distill.assert_called_once()
+        mock_merge.assert_called_once()
+        self.assertEqual(factory.load_pr_review_state()["105"]["approved_sha"], "sha105")
+
+    def test_approval_without_request_changes_skips_distillation(self) -> None:
+        # A PR approved on its first review round never triggered the
+        # Distiller: there are no REQUEST_CHANGES findings to learn from.
+        pr = _green_pr(106)
+        with (
+            mock.patch.object(factory, "DISTILL_LESSONS_ENABLED", True),
+            mock.patch.object(
+                factory,
+                "fetch_linked_issue",
+                return_value={
+                    "number": 101,
+                    "title": "t",
+                    "body": "b",
+                    "author": {"login": "nagonzalez"},
+                },
+            ),
+            mock.patch.object(factory, "fetch_pr_diff", return_value="diff"),
+            mock.patch.object(
+                factory,
+                "run_cloud_pr_review",
+                return_value=(
+                    0,
+                    json.dumps({"verdict": "APPROVE", "summary": "ok", "findings": []}),
+                    False,
+                ),
+            ),
+            mock.patch.object(factory, "distill_lessons_from_pr") as mock_distill,
+            mock.patch.object(factory, "arm_auto_merge", return_value=True),
+            mock.patch.object(factory, "AUTO_MERGE", True),
+            mock.patch.object(factory, "run", return_value=_completed(0)),
+            mock.patch.object(factory, "log"),
+        ):
+            ok = factory.review_single_pr(pr, "gemini-4-neon-medium")
+        self.assertTrue(ok)
+        mock_distill.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
