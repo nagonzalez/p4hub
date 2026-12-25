@@ -100,18 +100,23 @@ export default function ChangesView() {
   // Commit server IDs reported by the topology so quieter servers with no
   // entries in the latest `limit` changelists are still selectable.
   const [topologyServers, setTopologyServers] = useState<string[]>([]);
+  // Commit server IDs discovered from unfiltered `/api/v1/changes` loads so
+  // selecting a single pill never collapses the other options if `/api/v1/topology`
+  // fails or resolves slowly.
+  const [knownChangeServers, setKnownChangeServers] = useState<string[]>([]);
   // Guards against out-of-order responses when `limit` changes or Refresh is
   // clicked while a slower request is still in flight.
   const requestIdRef = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
-  const mountedRef = useRef(true);
+  const topologyRequestIdRef = useRef(0);
+  const topologyControllerRef = useRef<AbortController | null>(null);
 
   // Filter on the server before the `limit` is applied so each selected
   // commit server contributes up to `limit` rows, not a shared slice of All.
-  const serverParam =
-    selectedServers.length > 0
-      ? `&commitServer=${encodeURIComponent(selectedServers.join(','))}`
-      : '';
+  const isFiltered = selectedServers.length > 0;
+  const serverParam = isFiltered
+    ? `&commitServer=${encodeURIComponent(selectedServers.join(','))}`
+    : '';
 
   const load = useCallback(async () => {
     controllerRef.current?.abort();
@@ -125,40 +130,40 @@ export default function ChangesView() {
         signal: controller.signal,
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      // Await the body before updating state so a re-render can never observe
-      // `(new changes, old topologyServers)` mid-flight.
       const data = (await res.json()) as Changelist[];
       if (requestId !== requestIdRef.current) return;
       setChanges(data);
+      if (!isFiltered) {
+        setKnownChangeServers(
+          uniqueCommitServers(data.map((change) => ({ commitServer: change.commitServer }))),
+        );
+      }
     } catch (err) {
       if (requestId !== requestIdRef.current) return;
       setError(err instanceof Error ? err.message : 'Failed to load changelists');
     } finally {
       if (requestId === requestIdRef.current) setLoading(false);
     }
-  }, [limit, serverParam]);
+  }, [limit, serverParam, isFiltered]);
 
   // Topology is fetched independently of the changelist request: a network or
   // JSON failure only shrinks the pill list, it can never replace the view
   // with an error banner. Previously discovered servers are kept on failure
   // so pills (and the current selection) survive a transient topology outage.
   const loadTopology = useCallback(async () => {
+    topologyControllerRef.current?.abort();
+    const controller = new AbortController();
+    topologyControllerRef.current = controller;
+    const requestId = ++topologyRequestIdRef.current;
     try {
-      const res = await fetch('/api/v1/topology');
+      const res = await fetch('/api/v1/topology', { signal: controller.signal });
       if (!res.ok) return;
       const topology = (await res.json()) as TopologySnapshot;
-      if (!mountedRef.current) return;
+      if (requestId !== topologyRequestIdRef.current) return;
       setTopologyServers(topology.groups.map((group) => group.commitServer.id));
     } catch {
       // Keep any previously discovered commit servers.
     }
-  }, []);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
   }, []);
 
   useEffect(() => {
@@ -176,16 +181,22 @@ export default function ChangesView() {
   // `limit` or commit server selection never re-fetches it.
   useEffect(() => {
     void loadTopology();
+    return () => {
+      topologyControllerRef.current?.abort();
+      topologyRequestIdRef.current += 1;
+    };
   }, [loadTopology]);
 
-  // Commit server pills discovered from the topology and the loaded changelists.
+  // Commit server pills discovered from topology, unfiltered changelist loads,
+  // and currently loaded changelists.
   const commitServerOptions = useMemo(
     () =>
       uniqueCommitServers([
         ...changes.map((change) => ({ commitServer: change.commitServer })),
+        ...knownChangeServers.map((commitServer) => ({ commitServer })),
         ...topologyServers.map((commitServer) => ({ commitServer })),
       ]),
-    [changes, topologyServers],
+    [changes, knownChangeServers, topologyServers],
   );
   // Prune stale selections (a server that dropped out after a refresh or
   // limit change) from state so a stale choice cannot silently reactivate
