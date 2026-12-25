@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::api::{AppState, DEFAULT_CHANGES_LIMIT, MAX_CHANGES_LIMIT};
-use crate::p4::{normalize_commit_server_filter, P4Error};
+use crate::p4::{normalize_commit_server_filter, P4Client, P4Error};
 
 /// Reads an optional string tool argument.
 ///
