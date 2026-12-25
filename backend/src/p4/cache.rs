@@ -24,13 +24,13 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use serde::{de::DeserializeOwned, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 use super::{Changelist, Depot, P4Client, P4Error, Stream, TopologySnapshot};
@@ -369,13 +369,6 @@ const VALKEY_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 /// MCP requests with per-request timeouts.
 const VALKEY_PROBE_COOLDOWN: Duration = Duration::from_secs(5);
 
-fn now_ms() -> u64 {
-    std::time::UNIX_EPOCH
-        .elapsed()
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(u64::MAX)
-}
-
 /// Connection manager config shared by the eager and lazy paths. Retries are
 /// disabled: the circuit breaker owns recovery probing, and manager-internal
 /// retries would multiply the per-request stall when Valkey is down.
@@ -386,16 +379,89 @@ fn manager_config(connect_timeout: Duration, command_timeout: Duration) -> Conne
         .set_number_of_retries(0)
 }
 
-/// One in-flight load shared by all concurrent requests for the same cache
-/// key. Deliberately separate from the degraded-mode `fallback` cache: the
-/// singleflight never reads (or writes through) stale fallback entries while
-/// Valkey is healthy.
+/// Shared state for one in-flight singleflight load.
+///
+/// The leader owns the `watch::Sender`; waiters clone `rx` while holding
+/// `ValkeyStore::inflight`. Because the channel starts as `None`, waiters can
+/// never run ahead of the leader. If the leader is cancelled before producing
+/// a result, its [`LeaderGuard`] removes the entry and drops the sender so
+/// waiters wake up and elect a new leader.
+type InFlightResult = Option<Result<Vec<u8>, P4Error>>;
+
 struct InFlightLoad {
-    /// Held by the leader for the whole load; waiters block on it and are
-    /// guaranteed to observe `result` once they acquire it.
-    gate: Mutex<()>,
-    /// The leader's load result, filled before the gate is released.
-    result: std::sync::Mutex<Option<Result<Vec<u8>, P4Error>>>,
+    rx: watch::Receiver<InFlightResult>,
+}
+
+type InFlightMap = std::sync::Mutex<HashMap<String, Arc<InFlightLoad>>>;
+
+/// RAII guard for the active singleflight leader.
+///
+/// Guarantees that `key` is removed from `inflight` *before* the `watch::Sender`
+/// is dropped — even if the leader future is cancelled mid-flight — so waiters
+/// never observe an orphaned entry and cancelled keys never leak.
+struct LeaderGuard<'a> {
+    inflight: &'a InFlightMap,
+    key: String,
+    entry: Arc<InFlightLoad>,
+    tx: Option<watch::Sender<InFlightResult>>,
+}
+
+impl LeaderGuard<'_> {
+    fn remove_entry(&self) {
+        let mut inflight = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inflight
+            .get(&self.key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &self.entry))
+        {
+            inflight.remove(&self.key);
+        }
+    }
+
+    /// Publishes `result` to all waiters and removes the entry from `inflight`.
+    fn finish(mut self, result: Result<Vec<u8>, P4Error>) {
+        self.remove_entry();
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+    }
+}
+
+impl Drop for LeaderGuard<'_> {
+    fn drop(&mut self) {
+        // Remove our entry first so waiters woken by dropping `tx` immediately
+        // below cannot re-attach to this dead slot.
+        self.remove_entry();
+        let _ = self.tx.take();
+    }
+}
+
+enum SingleflightRole<'a> {
+    Leader(LeaderGuard<'a>),
+    Waiter(watch::Receiver<InFlightResult>),
+}
+
+/// RAII guard that releases [`ValkeyStore::probing`] on drop, ensuring a
+/// cancelled recovery probe never traps the store in degraded mode and that
+/// non-probing callers never clear an active probe.
+struct ProbeGuard<'a> {
+    probing: &'a AtomicBool,
+}
+
+impl Drop for ProbeGuard<'_> {
+    fn drop(&mut self) {
+        self.probing.store(false, Ordering::Release);
+    }
+}
+
+enum CircuitGate<'a> {
+    /// Circuit is open: serve/write via the fallback without touching Valkey.
+    Open,
+    /// Caller may touch Valkey. Holds `Some(ProbeGuard)` iff this caller
+    /// claimed the single degraded-mode recovery probe.
+    Proceed(Option<ProbeGuard<'a>>),
 }
 
 /// Shared Valkey/Redis cache backend with graceful in-process degradation.
@@ -419,13 +485,18 @@ pub struct ValkeyStore {
     /// kept write-through consistent with Valkey so outages never serve
     /// stale entries over fresh ones.
     fallback: MokaStore,
-    /// In-flight singleflight coalescing for healthy Valkey misses.
-    inflight: Mutex<HashMap<String, Arc<InFlightLoad>>>,
+    /// In-flight singleflight coalescing for healthy Valkey misses. Uses a
+    /// synchronous mutex (never held across `.await`) so [`LeaderGuard::drop`]
+    /// can always clean up cancelled loads synchronously.
+    inflight: InFlightMap,
     /// True while Valkey commands are failing and the moka fallback serves.
     degraded: AtomicBool,
     /// Guards the single recovery probe allowed per cooldown window.
     probing: AtomicBool,
-    /// Unix millis until the next Valkey probe is allowed while degraded.
+    /// Monotonic origin for `next_probe_ms`, immune to wall-clock adjustments.
+    started_at: Instant,
+    /// Milliseconds since `started_at` until the next Valkey probe is allowed
+    /// while degraded.
     next_probe_ms: AtomicU64,
 }
 
@@ -481,12 +552,17 @@ impl ValkeyStore {
         Self {
             conn,
             fallback: MokaStore::new(),
-            inflight: Mutex::new(HashMap::new()),
+            inflight: std::sync::Mutex::new(HashMap::new()),
             degraded: AtomicBool::new(degraded),
             probing: AtomicBool::new(false),
+            started_at: Instant::now(),
             // A store starting degraded probes Valkey on its first request.
             next_probe_ms: AtomicU64::new(0),
         }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     fn serving_backend(&self) -> &'static str {
@@ -508,8 +584,9 @@ impl ValkeyStore {
         // Open (or extend) the circuit-breaker window: subsequent requests
         // are served from the fallback without Valkey round-trips until the
         // cooldown expires and one probe succeeds.
+        let cooldown_ms = u64::try_from(VALKEY_PROBE_COOLDOWN.as_millis()).unwrap_or(u64::MAX);
         self.next_probe_ms.store(
-            now_ms() + VALKEY_PROBE_COOLDOWN.as_millis() as u64,
+            self.elapsed_ms().saturating_add(cooldown_ms),
             Ordering::Release,
         );
     }
@@ -520,26 +597,34 @@ impl ValkeyStore {
         }
     }
 
-    /// `true` while the circuit breaker is open and the request must be
-    /// served from the fallback without touching the network. Once the
-    /// cooldown expires, exactly one request claims the recovery probe via
-    /// [`Self::release_probe`]; everyone else keeps serving from the
-    /// fallback.
-    fn circuit_open(&self) -> bool {
+    /// Checks whether this request may touch Valkey.
+    ///
+    /// - When healthy, returns [`CircuitGate::Proceed(None)`] (does not touch
+    ///   `self.probing`).
+    /// - While degraded and within cooldown, returns [`CircuitGate::Open`].
+    /// - Once the cooldown expires, exactly one caller claims `self.probing`
+    ///   and receives [`CircuitGate::Proceed(Some(ProbeGuard))`]; dropping the
+    ///   guard releases `self.probing` even if the probing request is cancelled.
+    ///   All other concurrent callers receive [`CircuitGate::Open`].
+    fn acquire_valkey_gate(&self) -> CircuitGate<'_> {
         if !self.degraded.load(Ordering::Acquire) {
-            return false;
+            return CircuitGate::Proceed(None);
         }
-        if now_ms() < self.next_probe_ms.load(Ordering::Acquire) {
-            return true;
+        if self.elapsed_ms() < self.next_probe_ms.load(Ordering::Acquire) {
+            return CircuitGate::Open;
         }
         // Cooldown expired: claim the single recovery probe for this window.
-        self.probing
+        if self
+            .probing
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-    }
-
-    fn release_probe(&self) {
-        self.probing.store(false, Ordering::Release);
+            .is_ok()
+        {
+            CircuitGate::Proceed(Some(ProbeGuard {
+                probing: &self.probing,
+            }))
+        } else {
+            CircuitGate::Open
+        }
     }
 
     async fn valkey_get(&self, key: &str) -> ValkeyStatus<Vec<u8>> {
@@ -611,52 +696,69 @@ impl ValkeyStore {
     /// the fallback as a consistent write-through warm copy; waiters reuse
     /// the leader's fresh value. A Valkey miss therefore always recomputes
     /// and always repopulates Valkey — never a stale fallback hit.
+    ///
+    /// Cancellation-safe: if the leader future is dropped mid-flight, its
+    /// [`LeaderGuard`] removes the slot and closes the watch channel so any
+    /// waiting callers loop and elect a new leader.
     async fn singleflight_load(
         &self,
         key: String,
         ttl: Duration,
         mut load: CacheLoadFuture<'_>,
     ) -> Result<(CacheOutcome, Vec<u8>, &'static str), P4Error> {
-        let (slot, leader) = {
-            let mut inflight = self.inflight.lock().await;
-            if let Some(slot) = inflight.get(&key) {
-                (Arc::clone(slot), false)
-            } else {
-                let slot = Arc::new(InFlightLoad {
-                    gate: Mutex::new(()),
-                    result: std::sync::Mutex::new(None),
-                });
-                inflight.insert(key.clone(), Arc::clone(&slot));
-                (slot, true)
-            }
-        };
-        if leader {
-            let _gate = slot.gate.lock().await;
-            let loaded = load.as_mut().await;
-            if let Ok(bytes) = &loaded {
-                // Persist into Valkey and keep the degraded-mode fallback as
-                // a consistent warm copy, so a later outage or Valkey restart
-                // can never serve a stale entry over a fresh one.
-                if let Err(err) = self.valkey_set(&key, bytes, ttl).await {
-                    self.mark_degraded(&err);
+        loop {
+            let role = {
+                let mut inflight = self
+                    .inflight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(entry) = inflight.get(&key) {
+                    SingleflightRole::Waiter(entry.rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    let entry = Arc::new(InFlightLoad { rx });
+                    inflight.insert(key.clone(), Arc::clone(&entry));
+                    SingleflightRole::Leader(LeaderGuard {
+                        inflight: &self.inflight,
+                        key: key.clone(),
+                        entry,
+                        tx: Some(tx),
+                    })
                 }
-                self.fallback.set(key.clone(), bytes.clone(), ttl).await;
+            };
+
+            match role {
+                SingleflightRole::Leader(guard) => {
+                    let loaded = load.as_mut().await;
+                    if let Ok(bytes) = &loaded {
+                        // Persist into Valkey and keep the degraded-mode fallback as
+                        // a consistent warm copy, so a later outage or Valkey restart
+                        // can never serve a stale entry over a fresh one.
+                        if let Err(err) = self.valkey_set(&key, bytes, ttl).await {
+                            self.mark_degraded(&err);
+                        }
+                        self.fallback.set(key.clone(), bytes.clone(), ttl).await;
+                    }
+                    guard.finish(loaded.clone());
+                    let bytes = loaded?;
+                    return Ok((CacheOutcome::Miss, bytes, self.serving_backend()));
+                }
+                SingleflightRole::Waiter(mut rx) => {
+                    let waited = rx
+                        .wait_for(|value| value.is_some())
+                        .await
+                        .ok()
+                        .and_then(|value| value.clone());
+                    let result = waited.or_else(|| rx.borrow().clone());
+                    if let Some(loaded) = result {
+                        let bytes = loaded?;
+                        return Ok((CacheOutcome::Hit, bytes, self.serving_backend()));
+                    }
+                    // The leader was cancelled before producing a result and
+                    // its Drop guard removed the dead slot; loop to elect a
+                    // new leader or join the next in-flight load.
+                }
             }
-            *slot.result.lock().expect("cache load slot poisoned") = Some(loaded.clone());
-            self.inflight.lock().await.remove(&key);
-            drop(_gate); // Waiters wake and observe the completed result.
-            let bytes = loaded?;
-            Ok((CacheOutcome::Miss, bytes, self.serving_backend()))
-        } else {
-            // Waiter: block until the leader finishes, then reuse its value.
-            let _gate = slot.gate.lock().await;
-            let value = slot
-                .result
-                .lock()
-                .expect("cache load slot poisoned")
-                .clone()
-                .expect("leader fills the result before releasing the gate")?;
-            Ok((CacheOutcome::Hit, value, self.serving_backend()))
         }
     }
 }
@@ -681,25 +783,26 @@ impl CacheStore for ValkeyStore {
     ) -> Result<(CacheOutcome, Vec<u8>, &'static str), P4Error> {
         // Circuit breaker: while degraded, serve from the in-process fallback
         // without Valkey round-trips; only the single request that claims the
-        // probe slot touches the network per cooldown window.
-        if self.circuit_open() {
-            return self.serve_from_fallback(key, ttl, load).await;
-        }
+        // probe guard touches the network per cooldown window.
+        let probe_guard = match self.acquire_valkey_gate() {
+            CircuitGate::Open => return self.serve_from_fallback(key, ttl, load).await,
+            CircuitGate::Proceed(guard) => guard,
+        };
         match self.valkey_get(&key).await {
             ValkeyStatus::Ok(Some(value)) => {
                 self.mark_healthy();
-                self.release_probe();
+                drop(probe_guard);
                 Ok((CacheOutcome::Hit, value, CacheBackend::Valkey.as_str()))
             }
             ValkeyStatus::Ok(None) => {
                 self.mark_healthy();
-                self.release_probe();
+                drop(probe_guard);
                 // Healthy miss: recompute via singleflight and always
                 // repopulate Valkey (never serve the fallback stale entry).
                 self.singleflight_load(key, ttl, load).await
             }
             ValkeyStatus::Down => {
-                self.release_probe();
+                drop(probe_guard);
                 // Graceful degradation: the fallback keeps coalescing while
                 // the circuit breaker probes Valkey periodically.
                 self.serve_from_fallback(key, ttl, load).await
@@ -708,25 +811,28 @@ impl CacheStore for ValkeyStore {
     }
 
     async fn set(&self, key: String, value: Vec<u8>, ttl: Duration) -> &'static str {
-        // While the circuit breaker is open, do not stall the write on a
-        // failing Valkey: keep the fallback consistent; Valkey is retried on
-        // the next probe window.
-        if self.degraded.load(Ordering::Acquire)
-            && now_ms() < self.next_probe_ms.load(Ordering::Acquire)
-        {
-            self.fallback.set(key, value, ttl).await;
-            return CacheBackend::Moka.as_str();
-        }
+        // While the circuit breaker is open (or another caller already holds
+        // the recovery probe), do not stall the write on a failing Valkey:
+        // keep the fallback consistent and let the active probe detect recovery.
+        let probe_guard = match self.acquire_valkey_gate() {
+            CircuitGate::Open => {
+                self.fallback.set(key, value, ttl).await;
+                return CacheBackend::Moka.as_str();
+            }
+            CircuitGate::Proceed(guard) => guard,
+        };
         match self.valkey_set(&key, &value, ttl).await {
             Ok(()) => {
                 // A successful write proves Valkey is back: leave degraded
                 // mode and keep the fallback write-through consistent.
                 self.mark_healthy();
+                drop(probe_guard);
                 self.fallback.set(key, value, ttl).await;
                 CacheBackend::Valkey.as_str()
             }
             Err(err) => {
                 self.mark_degraded(&err);
+                drop(probe_guard);
                 self.fallback.set(key, value, ttl).await;
                 CacheBackend::Moka.as_str()
             }
@@ -1223,9 +1329,10 @@ mod tests {
             if down.load(Ordering::Acquire) {
                 break;
             }
-            if hang.load(Ordering::Acquire) {
-                // Blackhole: never answer, so client commands time out.
-                std::future::pending::<()>().await;
+            while hang.load(Ordering::Acquire) {
+                // Stall while hung so client commands time out or can be
+                // cancelled mid-flight; resume once `hang` is cleared.
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let command = args
                 .first()
@@ -1660,6 +1767,228 @@ mod tests {
         assert_eq!(outcome, CacheOutcome::Hit);
         assert_eq!(value, b"v1");
         assert_eq!(backend, "moka");
+    }
+
+    #[tokio::test]
+    async fn valkey_store_coalesces_concurrent_misses() {
+        let (stub, port) = RespStub::spawn().await;
+        let store = Arc::new(ValkeyStore::try_connect(&stub.url(port)).await.unwrap());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ttl = Duration::from_secs(30);
+
+        let tasks: Vec<_> = (0..16)
+            .map(|_| {
+                let store = Arc::clone(&store);
+                let calls = Arc::clone(&calls);
+                tokio::spawn(async move {
+                    let load: CacheLoadFuture<'_> = Box::pin(async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        Ok(b"coalesced-valkey".to_vec())
+                    });
+                    store.get_or_load("hot-valkey".into(), ttl, load).await
+                })
+            })
+            .collect();
+
+        let mut misses = 0;
+        let mut hits = 0;
+        for task in tasks {
+            let (outcome, value, backend) = task.await.unwrap().unwrap();
+            assert_eq!(value, b"coalesced-valkey");
+            assert_eq!(backend, "valkey");
+            match outcome {
+                CacheOutcome::Miss => misses += 1,
+                CacheOutcome::Hit => hits += 1,
+                CacheOutcome::Bypass => panic!("unexpected bypass"),
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(misses, 1);
+        assert_eq!(hits, 15);
+        assert!(store.inflight.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn valkey_store_singleflight_recovers_from_leader_cancellation() {
+        let (stub, port) = RespStub::spawn().await;
+        let store = Arc::new(ValkeyStore::try_connect(&stub.url(port)).await.unwrap());
+        let ttl = Duration::from_secs(30);
+
+        let leader_entered = Arc::new(tokio::sync::Notify::new());
+        let leader_task = {
+            let store = Arc::clone(&store);
+            let entered = Arc::clone(&leader_entered);
+            tokio::spawn(async move {
+                let load: CacheLoadFuture<'_> = Box::pin(async move {
+                    entered.notify_one();
+                    std::future::pending::<Result<Vec<u8>, P4Error>>().await
+                });
+                store.get_or_load("cancel-key".into(), ttl, load).await
+            })
+        };
+
+        // Ensure the leader owns the singleflight slot before waiters arrive.
+        leader_entered.notified().await;
+
+        let waiter_loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let store = Arc::clone(&store);
+                let waiter_loads = Arc::clone(&waiter_loads);
+                tokio::spawn(async move {
+                    let load: CacheLoadFuture<'_> = Box::pin(async move {
+                        waiter_loads.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        Ok(b"recovered".to_vec())
+                    });
+                    store.get_or_load("cancel-key".into(), ttl, load).await
+                })
+            })
+            .collect();
+
+        // Give waiters time to attach to the leader's watch channel.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            waiter_loads.load(Ordering::SeqCst),
+            0,
+            "waiters must wait on the leader while it is active"
+        );
+
+        // Cancel the leader mid-flight; its Drop guard must remove the slot
+        // and wake waiters so one of them becomes the new leader.
+        leader_task.abort();
+        let _ = leader_task.await;
+
+        let mut misses = 0;
+        for waiter in waiters {
+            let (outcome, value, backend) = waiter.await.unwrap().unwrap();
+            assert_eq!(value, b"recovered");
+            assert_eq!(backend, "valkey");
+            if outcome == CacheOutcome::Miss {
+                misses += 1;
+            }
+        }
+        assert_eq!(
+            waiter_loads.load(Ordering::SeqCst),
+            1,
+            "waiters must coalesce onto the newly elected leader"
+        );
+        assert_eq!(misses, 1);
+        assert!(store.inflight.lock().unwrap().is_empty());
+
+        // Cancelling a lone leader for another key must not leak in `inflight`.
+        let lone_entered = Arc::new(tokio::sync::Notify::new());
+        let lone = {
+            let store = Arc::clone(&store);
+            let entered = Arc::clone(&lone_entered);
+            tokio::spawn(async move {
+                let load: CacheLoadFuture<'_> = Box::pin(async move {
+                    entered.notify_one();
+                    std::future::pending::<Result<Vec<u8>, P4Error>>().await
+                });
+                store.get_or_load("orphan-key".into(), ttl, load).await
+            })
+        };
+        lone_entered.notified().await;
+        lone.abort();
+        let _ = lone.await;
+        assert!(store.inflight.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn valkey_store_probe_guard_releases_on_cancellation() {
+        let (stub, port) = RespStub::spawn().await;
+        let store = Arc::new(ValkeyStore::try_connect(&stub.url(port)).await.unwrap());
+        let ttl = Duration::from_secs(30);
+
+        // Put the store into degraded mode with cooldown expired and a
+        // hanging server so the recovery probe stalls in `valkey_get`.
+        store.mark_degraded("simulated outage");
+        store.next_probe_ms.store(0, Ordering::Release);
+        stub.hang.store(true, Ordering::SeqCst);
+
+        let probe_task = {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                store
+                    .get_or_load("probe-key".into(), ttl, load_value(b"v1".to_vec()))
+                    .await
+            })
+        };
+
+        // Wait until the probing task has claimed `probing`.
+        let mut claimed = false;
+        for _ in 0..50 {
+            if store.probing.load(Ordering::Acquire) {
+                claimed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(claimed, "expected probing request to claim probe slot");
+
+        // Cancel the probing request mid-flight; ProbeGuard must release
+        // `probing` so the store is never permanently trapped in degraded mode.
+        probe_task.abort();
+        let _ = probe_task.await;
+        assert!(
+            !store.probing.load(Ordering::Acquire),
+            "cancelled probe must release probing flag"
+        );
+
+        // Once Valkey responds again, the next request probes and recovers.
+        stub.hang.store(false, Ordering::SeqCst);
+        let (outcome, value, backend) = store
+            .get_or_load("probe-key".into(), ttl, load_value(b"v2".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(value, b"v2");
+        assert_eq!(backend, "valkey");
+        assert!(!store.degraded());
+    }
+
+    #[tokio::test]
+    async fn valkey_store_set_respects_single_probe_gate() {
+        let (stub, port) = RespStub::spawn().await;
+        let store = Arc::new(ValkeyStore::try_connect(&stub.url(port)).await.unwrap());
+        let ttl = Duration::from_secs(30);
+
+        store.mark_degraded("simulated outage");
+        store.next_probe_ms.store(0, Ordering::Release);
+        stub.hang.store(true, Ordering::SeqCst);
+
+        // One request claims the single recovery probe while Valkey is hung.
+        let probe_task = {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                store
+                    .get_or_load("probe-key".into(), ttl, load_value(b"v1".to_vec()))
+                    .await
+            })
+        };
+        for _ in 0..50 {
+            if store.probing.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(store.probing.load(Ordering::Acquire));
+
+        // A concurrent `?refresh=true` write (`set`) must respect the active
+        // probe guard and fall back to moka immediately instead of stalling.
+        let start = Instant::now();
+        let backend = store.set("k".into(), b"fresh".to_vec(), ttl).await;
+        assert_eq!(backend, "moka");
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "set() must not bypass the single-probe gate"
+        );
+
+        probe_task.abort();
+        let _ = probe_task.await;
+        assert!(!store.probing.load(Ordering::Acquire));
     }
 
     #[tokio::test]
