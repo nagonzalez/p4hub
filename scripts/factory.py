@@ -19,9 +19,12 @@ import concurrent.futures
 import fcntl
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -39,6 +42,23 @@ MAX_RETRIES = int(os.environ.get("FACTORY_MAX_RETRIES", "2"))
 # a cloud engine (e.g. Antigravity `agy` + Gemini Neon). Empty = disabled.
 # Receives FACTORY_ISSUE_NUMBER, FACTORY_WORKTREE, FACTORY_PROMPT_FILE in env.
 ESCALATE_CMD = os.environ.get("FACTORY_ESCALATE_CMD", "").strip()
+
+# Quota-aware overflow bursting to Antigravity CLI (`agy`) when Basalt is at capacity
+AGY_BIN = os.environ.get(
+    "FACTORY_AGY_BIN",
+    shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy"),
+)
+BURST_ENABLED = os.environ.get("FACTORY_BURST_ENABLED", "true").strip().lower() not in (
+    "false",
+    "0",
+)
+BURST_CONCURRENCY = int(os.environ.get("FACTORY_BURST_CONCURRENCY", "2"))
+BURST_MODEL = os.environ.get("FACTORY_BURST_MODEL", "gemini-helium-medium")
+GEMINI_MIN_QUOTA_PCT = int(os.environ.get("FACTORY_GEMINI_MIN_QUOTA_PCT", "10"))
+GEMINI_COOLDOWN_SECONDS = int(os.environ.get("FACTORY_GEMINI_COOLDOWN_SECONDS", "1800"))
+GEMINI_COOLDOWN_FILE = Path(
+    os.environ.get("FACTORY_GEMINI_COOLDOWN_FILE", "/tmp/p4hub-gemini-cooldown.json")
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKTREES_DIR = REPO_ROOT.parent / f"{REPO_ROOT.name}-worktrees"
@@ -162,7 +182,7 @@ def build_prompt(issue: dict, retry_error: str | None = None) -> str:
 
     return (
         f"You are working on GitHub Issue #{issue['number']} in {REPO}.\n"
-        "Follow AGENTS.md strictly. Only edit files inside /workspace.\n"
+        "Follow AGENTS.md strictly. Only edit files inside the current repository directory.\n"
         "Do NOT run git commit or git push — the host orchestrator handles git & PR creation.\n\n"
         f"## Issue #{issue['number']}: {issue['title']}\n\n"
         f"{issue.get('body', '').strip()}"
@@ -240,6 +260,104 @@ def run_verification_gate(worktree: Path) -> tuple[bool, str]:
     return True, "All local verification checks passed."
 
 
+def parse_gemini_quota_pcts(usage_output: str) -> tuple[int | None, int | None]:
+    """Parse (five_hour_pct, weekly_pct) remaining for Gemini Models from `agy usage`."""
+    five_hr: int | None = None
+    weekly: int | None = None
+    for line in usage_output.splitlines():
+        if "Gemini Models" not in line:
+            continue
+        m = re.search(r"(\d+)%", line)
+        if not m:
+            continue
+        pct = int(m.group(1))
+        if "Five Hour" in line:
+            five_hr = pct
+        elif "Weekly" in line:
+            weekly = pct
+    return five_hr, weekly
+
+
+def record_gemini_cooldown(reason: str, seconds: int = GEMINI_COOLDOWN_SECONDS) -> None:
+    resume_at = time.time() + seconds
+    payload = {
+        "resume_at": resume_at,
+        "resume_at_iso": datetime.fromtimestamp(resume_at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "reason": reason[:300],
+    }
+    try:
+        GEMINI_COOLDOWN_FILE.write_text(json.dumps(payload, indent=2) + "\n")
+    except OSError:
+        pass
+
+
+def check_gemini_quota_available() -> tuple[bool, str]:
+    """Check whether Gemini burst via `agy` is allowed (not in cooldown & above quota floor)."""
+    if GEMINI_COOLDOWN_FILE.exists():
+        try:
+            data = json.loads(GEMINI_COOLDOWN_FILE.read_text())
+            resume_at = float(data.get("resume_at", 0))
+            if time.time() < resume_at:
+                return False, f"in cooldown until {data.get('resume_at_iso', '?')} ({data.get('reason', '')})"
+            GEMINI_COOLDOWN_FILE.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+
+    if not Path(AGY_BIN).exists():
+        return False, f"agy binary not found at {AGY_BIN}"
+
+    res = run([AGY_BIN, "usage"], check=False)
+    if res.returncode != 0:
+        return False, f"agy usage check failed: {(res.stderr or res.stdout).strip()[:200]}"
+
+    five_hr, weekly = parse_gemini_quota_pcts(res.stdout)
+    if five_hr is None and weekly is None:
+        return False, "could not parse Gemini quota from `agy usage`"
+
+    if five_hr is not None and five_hr <= GEMINI_MIN_QUOTA_PCT:
+        return False, f"Gemini 5h quota remaining {five_hr}% <= floor {GEMINI_MIN_QUOTA_PCT}%"
+    if weekly is not None and weekly <= GEMINI_MIN_QUOTA_PCT:
+        return False, f"Gemini weekly quota remaining {weekly}% <= floor {GEMINI_MIN_QUOTA_PCT}%"
+
+    return True, f"Gemini quota ok (5h={five_hr}%, weekly={weekly}%)"
+
+
+def is_quota_error(text: str) -> bool:
+    lowered = text.lower()
+    return any(
+        token in lowered
+        for token in ("quota", "rate limit", "429", "resource exhausted", "limit reached", "too many requests")
+    )
+
+
+def run_gemini_burst(issue: dict, worktree: Path, prompt: str) -> tuple[bool, str, bool]:
+    """Run an overflow issue on Gemini via `agy -p`. Returns (ok, output, quota_exhausted)."""
+    num = issue["number"]
+    log(f"[#{num}] Bursting to Antigravity ({BURST_MODEL})...")
+    res = run(
+        [
+            AGY_BIN,
+            "-p",
+            "--mode",
+            "auto",
+            "--sandbox",
+            "--model",
+            BURST_MODEL,
+            prompt,
+        ],
+        cwd=worktree,
+        check=False,
+    )
+    combined = f"{res.stdout or ''}\n{res.stderr or ''}".strip()
+    if res.returncode != 0:
+        if is_quota_error(combined):
+            record_gemini_cooldown(combined)
+            log(f"[#{num}] Gemini quota exhausted; entering cooldown and returning issue to ready queue.")
+            return False, combined, True
+        return False, (res.stderr or res.stdout or "agy exited non-zero").strip(), False
+    return True, (res.stdout or "").strip(), False
+
+
 def run_escalation(issue: dict, worktree: Path, prompt: str) -> tuple[bool, str]:
     """Hand an issue off to the configured cloud escalation command.
 
@@ -313,9 +431,31 @@ def process_issue(issue: dict) -> bool:
         last_summary = ""
         verified = False
         escalated = False
+        bursted = False
         prompt = build_prompt(issue)
 
-        if issue.get("escalate_only"):
+        if issue.get("worker_mode") == "gemini_burst":
+            for attempt in range(1, MAX_RETRIES + 1):
+                prompt = build_prompt(issue, retry_error=retry_error)
+                ok, summary, quota_hit = run_gemini_burst(issue, worktree, prompt)
+                if quota_hit:
+                    # Leave `ready` intact so Basalt picks it up once a local slot opens
+                    set_labels(num, remove=["in-progress"])
+                    return True
+                last_summary = summary
+                if not ok:
+                    retry_error = summary
+                    print(f"[#{num}] Gemini burst error: {retry_error[:300]}")
+                    continue
+                ok, gate_msg = run_verification_gate(worktree)
+                if ok:
+                    verified = True
+                    bursted = True
+                    print(f"[#{num}] Verification gate passed after Gemini burst.")
+                    break
+                retry_error = gate_msg
+                print(f"[#{num}] Verification gate failed after Gemini burst: {gate_msg}")
+        elif issue.get("escalate_only"):
             # tier:cloud with FACTORY_ESCALATE_CMD configured: skip local worker.
             ok, summary = run_escalation(issue, worktree, prompt)
             escalated = ok
@@ -418,11 +558,12 @@ def process_issue(issue: dict) -> bool:
         run(["git", "commit", "-m", commit_msg], cwd=worktree)
         run(["git", "push", "-u", "origin", branch], cwd=worktree)
 
-        engine_note = (
-            "Escalated to the cloud engine via `FACTORY_ESCALATE_CMD` after local retries were exhausted.\n\n"
-            if escalated
-            else f"Automated PR created by `scripts/factory.py` using `pi` + Basalt (`{BASALT_MODEL}`).\n\n"
-        )
+        if bursted:
+            engine_note = f"Overflow-bursted to Antigravity (`{BURST_MODEL}`) while Basalt was at capacity.\n\n"
+        elif escalated:
+            engine_note = "Escalated to the cloud engine via `FACTORY_ESCALATE_CMD` after local retries were exhausted.\n\n"
+        else:
+            engine_note = f"Automated PR created by `scripts/factory.py` using `pi` + Basalt (`{BASALT_MODEL}`).\n\n"
         pr_body = (
             f"Closes #{num}\n\n"
             f"{engine_note}"
@@ -546,9 +687,25 @@ def main() -> int:
                 print(f"  - #{i['number']}: {i['title']} (author: @{i['author']['login']})")
             return 0
 
-        batch = issues[:MAX_CONCURRENCY]
-        log(f"Dispatching {len(batch)} issue(s) with max concurrency {MAX_CONCURRENCY}...")
-        with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_CONCURRENCY) as pool:
+        local_batch = issues[:MAX_CONCURRENCY]
+        for i in local_batch:
+            i.setdefault("worker_mode", "basalt")
+
+        overflow = issues[MAX_CONCURRENCY:]
+        burst_batch: list[dict] = []
+        if overflow and BURST_ENABLED and BURST_CONCURRENCY > 0:
+            quota_ok, quota_msg = check_gemini_quota_available()
+            if quota_ok:
+                burst_batch = overflow[:BURST_CONCURRENCY]
+                for i in burst_batch:
+                    i["worker_mode"] = "gemini_burst"
+                log(f"Basalt at capacity ({len(local_batch)}/{MAX_CONCURRENCY}); bursting {len(burst_batch)} overflow issue(s) to {BURST_MODEL} ({quota_msg}).")
+            else:
+                log(f"Basalt at capacity; skipping Gemini burst for {len(overflow)} overflow issue(s): {quota_msg}")
+
+        batch = local_batch + burst_batch
+        log(f"Dispatching {len(batch)} issue(s) ({len(local_batch)} local Basalt, {len(burst_batch)} Gemini burst)...")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as pool:
             results = list(pool.map(process_issue, batch))
 
         return 0 if all(results) else 1
