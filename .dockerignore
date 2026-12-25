@@ -1,0 +1,13 @@
+# Version control
+.git
+
+# Build artifacts
+backend/target
+frontend/node_modules
+frontend/dist
+
+# Secrets and local environment files — never bake into an image
+.env*
+
+# Factory tooling (worker container, orchestrator) is not needed at runtime
+factory

@@ -1,0 +1,21 @@
+services:
+  p4hub:
+    build:
+      context: .
+    image: p4hub:latest
+    ports:
+      - "3001:3001"
+    environment:
+      # Provider: "mock" (default, no live Perforce server needed) or "cli"
+      # (official p4 CLI runner).
+      P4HUB_PROVIDER: ${P4HUB_PROVIDER:-mock}
+      # Perforce server address(es) — used when P4HUB_PROVIDER=cli.
+      # Multiple commit/edge ports can be supplied comma-separated, e.g. "1666:root,1667:edge"
+      P4PORT: ${P4PORT:-}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:3001/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

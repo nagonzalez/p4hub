@@ -14,6 +14,20 @@ The initial milestone (v0.1) focuses on visibility and a solid foundation:
 - **Official `p4` CLI integration** — structured `-ztag` / `-G` output parsed behind a clean client interface, paired with a mock provider for fast local and CI testing.
 - **API & MCP surface** — every capability exposed via REST/RPC API and MCP, ready for automation and agent workflows from day one.
 
+## Self-Hosted Deployment
+
+`p4hub` ships a production-ready multi-stage `Dockerfile` (React frontend build, Rust release backend, slim Debian runtime) plus a `docker-compose.yml` for quick deployment:
+
+```bash
+docker compose up -d --build
+```
+
+The service listens on [http://localhost:3001](http://localhost:3001) and includes a Docker healthcheck against `/api/v1/health`. By default it runs with `P4HUB_PROVIDER=mock` (no live Perforce server required). To talk to real Helix Core servers, set the environment before starting (e.g. in a `.env` file next to `docker-compose.yml`):
+
+```bash
+P4HUB_PROVIDER=cli P4PORT=1666:root docker compose up -d --build
+```
+
 ## Development & Software Factory
 
 `p4hub` is built with a lightweight "software factory": well-scoped GitHub Issues are implemented by autonomous coding agents, verified, and proposed as pull requests.
