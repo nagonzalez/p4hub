@@ -1193,12 +1193,28 @@ REVIEW_JSON_SCHEMA = json.dumps(
 
 
 def parse_review_json(text: str) -> dict | None:
-    """Robustly extract the reviewer's JSON verdict from raw JSON or fenced blocks."""
+    """Robustly extract the reviewer's JSON verdict from agy JSON envelopes or raw/fenced JSON."""
+    stripped = text.strip()
+    # Unwrap `agy --output-format json` envelope if present
+    try:
+        envelope = json.loads(stripped)
+        if isinstance(envelope, dict):
+            if str(envelope.get("verdict", "")).upper() in ("APPROVE", "REQUEST_CHANGES"):
+                return envelope
+            if isinstance(envelope.get("response"), dict):
+                resp = envelope["response"]
+                if str(resp.get("verdict", "")).upper() in ("APPROVE", "REQUEST_CHANGES"):
+                    return resp
+            if isinstance(envelope.get("response"), str) and envelope["response"].strip():
+                stripped = envelope["response"].strip()
+    except ValueError:
+        pass
+
     candidates: list[str] = []
     # Check fenced code blocks from last to first (in case prose includes earlier code snippets)
-    for match in reversed(list(re.finditer(r"```(?:json)?\s*(.*?)```", text, re.DOTALL))):
+    for match in reversed(list(re.finditer(r"```(?:json)?\s*(.*?)```", stripped, re.DOTALL))):
         candidates.append(match.group(1).strip())
-    candidates.append(text.strip())
+    candidates.append(stripped)
 
     decoder = json.JSONDecoder()
     for candidate in candidates:
@@ -1243,6 +1259,8 @@ def run_gemini_pr_review(prompt: str) -> tuple[int, str, bool]:
                 "--sandbox",
                 "--model",
                 REVIEW_MODEL,
+                "--output-format",
+                "json",
                 "--json-schema",
                 REVIEW_JSON_SCHEMA,
                 "-p",
