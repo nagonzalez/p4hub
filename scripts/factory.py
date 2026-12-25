@@ -83,6 +83,17 @@ BASALT_HEALTH_TIMEOUT_SECONDS = float(
     os.environ.get("FACTORY_BASALT_HEALTH_TIMEOUT", "5")
 )
 BURST_MODEL = os.environ.get("FACTORY_BURST_MODEL", "gemini-helium-medium")
+
+
+def burst_fallback_enabled() -> tuple[bool, str]:
+    """Shared gate for Gemini burst dispatch: bursting is enabled only when
+    FACTORY_BURST_ENABLED is true AND FACTORY_BURST_CONCURRENCY > 0.
+    Used consistently by main(), recover_failed_prs(), and apply_review_fixes()."""
+    if not BURST_ENABLED:
+        return False, "FACTORY_BURST_ENABLED=false"
+    if BURST_CONCURRENCY <= 0:
+        return False, "FACTORY_BURST_CONCURRENCY <= 0"
+    return True, "burst enabled"
 GEMINI_MIN_QUOTA_PCT = int(os.environ.get("FACTORY_GEMINI_MIN_QUOTA_PCT", "10"))
 GEMINI_COOLDOWN_SECONDS = int(os.environ.get("FACTORY_GEMINI_COOLDOWN_SECONDS", "1800"))
 GEMINI_COOLDOWN_FILE = Path(
@@ -986,10 +997,11 @@ def recover_failed_prs() -> bool:
         basalt_ok, basalt_msg = check_basalt_available()
         gemini_fallback = False
         if not basalt_ok:
-            if not BURST_ENABLED:
+            burst_ok, burst_msg = burst_fallback_enabled()
+            if not burst_ok:
                 log(
                     f"[PR #{num}] Basalt unavailable ({basalt_msg}); skipping CI recovery "
-                    "(FACTORY_BURST_ENABLED=false) until Basalt is back online."
+                    f"({burst_msg}) until Basalt is back online."
                 )
                 continue
             quota_ok, quota_msg = check_gemini_quota_available()
@@ -1483,6 +1495,35 @@ def apply_review_fixes(pr: dict, issue: dict | None, verdict: dict, rounds: int)
     """
     num = pr["number"]
     branch = pr.get("headRefName", "")
+
+    # Basalt health gate: checked up front (before any network git fetch or
+    # worktree churn) so a deferred tick does no work at all. When the local
+    # inference server is offline, fall back to a Gemini burst for fix commits
+    # (if enabled and quota is available); otherwise skip cleanly.
+    use_gemini = False
+    basalt_ok, basalt_msg = check_basalt_available()
+    if not basalt_ok:
+        burst_ok, burst_msg = burst_fallback_enabled()
+        if not burst_ok:
+            log(
+                f"[PR #{num}] Basalt unavailable ({basalt_msg}); skipping review fixes "
+                f"({burst_msg}) until Basalt is back online."
+            )
+            return "skipped"
+        quota_ok, quota_msg = check_gemini_quota_available()
+        if not quota_ok:
+            log(
+                f"[PR #{num}] Basalt unavailable ({basalt_msg}) and Gemini burst "
+                f"unavailable ({quota_msg}); skipping review fixes until Basalt "
+                "or quota is available."
+            )
+            return "skipped"
+        use_gemini = True
+        log(
+            f"[PR #{num}] Basalt unavailable ({basalt_msg}); falling back to "
+            f"Gemini burst ({BURST_MODEL}) for review fixes."
+        )
+
     worktree = WORKTREES_DIR / f"pr-review-{num}"
     WORKTREES_DIR.mkdir(parents=True, exist_ok=True)
     try:
@@ -1496,35 +1537,7 @@ def apply_review_fixes(pr: dict, issue: dict | None, verdict: dict, rounds: int)
 
         prompt = build_review_fix_prompt(pr, issue, verdict, rounds)
 
-        # Basalt health: when the local inference server is offline, fall back
-        # to a Gemini burst for fix commits (if enabled and quota is available);
-        # otherwise skip cleanly until Basalt or quota is available again.
-        basalt_ok, basalt_msg = check_basalt_available()
-        if basalt_ok:
-            log(f"[PR #{num}] Running local pi worker ({BASALT_MODEL}) on review findings...")
-            rc, output = run_pi_worker(prompt, worktree, f"p4hub-worker-pr-{num}-review{rounds}")
-            if rc != 0:
-                log(f"[PR #{num}] Review-fix worker error: {output[:300]}")
-                return "failed"
-        elif not BURST_ENABLED:
-            log(
-                f"[PR #{num}] Basalt unavailable ({basalt_msg}); skipping review fixes "
-                "(FACTORY_BURST_ENABLED=false) until Basalt is back online."
-            )
-            return "skipped"
-        else:
-            quota_ok, quota_msg = check_gemini_quota_available()
-            if not quota_ok:
-                log(
-                    f"[PR #{num}] Basalt unavailable ({basalt_msg}) and Gemini burst "
-                    f"unavailable ({quota_msg}); skipping review fixes until Basalt "
-                    "or quota is available."
-                )
-                return "skipped"
-            log(
-                f"[PR #{num}] Basalt unavailable ({basalt_msg}); falling back to "
-                f"Gemini burst ({BURST_MODEL}) for review fixes."
-            )
+        if use_gemini:
             ok, output, quota_hit = run_gemini_burst({"number": num}, worktree, prompt)
             if quota_hit:
                 log(
@@ -1534,6 +1547,12 @@ def apply_review_fixes(pr: dict, issue: dict | None, verdict: dict, rounds: int)
                 return "skipped"
             if not ok:
                 log(f"[PR #{num}] Gemini burst review-fix error: {output[:300]}")
+                return "failed"
+        else:
+            log(f"[PR #{num}] Running local pi worker ({BASALT_MODEL}) on review findings...")
+            rc, output = run_pi_worker(prompt, worktree, f"p4hub-worker-pr-{num}-review{rounds}")
+            if rc != 0:
+                log(f"[PR #{num}] Review-fix worker error: {output[:300]}")
                 return "failed"
 
         ok, gate_msg = run_verification_gate(worktree)
@@ -1570,6 +1589,8 @@ def review_single_pr(pr: dict, state: dict) -> bool:
     url = pr.get("url", "")
     key = str(num)
     entry = state.setdefault(key, {})
+    # A fresh review run (new head SHA) supersedes any deferred fix verdict.
+    entry.pop("pending_fix_verdict", None)
     log(f"[PR #{num}] Reviewing head {head[:12]} with isolated {REVIEW_MODEL} reviewer...")
 
     issue = fetch_linked_issue(pr)
@@ -1648,8 +1669,6 @@ def review_single_pr(pr: dict, state: dict) -> bool:
         return False
 
     rounds = int(entry.get("rounds", 0)) + 1
-    prev_rounds = rounds - 1
-    prev_last_reviewed_sha = entry.get("last_reviewed_sha", "")
     entry["rounds"] = rounds
     entry["last_reviewed_sha"] = head
     save_pr_review_state(state)
@@ -1693,16 +1712,54 @@ def review_single_pr(pr: dict, state: dict) -> bool:
 
     log(f"[PR #{num}] REQUEST_CHANGES (round {rounds}/{MAX_REVIEW_ROUNDS}); dispatching fix worker.")
     fix_status = apply_review_fixes(pr, issue, verdict, rounds)
-    if fix_status == "skipped":
-        # No commit was pushed and head_sha did not change: roll the review
-        # round back so the PR cleanly retries on a later tick once Basalt
-        # recovers or Gemini quota replenishes.
-        entry["rounds"] = prev_rounds
-        entry["last_reviewed_sha"] = prev_last_reviewed_sha
+    if fix_status == "applied":
         save_pr_review_state(state)
-        log(f"[PR #{num}] Review fix deferred; round {rounds} rolled back for a clean retry later.")
         return True
-    return fix_status == "applied"
+    if fix_status == "skipped":
+        # The Neon review already ran and posted its verdict for this head
+        # SHA, so keep last_reviewed_sha/rounds as-is (rolling them back
+        # would re-trigger a full Neon review — and duplicate reviews — on
+        # every tick while Basalt is offline). Persist the deferred verdict
+        # so a later tick can retry apply_review_fixes() directly without
+        # re-running the reviewer.
+        entry["pending_fix_verdict"] = verdict
+        save_pr_review_state(state)
+        log(
+            f"[PR #{num}] Review fix deferred; verdict saved for a direct fix-only "
+            "retry on a later tick (no re-review of this SHA)."
+        )
+        return False
+    save_pr_review_state(state)
+    return False
+
+
+def retry_deferred_review_fix(pr: dict, state: dict) -> bool:
+    """Retry a review fix that was deferred on an earlier tick (Basalt offline
+    and Gemini fallback unavailable) using the verdict persisted in the review
+    state file. The Neon review for this head SHA already ran and posted its
+    verdict, so we must NOT re-run the reviewer here - only the fix worker."""
+    num = pr["number"]
+    entry = state.setdefault(str(num), {})
+    verdict = entry.get("pending_fix_verdict") or {}
+    rounds = int(entry.get("rounds", 1))
+    issue = fetch_linked_issue(pr)
+    log(
+        f"[PR #{num}] Retrying deferred review fix (round {rounds}/{MAX_REVIEW_ROUNDS}) "
+        "with saved verdict; no re-review of this SHA."
+    )
+    fix_status = apply_review_fixes(pr, issue, verdict, rounds)
+    if fix_status == "applied":
+        entry.pop("pending_fix_verdict", None)
+        save_pr_review_state(state)
+        log(f"[PR #{num}] Deferred review fix applied on retry.")
+        return True
+    if fix_status == "failed":
+        entry.pop("pending_fix_verdict", None)
+        save_pr_review_state(state)
+        return False
+    # Still "skipped": Basalt/quota unavailable; keep the verdict and retry
+    # cleanly on a later tick.
+    return True
 
 
 def review_open_prs() -> bool:
@@ -1722,6 +1779,7 @@ def review_open_prs() -> bool:
 
     state = load_pr_review_state()
     candidates: list[dict] = []
+    deferred: list[tuple[dict, dict]] = []
     for pr in prs:
         num = pr["number"]
         head = pr.get("headRefOid") or ""
@@ -1730,11 +1788,24 @@ def review_open_prs() -> bool:
             continue
         entry = state.get(str(num)) or {}
         if head and head == entry.get("last_reviewed_sha"):
-            log(f"[PR #{num}] Head {head[:12]} already reviewed; skipping.")
+            if entry.get("pending_fix_verdict"):
+                # Head SHA unchanged since the (already-posted) review verdict:
+                # retry only the deferred fix, never re-run the Neon reviewer.
+                deferred.append((pr, entry))
+            else:
+                log(f"[PR #{num}] Head {head[:12]} already reviewed; skipping.")
             continue
         candidates.append(pr)
 
+    all_ok = True
+    for pr, _entry in deferred:
+        if not retry_deferred_review_fix(pr, state):
+            all_ok = False
+        save_pr_review_state(state)
+
     if not candidates:
+        if deferred:
+            return all_ok
         log(f"PR review: no open factory PR(s) awaiting review ({len(prs)} total).")
         return True
 
@@ -1744,9 +1815,8 @@ def review_open_prs() -> bool:
             f"PR review: pausing for {len(candidates)} PR(s) — {quota_msg}. "
             "PRs stay open without auto-merge until Gemini quota replenishes."
         )
-        return True
+        return all_ok
 
-    all_ok = True
     for pr in candidates:
         if not review_single_pr(pr, state):
             all_ok = False
@@ -1864,12 +1934,12 @@ def main() -> int:
         overflow = issues[local_capacity:]
         burst_batch: list[dict] = []
         if overflow:
-            if not BURST_ENABLED or BURST_CONCURRENCY <= 0:
+            burst_ok, burst_msg = burst_fallback_enabled()
+            if not burst_ok:
                 if local_capacity == 0:
                     log(
-                        "Gemini burst is disabled (FACTORY_BURST_ENABLED / "
-                        "FACTORY_BURST_CONCURRENCY); leaving issue(s) ready until "
-                        "Basalt recovers."
+                        f"Gemini burst is disabled ({burst_msg}); leaving issue(s) "
+                        "ready until Basalt recovers."
                     )
             else:
                 quota_ok, quota_msg = check_gemini_quota_available()
