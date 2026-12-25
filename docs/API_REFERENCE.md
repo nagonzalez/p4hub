@@ -1,0 +1,341 @@
+# p4hub REST API Reference
+
+This document describes the REST API endpoints exposed by the `p4hub` backend
+(`backend/src/api.rs`, routed in `backend/src/main.rs`). All endpoints are
+versioned under `/api/v1` and return JSON. The same data is also available via
+the JSON-RPC 2.0 MCP surface at `POST /mcp` (see `backend/src/mcp.rs`).
+
+- **Base path:** `/api/v1`
+- **Content type:** `application/json`
+- **Serialization:** response fields are `camelCase`
+- **Authentication:** none in v0.1 (self-hosted; place behind your LAN/VPC controls)
+
+## Error responses
+
+When the underlying Perforce provider fails, endpoints respond with
+`502 Bad Gateway` and the error description as the response body:
+
+```
+HTTP/1.1 502 Bad Gateway
+Content-Type: text/plain
+
+p4 CLI execution failed: p4 -ztag info exited with code 1
+```
+
+---
+
+## `GET /api/v1/health`
+
+Returns the service health, application version, and the active `P4Client`
+provider (`mock` or the official `p4` CLI runner).
+
+**Query parameters:** none
+
+**Example request**
+
+```bash
+curl http://localhost:8080/api/v1/health
+```
+
+**Example response** — `200 OK`
+
+```json
+{
+  "status": "ok",
+  "version": "0.1.0",
+  "provider": "mock"
+}
+```
+
+| Field      | Type   | Description                                        |
+|------------|--------|----------------------------------------------------|
+| `status`   | string | Service status; always `"ok"` when reachable.      |
+| `version`  | string | p4hub version (from `Cargo.toml`).                 |
+| `provider` | string | Active `P4Client` implementation: `"mock"` or `"cli"`. |
+
+---
+
+## `GET /api/v1/topology`
+
+Returns a full topology snapshot: an aggregate summary, a flat list of all
+servers, and servers grouped under each commit server (supporting
+multi-commit environments).
+
+**Query parameters:** none
+
+**Example request**
+
+```bash
+curl http://localhost:8080/api/v1/topology
+```
+
+**Example response** — `200 OK` (abbreviated; `servers` and `groups` truncated for readability)
+
+```json
+{
+  "provider": "mock",
+  "summary": {
+    "totalServers": 8,
+    "commitServerCount": 2,
+    "healthyServers": 7,
+    "degradedServers": 1,
+    "offlineServers": 0,
+    "totalActiveUsers": 1427,
+    "totalActiveCommands": 252,
+    "maxReplicationLagMs": 2450
+  },
+  "servers": [
+    {
+      "id": "commit-us-west",
+      "name": "p4-commit-01",
+      "role": "commit-server",
+      "region": "us-west-2",
+      "address": "ssl:p4-commit-01.internal:1666",
+      "version": "P4D/LINUX26X86_64/2025.2/2714820",
+      "status": "healthy",
+      "parentId": null,
+      "replicationLagMs": 0,
+      "activeUsers": 412,
+      "activeCommands": 38,
+      "uptimeSeconds": 4838400,
+      "cpuPercent": 42.5,
+      "memoryPercent": 61.2
+    },
+    {
+      "id": "edge-eu-central",
+      "name": "p4-edge-fra-01",
+      "role": "edge-server",
+      "region": "eu-central-1",
+      "address": "ssl:p4-edge-fra-01.internal:1666",
+      "version": "P4D/LINUX26X86_64/2025.2/2714820",
+      "status": "degraded",
+      "parentId": "commit-us-west",
+      "replicationLagMs": 2450,
+      "activeUsers": 194,
+      "activeCommands": 47,
+      "uptimeSeconds": 1900800,
+      "cpuPercent": 84.3,
+      "memoryPercent": 78.6
+    }
+  ],
+  "groups": [
+    {
+      "commitServer": {
+        "id": "commit-us-west",
+        "name": "p4-commit-01",
+        "role": "commit-server",
+        "region": "us-west-2",
+        "address": "ssl:p4-commit-01.internal:1666",
+        "version": "P4D/LINUX26X86_64/2025.2/2714820",
+        "status": "healthy",
+        "parentId": null,
+        "replicationLagMs": 0,
+        "activeUsers": 412,
+        "activeCommands": 38,
+        "uptimeSeconds": 4838400,
+        "cpuPercent": 42.5,
+        "memoryPercent": 61.2
+      },
+      "members": [
+        {
+          "id": "edge-us-east",
+          "name": "p4-edge-iad-01",
+          "role": "edge-server",
+          "region": "us-east-1",
+          "address": "ssl:p4-edge-iad-01.internal:1666",
+          "version": "P4D/LINUX26X86_64/2025.2/2714820",
+          "status": "healthy",
+          "parentId": "commit-us-west",
+          "replicationLagMs": 85,
+          "activeUsers": 289,
+          "activeCommands": 24,
+          "uptimeSeconds": 3110400,
+          "cpuPercent": 31.8,
+          "memoryPercent": 54.0
+        }
+      ],
+      "memberCount": 4
+    }
+  ]
+}
+```
+
+### Field reference
+
+`summary` (`TopologySummary`):
+
+| Field                  | Type   | Description                                        |
+|------------------------|--------|----------------------------------------------------|
+| `totalServers`         | number | Total server count across all roles.               |
+| `commitServerCount`    | number | Number of commit servers.                          |
+| `healthyServers`       | number | Servers with status `"healthy"`.                   |
+| `degradedServers`      | number | Servers with status `"degraded"`.                  |
+| `offlineServers`       | number | Servers with status `"offline"`.                   |
+| `totalActiveUsers`     | number | Sum of active users across all servers.            |
+| `totalActiveCommands`  | number | Sum of active commands across all servers.         |
+| `maxReplicationLagMs`  | number | Highest replication lag (ms) observed.             |
+
+`servers[]` / `groups[].members[]` / `groups[].commitServer` (`ServerNode`):
+
+| Field              | Type            | Description                                              |
+|--------------------|-----------------|----------------------------------------------------------|
+| `id`               | string          | Stable server identifier.                                |
+| `name`             | string          | Server hostname or display name.                         |
+| `role`             | string          | One of `commit-server`, `edge-server`, `forwarding-replica`, `build-replica`. |
+| `region`           | string          | Cloud/site region.                                       |
+| `address`          | string          | Address clients use to reach the server.                 |
+| `version`          | string          | Helix Core version string from `p4 info`.                |
+| `status`           | string          | One of `healthy`, `degraded`, `offline`.                 |
+| `parentId`         | string \| null  | Parent server `id` in the replication tree; `null` for commit servers. |
+| `replicationLagMs` | number          | Replication lag from the parent, in milliseconds.        |
+| `activeUsers`      | number          | Currently connected users.                               |
+| `activeCommands`   | number          | Currently executing commands.                            |
+| `uptimeSeconds`    | number          | Server uptime in seconds.                                |
+| `cpuPercent`       | number          | CPU utilization percentage.                              |
+| `memoryPercent`    | number          | Memory utilization percentage.                           |
+
+`groups[]` (`CommitServerGroup`):
+
+| Field           | Type   | Description                                                        |
+|-----------------|--------|--------------------------------------------------------------------|
+| `commitServer`  | object | The commit server rooting this group.                              |
+| `members`       | array  | Servers whose parent chain resolves to this commit server.         |
+| `memberCount`   | number | Number of `members`.                                               |
+
+> Servers with unresolvable parent chains (cycles or dangling parents) remain
+> in `servers` but are omitted from `groups`.
+
+---
+
+## `GET /api/v1/depots`
+
+Lists all depots visible to the configured `P4Client`.
+
+**Query parameters:** none
+
+**Example request**
+
+```bash
+curl http://localhost:8080/api/v1/depots
+```
+
+**Example response** — `200 OK`
+
+```json
+[
+  {
+    "name": "//game",
+    "depotType": "stream",
+    "map": "//game/...",
+    "description": "Core game source, content, and build configuration.",
+    "streamDepth": 2
+  },
+  {
+    "name": "//engine",
+    "depotType": "stream",
+    "map": "//engine/...",
+    "description": "Proprietary engine, runtime, and platform libraries.",
+    "streamDepth": 1
+  },
+  {
+    "name": "//spec",
+    "depotType": "spec",
+    "map": "//spec/...",
+    "description": "Type tables, forms, and shared spec definitions.",
+    "streamDepth": null
+  }
+]
+```
+
+`Depot` fields:
+
+| Field         | Type            | Description                                          |
+|---------------|-----------------|------------------------------------------------------|
+| `name`        | string          | Depot name (e.g. `"//game"`).                        |
+| `depotType`   | string          | Depot type, e.g. `"stream"`, `"spec"`, `"local"`, `"union"`. |
+| `map`         | string          | Depot mapping.                                       |
+| `description` | string          | Depot description (may be empty).                    |
+| `streamDepth` | number \| null  | Maximum stream depth; only present for stream-type depots, otherwise `null`. |
+
+---
+
+## `GET /api/v1/streams`
+
+Lists streams, optionally filtered by depot.
+
+**Query parameters**
+
+| Parameter | Type   | Required | Description                                                                 |
+|-----------|--------|----------|-----------------------------------------------------------------------------|
+| `depot`   | string | no       | Depot filter. Accepts `game`, `//game`, or `//game/`; all forms are normalized to the bare depot name (`game`). Omit to list all streams. |
+
+**Example request** — all streams
+
+```bash
+curl http://localhost:8080/api/v1/streams
+```
+
+**Example request** — filtered to the `game` depot
+
+```bash
+curl "http://localhost:8080/api/v1/streams?depot=game"
+```
+
+**Example response** — `200 OK` for `?depot=game`
+
+```json
+[
+  {
+    "stream": "//game/main",
+    "name": "main",
+    "depot": "game",
+    "streamType": "mainline",
+    "parent": null,
+    "owner": "gamedevs",
+    "description": "Mainline game stream; always shippable."
+  },
+  {
+    "stream": "//game/dev",
+    "name": "dev",
+    "depot": "game",
+    "streamType": "development",
+    "parent": "//game/main",
+    "owner": "gamedevs",
+    "description": "Integration stream for day-to-day game development."
+  },
+  {
+    "stream": "//game/rel/r2025.2",
+    "name": "rel/r2025.2",
+    "depot": "game",
+    "streamType": "release",
+    "parent": "//game/dev",
+    "owner": "release-eng",
+    "description": "Release branch for the 2025.2 shipping milestone."
+  }
+]
+```
+
+`Stream` fields:
+
+| Field         | Type            | Description                                              |
+|---------------|-----------------|----------------------------------------------------------|
+| `stream`      | string          | Full stream spec path (e.g. `"//game/dev"`).              |
+| `name`        | string          | Stream name relative to the depot.                        |
+| `depot`       | string          | Bare depot name (e.g. `"game"`).                          |
+| `streamType`  | string          | One of `mainline`, `development`, `release`, or a virtual branch type. |
+| `parent`      | string \| null  | Parent stream spec; `null` for mainline streams.          |
+| `owner`       | string          | Stream owner user or group.                               |
+| `description` | string          | Stream description (may be empty).                        |
+
+An unknown `depot` filter returns an empty array (`200 OK`, `[]`), not an error.
+
+---
+
+## Endpoint summary
+
+| Method | Path                 | Description                                  |
+|--------|----------------------|----------------------------------------------|
+| GET    | `/api/v1/health`     | Service health, version, and active provider. |
+| GET    | `/api/v1/topology`   | Server topology snapshot with summary and commit-server groups. |
+| GET    | `/api/v1/depots`     | All depots.                                  |
+| GET    | `/api/v1/streams`    | Streams, optionally filtered by `?depot=`.   |
