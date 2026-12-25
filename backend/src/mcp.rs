@@ -181,26 +181,41 @@ pub async fn handle_mcp(
                 }
                 "p4_list_changes" => {
                     let args = req.params.get("arguments");
-                    let depot = args
-                        .and_then(|args| args.get("depot"))
-                        .and_then(Value::as_str);
+                    // Enforce the advertised `"type": "string"` schema: a
+                    // non-string `depot` must be rejected instead of silently
+                    // coerced to `None` (which would skip the depot filter).
+                    let depot = match args.and_then(|args| args.get("depot")) {
+                        None => None,
+                        Some(value) => match value.as_str() {
+                            Some(depot) => Some(depot),
+                            None => {
+                                return Json(JsonRpcResponse::err(
+                                    id,
+                                    -32602,
+                                    "Invalid params: 'depot' must be a string",
+                                ))
+                            }
+                        },
+                    };
                     // Enforce the advertised `minimum: 1` schema and reject
                     // non-integer values instead of silently defaulting: `p4
-                    // changes -m` requires a positive integer.
+                    // changes -m` requires a positive integer. Clamp on `u64`
+                    // first so oversized values are capped identically on 32
+                    // and 64-bit targets.
                     let limit = match args.and_then(|args| args.get("limit")) {
                         None => DEFAULT_CHANGES_LIMIT,
-                        Some(value) => {
-                            match value.as_u64().and_then(|limit| usize::try_from(limit).ok()) {
-                                Some(limit) if limit >= 1 => limit.min(MAX_CHANGES_LIMIT),
-                                _ => {
-                                    return Json(JsonRpcResponse::err(
-                                        id,
-                                        -32602,
-                                        "Invalid params: 'limit' must be an integer >= 1",
-                                    ))
-                                }
+                        Some(value) => match value.as_u64() {
+                            Some(limit) if limit >= 1 => {
+                                limit.min(MAX_CHANGES_LIMIT as u64) as usize
                             }
-                        }
+                            _ => {
+                                return Json(JsonRpcResponse::err(
+                                    id,
+                                    -32602,
+                                    "Invalid params: 'limit' must be an integer >= 1",
+                                ))
+                            }
+                        },
                     };
                     match state.p4.list_changes(limit, depot).await {
                         Ok(changes) => {

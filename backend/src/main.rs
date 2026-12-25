@@ -493,4 +493,41 @@ mod tests {
             assert!(body_json["result"].is_null());
         }
     }
+
+    #[tokio::test]
+    async fn mcp_p4_list_changes_tool_validates_depot() {
+        // Invalid depot names (e.g. containing `#` spec syntax) and non-string
+        // `depot` values must fail with -32602 instead of silently passing.
+        for depot in [
+            json!("game#have"),
+            json!(123),
+            json!(true),
+            json!(["game"]),
+            json!(null),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "p4_list_changes",
+                            "arguments": { "depot": depot }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            let body_json: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body_json["error"]["code"], -32602, "depot {depot:?}");
+            assert!(body_json["result"].is_null());
+        }
+    }
 }
