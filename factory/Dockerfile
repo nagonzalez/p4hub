@@ -25,6 +25,11 @@ RUN corepack enable && npm install -g @earendil-works/pi-coding-agent
 RUN mkdir -p /root/.pi/agent
 COPY models.json /root/.pi/agent/models.json
 
+# Entrypoint: applies runtime BASALT_OPENAI_BASE_URL override to models.json,
+# then execs the pi worker with the container's original arguments.
+COPY entrypoint.sh /usr/local/bin/p4hub-worker-entrypoint.sh
+RUN chmod +x /usr/local/bin/p4hub-worker-entrypoint.sh
+
 WORKDIR /workspace
 
-ENTRYPOINT ["pi"]
+ENTRYPOINT ["/usr/local/bin/p4hub-worker-entrypoint.sh"]
