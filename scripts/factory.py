@@ -19,6 +19,13 @@ REQUEST_CHANGES is sent back to the local `pi` (qwen4) worker to fix, capped
 via FACTORY_MAX_REVIEW_ROUNDS and tracked in FACTORY_REVIEW_STATE_FILE. Set
 FACTORY_REVIEW_ENABLED=false to keep the old immediate auto-merge behavior.
 
+Resilience: every tick probes BASALT_OPENAI_BASE_URL/models
+(check_basalt_available(), timeout via FACTORY_BASALT_HEALTH_TIMEOUT). When
+Basalt is offline the orchestrator switches to burst-only mode — all queued
+ready issues (plus CI recovery and review fix commits) run on Antigravity
+Gemini while quota remains above the safety floor — and resumes normal
+Basalt-first routing automatically once Basalt answers HTTP 200 again.
+
 Usage:
   varlock run -- python3 scripts/factory.py --dry-run
   varlock run -- python3 scripts/factory.py --issue 3
@@ -38,6 +45,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -67,6 +76,11 @@ BURST_ENABLED = os.environ.get("FACTORY_BURST_ENABLED", "true").strip().lower() 
     "0",
 )
 BURST_CONCURRENCY = int(os.environ.get("FACTORY_BURST_CONCURRENCY", "2"))
+# Basalt health probe timeout for burst-only failover when the local
+# inference server (BASALT_OPENAI_BASE_URL) is offline.
+BASALT_HEALTH_TIMEOUT_SECONDS = float(
+    os.environ.get("FACTORY_BASALT_HEALTH_TIMEOUT", "5")
+)
 BURST_MODEL = os.environ.get("FACTORY_BURST_MODEL", "gemini-helium-medium")
 GEMINI_MIN_QUOTA_PCT = int(os.environ.get("FACTORY_GEMINI_MIN_QUOTA_PCT", "10"))
 GEMINI_COOLDOWN_SECONDS = int(os.environ.get("FACTORY_GEMINI_COOLDOWN_SECONDS", "1800"))
@@ -367,6 +381,36 @@ def check_gemini_quota_available() -> tuple[bool, str]:
         return False, f"Gemini weekly quota remaining {weekly}% <= floor {GEMINI_MIN_QUOTA_PCT}%"
 
     return True, f"Gemini quota ok (5h={five_hr}%, weekly={weekly}%)"
+
+
+def check_basalt_available() -> tuple[bool, str]:
+    """Probe `{BASALT_OPENAI_BASE_URL}/models` with a short timeout.
+
+    Returns (True, "ok") on HTTP 200; (False, reason) on connection error,
+    DNS failure, timeout, or any non-200 status. Used to decide whether the
+    factory runs Basalt-first routing or burst-only Gemini mode.
+    """
+    base_url = os.environ.get("BASALT_OPENAI_BASE_URL", "").strip()
+    if not base_url:
+        return False, "BASALT_OPENAI_BASE_URL is not set"
+    url = f"{base_url.rstrip('/')}/models"
+    headers: dict[str, str] = {}
+    api_key = os.environ.get("BASALT_API_KEY", "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=BASALT_HEALTH_TIMEOUT_SECONDS) as resp:
+            status = getattr(resp, "status", resp.getcode())
+            if status == 200:
+                return True, "ok"
+            return False, f"HTTP {status} from {url}"
+    except urllib.error.HTTPError as exc:
+        return False, f"HTTP {exc.code} from {url}"
+    except urllib.error.URLError as exc:
+        return False, f"connection error: {exc.reason}"
+    except (TimeoutError, OSError) as exc:
+        return False, f"probe failed: {exc}"
 
 
 def is_quota_error(text: str) -> bool:
@@ -930,6 +974,33 @@ def recover_failed_prs() -> bool:
             touched = True
             continue
 
+        # Basalt health gate: when the local inference server is offline,
+        # fix commits fall back to a Gemini burst (if enabled and quota is
+        # available); otherwise skip this PR cleanly without burning an
+        # attempt, until Basalt or quota comes back.
+        basalt_ok, basalt_msg = check_basalt_available()
+        gemini_fallback = False
+        if not basalt_ok:
+            if not BURST_ENABLED:
+                log(
+                    f"[PR #{num}] Basalt unavailable ({basalt_msg}); skipping CI recovery "
+                    "(FACTORY_BURST_ENABLED=false) until Basalt is back online."
+                )
+                continue
+            quota_ok, quota_msg = check_gemini_quota_available()
+            if not quota_ok:
+                log(
+                    f"[PR #{num}] Basalt unavailable ({basalt_msg}) and Gemini burst "
+                    f"unavailable ({quota_msg}); skipping CI recovery until Basalt or "
+                    "quota is available."
+                )
+                continue
+            gemini_fallback = True
+            log(
+                f"[PR #{num}] Basalt unavailable ({basalt_msg}); falling back to Gemini "
+                f"burst ({BURST_MODEL}) for the CI recovery fix commit."
+            )
+
         log(f"[PR #{num}] CI failure detected on {branch}; attempting recovery "
             f"(attempt {attempts + 1}/{MAX_PR_FIX_ATTEMPTS}).")
         ci_log = fetch_failed_ci_log(failed_run_ids(pr), branch)
@@ -956,49 +1027,64 @@ def recover_failed_prs() -> bool:
                 prompt = build_recovery_prompt(
                     pr, ci_log, linked_issue_number(pr), attempt, retry_error=retry_error
                 )
-                container_name = f"p4hub-worker-issue-{num}-a{attempt}"
-                try:
-                    worker_res = run(
-                        [
-                            "docker",
-                            "run",
-                            "--rm",
-                            "--name",
-                            container_name,
-                            "-e",
-                            "BASALT_API_KEY",
-                            "-e",
-                            "BASALT_OPENAI_BASE_URL",
-                            "-e",
-                            "CARGO_TARGET_DIR=/cargo-target",
-                            "-v",
-                            "p4hub-cargo-registry:/usr/local/cargo/registry",
-                            "-v",
-                            "p4hub-cargo-target:/cargo-target",
-                            "-v",
-                            f"{worktree}:/workspace",
-                            WORKER_IMAGE,
-                            "--offline",
-                            "--no-session",
-                            "--provider",
-                            "basalt",
-                            "--model",
-                            BASALT_MODEL,
-                            "-p",
-                            prompt,
-                        ],
-                        check=False,
-                        timeout=WORKER_TIMEOUT_SECONDS,
+                if gemini_fallback:
+                    ok, output, quota_hit = run_gemini_burst(
+                        {"number": num}, worktree, prompt
                     )
-                except subprocess.TimeoutExpired:
-                    run(["docker", "rm", "-f", container_name], check=False)
-                    retry_error = f"Worker timed out after {WORKER_TIMEOUT_SECONDS}s."
-                    log(f"[#{num}] {retry_error}")
-                    continue
-                if worker_res.returncode != 0:
-                    retry_error = (
+                    if quota_hit:
+                        log(
+                            f"[PR #{num}] Gemini quota hit during recovery; cooldown "
+                            "recorded. Skipping until quota replenishes."
+                        )
+                        continue
+                    worker_rc = 0 if ok else 1
+                    worker_err = output
+                else:
+                    container_name = f"p4hub-worker-issue-{num}-a{attempt}"
+                    try:
+                        worker_res = run(
+                            [
+                                "docker",
+                                "run",
+                                "--rm",
+                                "--name",
+                                container_name,
+                                "-e",
+                                "BASALT_API_KEY",
+                                "-e",
+                                "BASALT_OPENAI_BASE_URL",
+                                "-e",
+                                "CARGO_TARGET_DIR=/cargo-target",
+                                "-v",
+                                "p4hub-cargo-registry:/usr/local/cargo/registry",
+                                "-v",
+                                "p4hub-cargo-target:/cargo-target",
+                                "-v",
+                                f"{worktree}:/workspace",
+                                WORKER_IMAGE,
+                                "--offline",
+                                "--no-session",
+                                "--provider",
+                                "basalt",
+                                "--model",
+                                BASALT_MODEL,
+                                "-p",
+                                prompt,
+                            ],
+                            check=False,
+                            timeout=WORKER_TIMEOUT_SECONDS,
+                        )
+                    except subprocess.TimeoutExpired:
+                        run(["docker", "rm", "-f", container_name], check=False)
+                        retry_error = f"Worker timed out after {WORKER_TIMEOUT_SECONDS}s."
+                        log(f"[#{num}] {retry_error}")
+                        continue
+                    worker_rc = worker_res.returncode
+                    worker_err = (
                         worker_res.stderr or worker_res.stdout or "Worker exited non-zero"
                     ).strip()
+                if worker_rc != 0:
+                    retry_error = worker_err
                     log(f"[PR #{num}] Recovery worker error: {retry_error[:300]}")
                     continue
 
@@ -1380,11 +1466,46 @@ def apply_review_fixes(pr: dict, issue: dict | None, verdict: dict, rounds: int)
         )
 
         prompt = build_review_fix_prompt(pr, issue, verdict, rounds)
-        log(f"[PR #{num}] Running local pi worker ({BASALT_MODEL}) on review findings...")
-        rc, output = run_pi_worker(prompt, worktree, f"p4hub-worker-pr-{num}-review{rounds}")
-        if rc != 0:
-            log(f"[PR #{num}] Review-fix worker error: {output[:300]}")
-            return False
+
+        # Basalt health: when the local inference server is offline, fall back
+        # to a Gemini burst for fix commits (if enabled and quota is available);
+        # otherwise skip cleanly until Basalt or quota is available again.
+        basalt_ok, basalt_msg = check_basalt_available()
+        if basalt_ok:
+            log(f"[PR #{num}] Running local pi worker ({BASALT_MODEL}) on review findings...")
+            rc, output = run_pi_worker(prompt, worktree, f"p4hub-worker-pr-{num}-review{rounds}")
+            if rc != 0:
+                log(f"[PR #{num}] Review-fix worker error: {output[:300]}")
+                return False
+        elif not BURST_ENABLED:
+            log(
+                f"[PR #{num}] Basalt unavailable ({basalt_msg}); skipping review fixes "
+                "(FACTORY_BURST_ENABLED=false) until Basalt is back online."
+            )
+            return True
+        else:
+            quota_ok, quota_msg = check_gemini_quota_available()
+            if not quota_ok:
+                log(
+                    f"[PR #{num}] Basalt unavailable ({basalt_msg}) and Gemini burst "
+                    f"unavailable ({quota_msg}); skipping review fixes until Basalt "
+                    "or quota is available."
+                )
+                return True
+            log(
+                f"[PR #{num}] Basalt unavailable ({basalt_msg}); falling back to "
+                f"Gemini burst ({BURST_MODEL}) for review fixes."
+            )
+            ok, output, quota_hit = run_gemini_burst({"number": num}, worktree, prompt)
+            if quota_hit:
+                log(
+                    f"[PR #{num}] Gemini quota hit during review fixes; cooldown recorded. "
+                    "Will retry once quota replenishes."
+                )
+                return True
+            if not ok:
+                log(f"[PR #{num}] Gemini burst review-fix error: {output[:300]}")
+                return False
 
         ok, gate_msg = run_verification_gate(worktree)
         if not ok:
@@ -1684,11 +1805,22 @@ def main() -> int:
                 print(f"  - #{i['number']}: {i['title']} (author: @{i['author']['login']})")
             return 0
 
-        local_batch = issues[:MAX_CONCURRENCY]
+        # Basalt health probe: when the local inference server is offline,
+        # switch to burst-only mode (Gemini) while quota holds; normal
+        # Basalt-first routing resumes automatically on a later tick once
+        # Basalt answers HTTP 200 again.
+        basalt_ok, basalt_msg = check_basalt_available()
+        if basalt_ok:
+            local_capacity = MAX_CONCURRENCY
+        else:
+            log(f"Basalt unavailable ({basalt_msg}); entering burst-only mode.")
+            local_capacity = 0
+
+        local_batch = issues[:local_capacity]
         for i in local_batch:
             i.setdefault("worker_mode", "basalt")
 
-        overflow = issues[MAX_CONCURRENCY:]
+        overflow = issues[local_capacity:]
         burst_batch: list[dict] = []
         if overflow and BURST_ENABLED and BURST_CONCURRENCY > 0:
             quota_ok, quota_msg = check_gemini_quota_available()
@@ -1696,11 +1828,27 @@ def main() -> int:
                 burst_batch = overflow[:BURST_CONCURRENCY]
                 for i in burst_batch:
                     i["worker_mode"] = "gemini_burst"
-                log(f"Basalt at capacity ({len(local_batch)}/{MAX_CONCURRENCY}); bursting {len(burst_batch)} overflow issue(s) to {BURST_MODEL} ({quota_msg}).")
+                if local_capacity == 0:
+                    log(
+                        f"Basalt offline; bursting {len(burst_batch)} issue(s) "
+                        f"to {BURST_MODEL} ({quota_msg})."
+                    )
+                else:
+                    log(f"Basalt at capacity ({len(local_batch)}/{MAX_CONCURRENCY}); bursting {len(burst_batch)} overflow issue(s) to {BURST_MODEL} ({quota_msg}).")
             else:
-                log(f"Basalt at capacity; skipping Gemini burst for {len(overflow)} overflow issue(s): {quota_msg}")
+                if local_capacity == 0:
+                    log(
+                        f"Basalt offline and Gemini burst unavailable ({quota_msg}); "
+                        f"leaving {len(overflow)} issue(s) ready until Basalt recovers "
+                        "or Gemini quota replenishes."
+                    )
+                else:
+                    log(f"Basalt at capacity; skipping Gemini burst for {len(overflow)} overflow issue(s): {quota_msg}")
 
         batch = local_batch + burst_batch
+        if not batch:
+            log("Nothing to dispatch this tick; waiting cleanly.")
+            return 0
         log(f"Dispatching {len(batch)} issue(s) ({len(local_batch)} local Basalt, {len(burst_batch)} Gemini burst)...")
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as pool:
             results = list(pool.map(process_issue, batch))
