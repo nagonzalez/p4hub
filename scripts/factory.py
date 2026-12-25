@@ -25,6 +25,16 @@ final fix round is escalated to the cloud (FACTORY_REVIEW_ESCALATE_MODEL)
 before labeling needs-human. Set FACTORY_REVIEW_ENABLED=false to keep the old
 immediate auto-merge behavior.
 
+And a closed-loop review Distiller: when a factory PR that previously
+received REQUEST_CHANGES is finally APPROVED, an optional, best-effort
+Distiller (FACTORY_DISTILL_LESSONS, default enabled; escalate-role cloud model
+with Claude fallback) folds the review findings into the budgeted
+docs/LESSONS_LEARNED.md (strictly <= 80 lines) on a factory/lessons-pr-<N>
+branch and opens a small `docs: distill lessons from PR #<N>` PR that goes
+through normal CI + review + auto-merge. The lessons file is injected into
+every `pi` / `agy` worker prompt; distillation failures (quota, model, git,
+gh) are logged and swallowed so they can never fail or block the feature PR.
+
 There is no global tick lock: each stage/item takes its own independent
 non-blocking flock under FACTORY_STATE_DIR (deploy.lock, issue-<N>.lock,
 pr-<N>.lock). Overlapping 60s launchd ticks therefore make progress in
@@ -239,6 +249,34 @@ CLAUDE_ESCALATE_MODEL = os.environ.get(
 PR_REVIEW_STATE_FILE = Path(
     os.environ.get("FACTORY_REVIEW_STATE_FILE", "/tmp/p4hub-pr-reviews.json")
 )
+
+# Closed-loop review distiller: after a factory PR that previously received
+# REQUEST_CHANGES is APPROVED, its review findings are distilled into the
+# budgeted docs/LESSONS_LEARNED.md so local qwen4 (and cloud burst) workers
+# stop repeating the same mistakes. Best-effort & non-blocking for the
+# feature PR: any failure (quota, model, git, gh) is logged and swallowed.
+# The distiller reuses the "escalate" cloud role (Gemini preferred, Claude
+# fallback) via select_cloud_model("escalate").
+DISTILL_LESSONS_ENABLED = os.environ.get(
+    "FACTORY_DISTILL_LESSONS", "true"
+).strip().lower() not in ("false", "0")
+LESSONS_FILE = Path(
+    os.environ.get("FACTORY_LESSONS_FILE", str(REPO_ROOT / "docs" / "LESSONS_LEARNED.md"))
+)
+LESSONS_MAX_LINES = int(os.environ.get("FACTORY_LESSONS_MAX_LINES", "80"))
+# Sections docs/LESSONS_LEARNED.md must always keep (mirrors the hygiene test
+# in scripts/test_factory.py); distilled output dropping any of them after
+# budget truncation is rejected instead of opening a CI-breaking lessons PR.
+REQUIRED_LESSONS_SECTIONS = (
+    "Rust / Axum",
+    "React / TypeScript",
+    "Perforce / p4 -ztag",
+    "Shell / Docker",
+    "Factory",
+)
+# Cap for findings accumulated across REQUEST_CHANGES rounds before the
+# closed-loop Distiller is prompted (build_distill_prompt also truncates).
+FINDINGS_HISTORY_CAP = 8000
 # Cross-process safety: PR_RECOVERY_STATE_FILE and PR_REVIEW_STATE_FILE are
 # shared by overlapping factory ticks that recover/review DISTINCT PRs
 # concurrently (guarded per item by pr-<N>.lock, never by a global lock). A
@@ -1041,6 +1079,27 @@ def render_dependency_dag() -> str:
     return "\n".join(lines)
 
 
+def lessons_prompt_block() -> str:
+    """Compact "Lessons Learned" section injected into EVERY `pi` / `agy`
+    worker prompt: the contents of docs/LESSONS_LEARNED.md (strictly <= 80
+    lines, so injecting them is cheap), or an explicit read instruction when
+    the file is unavailable/empty."""
+    try:
+        text = LESSONS_FILE.read_text().strip()
+    except OSError:
+        text = ""
+    if not text:
+        return (
+            "\n\n## Lessons Learned\n"
+            "Read docs/LESSONS_LEARNED.md before starting and apply every lesson "
+            "in it.\n"
+        )
+    return (
+        "\n\n## Lessons Learned (docs/LESSONS_LEARNED.md — apply ALL of these)\n"
+        f"{text}\n"
+    )
+
+
 def build_prompt(issue: dict, retry_error: str | None = None) -> str:
     comments_text = ""
     if issue.get("comments"):
@@ -1064,7 +1123,8 @@ def build_prompt(issue: dict, retry_error: str | None = None) -> str:
         f"## Issue #{issue['number']}: {issue['title']}\n\n"
         f"{issue.get('body', '').strip()}"
         f"{comments_text}"
-        f"{retry_text}\n\n"
+        f"{retry_text}"
+        f"{lessons_prompt_block()}\n"
         "Implement the requested changes cleanly, keep edits focused, and summarize what you changed."
     )
 
@@ -1776,8 +1836,15 @@ def update_pr_recovery_state(mutate: Callable[[dict], None]) -> None:
     _locked_update_state_file(PR_RECOVERY_STATE_FILE, mutate)
 
 
+def is_lessons_pr(pr: dict) -> bool:
+    """True for Distiller-generated `factory/lessons-pr-<N>` docs PRs, which
+    flow through the same CI + isolated review loop as feature PRs."""
+    return str(pr.get("headRefName", "")).startswith("factory/lessons-pr-")
+
+
 def fetch_open_factory_prs() -> list[dict]:
-    """Open PRs on factory branches strictly authored by allowlisted maintainers."""
+    """Open PRs on factory branches (feature `factory/issue-<N>` and Distiller
+    `factory/lessons-pr-<N>` docs PRs) strictly authored by allowlisted maintainers."""
     res = run(
         [
             "gh",
@@ -1799,7 +1866,7 @@ def fetch_open_factory_prs() -> list[dict]:
         branch = pr.get("headRefName", "")
         if author not in ALLOWED_AUTHORS:
             continue
-        if not branch.startswith("factory/issue-"):
+        if not (branch.startswith("factory/issue-") or branch.startswith("factory/lessons-pr-")):
             continue
         prs.append(pr)
     return prs
@@ -1929,7 +1996,8 @@ def build_recovery_prompt(
         "All existing tests must keep passing (the full verification gate runs next).\n\n"
         f"## Failed CI Log (last {FAILED_CI_LOG_TAIL_CHARS} chars)\n"
         f"```\n{ci_log or '(log unavailable — infer failure from the code and repository state)'}\n```"
-        f"{retry_text}\n\n"
+        f"{retry_text}"
+        f"{lessons_prompt_block()}\n"
         f"Recovery attempt {attempt}/{MAX_PR_FIX_ATTEMPTS}.\n"
         "Summarize what you changed and why it fixes the CI failure."
     )
@@ -2364,9 +2432,12 @@ def format_review_findings(verdict: dict) -> str:
     return "\n".join(lines) or "- (no structured findings provided)"
 
 
-def run_cloud_pr_review(prompt: str, model: str) -> tuple[int, str, bool]:
-    """Run the isolated read-only reviewer via `agy --mode auto --sandbox --json-schema`
-    on the selected cloud model (Gemini pool preferred, Claude fallback).
+def run_cloud_pr_review(
+    prompt: str, model: str, json_schema: str | None = None
+) -> tuple[int, str, bool]:
+    """Run an isolated read-only cloud step (PR review or lessons distillation)
+    via `agy --mode auto --sandbox --json-schema` on the selected cloud model
+    (Gemini pool preferred, Claude fallback).
 
     Returns (returncode, combined_output, quota_exhausted). On quota errors the
     model's own pool cooldown is recorded so later bursts/reviews on that pool
@@ -2391,7 +2462,7 @@ def run_cloud_pr_review(prompt: str, model: str) -> tuple[int, str, bool]:
                 "--output-format",
                 "json",
                 "--json-schema",
-                REVIEW_JSON_SCHEMA,
+                json_schema or REVIEW_JSON_SCHEMA,
                 "-p",
                 no_tools_prompt,
             ],
@@ -2475,7 +2546,8 @@ def build_review_fix_prompt(pr: dict, issue: dict | None, verdict: dict, rounds:
         f"## Review Findings (round {rounds}/{MAX_REVIEW_ROUNDS})\n"
         "Address EVERY finding below (high severity first), keeping the change "
         "minimal and focused.\n"
-        f"```json\n{findings}\n```\n\n"
+        f"```json\n{findings}\n```"
+        f"{lessons_prompt_block()}\n"
         "All existing tests must keep passing (the full verification gate runs next).\n"
         "Summarize what you changed and how each finding was addressed."
     )
@@ -2716,6 +2788,309 @@ def reviewer_description(model: str) -> str:
     return f"cloud fallback reviewer (`{model}`, {pool_label} pool)"
 
 
+# ---------------------------------------------------------------------------
+# Closed-loop review distiller -> budgeted docs/LESSONS_LEARNED.md
+# ---------------------------------------------------------------------------
+
+LESSONS_JSON_SCHEMA = json.dumps(
+    {
+        "type": "object",
+        "required": ["should_update", "summary", "updated_markdown"],
+        "properties": {
+            "should_update": {"type": "boolean"},
+            "summary": {"type": "string"},
+            "updated_markdown": {"type": "string"},
+        },
+    },
+    separators=(",", ":"),
+)
+
+
+def enforce_lessons_budget(markdown: str, max_lines: int | None = None) -> str:
+    """Compact distilled lessons so docs/LESSONS_LEARNED.md stays strictly
+    within the line budget (LESSONS_MAX_LINES, default 80): trailing blank
+    lines are stripped and any overflow is hard-truncated. The committed file
+    is additionally enforced by the hygiene unit test in
+    scripts/test_factory.py, and callers must verify with
+    missing_lessons_sections() that truncation did not drop required sections."""
+    limit = LESSONS_MAX_LINES if max_lines is None else max_lines
+    lines = markdown.rstrip().splitlines()
+    if len(lines) > limit:
+        lines = lines[:limit]
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def missing_lessons_sections(markdown: str) -> list[str]:
+    """Required LESSONS section headings absent from `markdown` (e.g. because
+    enforce_lessons_budget truncated the file mid-section)."""
+    return [s for s in REQUIRED_LESSONS_SECTIONS if s not in markdown]
+
+
+def read_current_lessons() -> str | None:
+    """Return the docs/LESSONS_LEARNED.md content the Distiller must prompt
+    against, or None when unreadable.
+
+    For the default repo lessons file, prefer a freshly fetched
+    `origin/main:docs/LESSONS_LEARNED.md` over the local REPO_ROOT working
+    tree: a stale local checkout (behind origin/main after an earlier lessons
+    PR merged) would otherwise prompt from outdated content and silently
+    revert recently merged lessons when the distilled file is committed on a
+    branch off origin/main. Falls back to the local copy when git/origin is
+    unavailable or the file does not exist on origin/main. A non-default
+    FACTORY_LESSONS_FILE is always read directly."""
+    default_path = REPO_ROOT / "docs" / "LESSONS_LEARNED.md"
+    if LESSONS_FILE == default_path:
+        try:
+            run(["git", "fetch", "origin", "main"], cwd=REPO_ROOT, check=False)
+            res = run(
+                ["git", "show", "origin/main:docs/LESSONS_LEARNED.md"],
+                cwd=REPO_ROOT,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout
+        except OSError:
+            pass
+    try:
+        return LESSONS_FILE.read_text()
+    except OSError:
+        return None
+
+
+def accumulate_review_findings(previous: str, new: str, cap: int = FINDINGS_HISTORY_CAP) -> str:
+    """Accumulate a PR's REQUEST_CHANGES findings across review rounds so the
+    closed-loop Distiller sees every round's findings (round 1 may have caught
+    the recurring architectural pitfall even when a later round only caught a
+    minor nit). Newest round is appended last; when the total exceeds `cap`
+    characters the overflow is trimmed from the end, preserving the earliest
+    rounds within the cap."""
+    combined = f"{previous}\n\n{new}" if previous.strip() else new
+    if len(combined) > cap:
+        combined = combined[:cap]
+    return combined
+
+
+def parse_distill_json(text: str) -> dict | None:
+    """Robustly extract the Distiller's {should_update, summary,
+    updated_markdown} JSON from agy JSON envelopes or raw/fenced JSON."""
+    stripped = text.strip()
+    try:
+        envelope = json.loads(stripped)
+        if isinstance(envelope, dict):
+            if (
+                isinstance(envelope.get("structured_output"), dict)
+                and isinstance(envelope["structured_output"].get("should_update"), bool)
+            ):
+                return envelope["structured_output"]
+            if isinstance(envelope.get("should_update"), bool):
+                return envelope
+            if (
+                isinstance(envelope.get("response"), dict)
+                and isinstance(envelope["response"].get("should_update"), bool)
+            ):
+                return envelope["response"]
+            if isinstance(envelope.get("response"), str) and envelope["response"].strip():
+                stripped = envelope["response"].strip()
+    except ValueError:
+        pass
+
+    candidates: list[str] = []
+    for match in reversed(list(re.finditer(r"```(?:json)?\s*(.*?)```", stripped, re.DOTALL))):
+        candidates.append(match.group(1).strip())
+    candidates.append(stripped)
+
+    decoder = json.JSONDecoder()
+    for candidate in candidates:
+        for idx in reversed([m.start() for m in re.finditer(r"\{", candidate)]):
+            try:
+                data, _ = decoder.raw_decode(candidate, idx)
+            except ValueError:
+                continue
+            if isinstance(data, dict) and isinstance(data.get("should_update"), bool):
+                return data
+    return None
+
+
+def build_distill_prompt(pr: dict, findings: str, current_markdown: str) -> str:
+    """Build the closed-loop Distiller prompt: the PR's REQUEST_CHANGES review
+    findings + the current docs/LESSONS_LEARNED.md, asking for a strict
+    {should_update, summary, updated_markdown} JSON verdict."""
+    return (
+        "You are the p4hub software factory Lessons Distiller. A factory PR that "
+        "previously received REQUEST_CHANGES reviews has now been APPROVED. "
+        "Decide whether its review findings contain a RECURRING, GENERALIZABLE "
+        "lesson that future workers must not repeat, and fold it into "
+        "docs/LESSONS_LEARNED.md.\n\n"
+        "Rules:\n"
+        "- Return should_update=false for one-off typos, PR-specific bugs, or "
+        "lessons already covered by the current file.\n"
+        "- When should_update=true, return the COMPLETE updated "
+        "docs/LESSONS_LEARNED.md: deduplicated, compact, and STRICTLY <= "
+        f"{LESSONS_MAX_LINES} lines — merge or drop weaker entries rather than "
+        "growing the file.\n"
+        "- updated_markdown must be the full file content, never a diff or an "
+        "excerpt.\n\n"
+        f"## PR #{pr['number']}: {pr.get('title', '')}\n\n"
+        f"## Review Findings That Led To Changes\n{findings[:8000]}\n\n"
+        f"## Current docs/LESSONS_LEARNED.md\n{current_markdown}\n\n"
+        "Respond with ONLY a strict JSON object (no prose) in exactly this shape:\n"
+        '{"should_update": bool, "summary": str, "updated_markdown": str}'
+    )
+
+
+def run_cloud_distill(prompt: str, model: str) -> tuple[int, str, bool]:
+    """Run the read-only Distiller via `agy` on the selected cloud model with
+    the lessons JSON schema (shares run_cloud_pr_review's quota handling)."""
+    return run_cloud_pr_review(prompt, model, json_schema=LESSONS_JSON_SCHEMA)
+
+
+def distill_lessons_from_pr(pr: dict, head_sha: str = "") -> bool:
+    """Closed-loop review distiller for one APPROVED factory PR that previously
+    received REQUEST_CHANGES.
+
+    Inspects the PR's recorded review findings + the current
+    docs/LESSONS_LEARNED.md via an escalate-role cloud model. Returns True only
+    when a distilled update was committed on a `factory/lessons-pr-<N>` branch
+    and its docs PR opened; returns False (a clean no-op) for one-off typos,
+    PR-specific bugs, already-covered rules, quota/model/git/gh failures —
+    distillation must NEVER fail or block the original feature PR.
+    """
+    num = pr["number"]
+    current = read_current_lessons()
+    if current is None:
+        log(f"[PR #{num}] Distiller: {LESSONS_FILE} unreadable; skipping.")
+        return False
+    entry = load_pr_review_state().get(str(num)) or {}
+    findings = str(entry.get("last_findings") or "").strip() or "(no structured findings recorded)"
+
+    model, model_msg = select_cloud_model("escalate")
+    if model is None:
+        log(f"[PR #{num}] Distiller skipped — no cloud model available ({model_msg}).")
+        return False
+
+    log(f"[PR #{num}] Distilling review lessons via {model} ({model_msg})...")
+    rc, output, quota_hit = run_cloud_distill(
+        build_distill_prompt(pr, findings, current), model
+    )
+    if quota_hit:
+        log(
+            f"[PR #{num}] Distiller: cloud quota hit ({QUOTA_POOLS[cloud_pool_for_model(model)]['label']} "
+            "pool); cooldown recorded. Feature PR is unaffected."
+        )
+        return False
+    if rc != 0:
+        log(f"[PR #{num}] Distiller failed: {output[:300]}")
+        return False
+    result = parse_distill_json(output)
+    if result is None:
+        log(f"[PR #{num}] Distiller: could not parse JSON verdict; skipping.")
+        return False
+    summary = str(result.get("summary") or "").strip()
+    if not bool(result.get("should_update")):
+        log(f"[PR #{num}] Distiller: no generalizable lesson to record ({summary[:200]}).")
+        return False
+    updated = enforce_lessons_budget(str(result.get("updated_markdown") or ""))
+    if not updated.strip():
+        log(f"[PR #{num}] Distiller: empty updated lessons; skipping.")
+        return False
+    missing = missing_lessons_sections(updated)
+    if missing:
+        # Hard budget truncation may have cut required sections (or bullets)
+        # mid-sentence; committing that would break the hygiene CI test, so
+        # reject the output instead of opening a lessons PR we know will fail.
+        log(
+            f"[PR #{num}] Distiller: updated lessons dropped required section(s) "
+            f"{missing} after budget truncation; skipping lessons PR."
+        )
+        return False
+    if updated.strip() == current.strip():
+        log(f"[PR #{num}] Distiller: updated lessons identical to current file; skipping.")
+        return False
+    opened = _open_lessons_pr(pr, num, updated, summary)
+    if opened and head_sha:
+        update_pr_review_state(
+            lambda s, k=str(num), h=head_sha: s.setdefault(k, {}).update(
+                {"distilled_sha": h}
+            )
+        )
+    return opened
+
+
+def _open_lessons_pr(pr: dict, num: int, updated_markdown: str, summary: str) -> bool:
+    """Commit the distilled lessons on a `factory/lessons-pr-<N>` branch and
+    open a small `docs: distill lessons from PR #<N>` PR — which goes through
+    normal CI + review + auto-merge like every other factory PR. Any git/gh
+    error propagates to distill_lessons_from_pr()'s caller, which contains it
+    (the feature PR is already approved/auto-merge-armed by then)."""
+    branch = f"factory/lessons-pr-{num}"
+    worktree = WORKTREES_DIR / f"lessons-pr-{num}"
+    commit_msg = f"docs: distill lessons from PR #{num}"
+    WORKTREES_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        run(["git", "fetch", "origin", "main"], cwd=REPO_ROOT)
+        if worktree.exists():
+            run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
+        run(["git", "branch", "-D", branch], cwd=REPO_ROOT, check=False)
+        run(
+            ["git", "worktree", "add", "-b", branch, str(worktree), "origin/main"],
+            cwd=REPO_ROOT,
+        )
+        target = worktree / "docs" / "LESSONS_LEARNED.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(updated_markdown)
+        if not run(["git", "status", "--porcelain"], cwd=worktree).stdout.strip():
+            log(f"[PR #{num}] Distiller: lessons PR would be empty; skipping.")
+            return False
+        run(["git", "add", "-A"], cwd=worktree)
+        run(["git", "commit", "-m", commit_msg], cwd=worktree)
+        run(["git", "push", "-u", "origin", branch], cwd=worktree)
+        body = (
+            f"Automated lessons distillation from factory PR #{num} "
+            f"(`REQUEST_CHANGES -> APPROVED` review loop).\n\n"
+            f"{summary[:2000] or '(no summary returned)'}\n"
+        )
+        pr_res = run(
+            [
+                "gh",
+                "pr",
+                "create",
+                "--repo",
+                REPO,
+                "--head",
+                branch,
+                "--base",
+                "main",
+                "--title",
+                commit_msg,
+                "--body",
+                body,
+            ],
+            cwd=worktree,
+        )
+        url = (pr_res.stdout or "").strip()
+        log(f"[PR #{num}] Opened lessons PR: {url}")
+        if AUTO_MERGE and REVIEW_ENABLED and url:
+            # Match normal factory PRs: while the isolated review loop is
+            # enabled, auto-merge is deferred until the reviewer approves —
+            # LLM-edited lessons injected into every worker prompt must pass
+            # the same review gate, never auto-merge on green CI alone.
+            log(
+                f"[PR #{num}] Review loop enabled; auto-merge deferred until the "
+                "isolated cloud reviewer approves the lessons PR."
+            )
+        elif AUTO_MERGE and url:
+            arm_auto_merge(
+                url,
+                label=f"PR #{num} lessons",
+                auto_ok_msg="Armed GitHub auto-merge (squash) on the lessons PR.",
+                fail_prefix="Could not arm auto-merge on the lessons PR",
+            )
+        return True
+    finally:
+        if worktree.exists():
+            run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
+
+
 def review_single_pr(pr: dict, review_model: str) -> bool:
     """Review one open factory PR, guarded by its per-PR lock (pr-<N>.lock,
     tagged "review" for cross-tick FACTORY_REVIEW_CONCURRENCY counting) so
@@ -2750,6 +3125,12 @@ def _review_single_pr_locked(pr: dict, review_model: str) -> bool:
     log(f"[PR #{num}] Reviewing head {head[:12]} with isolated {review_model} reviewer...")
 
     issue = fetch_linked_issue(pr)
+    if issue is None and is_lessons_pr(pr):
+        # Distiller lessons PRs have no linked issue: review them directly
+        # against the distillation PR description (AGENTS.md + diff still
+        # apply), so `factory/lessons-pr-<N>` branches get the same isolated
+        # review loop as feature PRs before auto-merge.
+        issue = {"number": num, "title": pr.get("title", ""), "body": pr.get("body", "")}
     if issue is None:
         log(
             f"[PR #{num}] Linked issue missing or not authored by an allowlisted "
@@ -2806,6 +3187,22 @@ def _review_single_pr_locked(pr: dict, review_model: str) -> bool:
                 auto_ok_msg="Armed GitHub auto-merge (squash) after review approval.",
                 fail_prefix="Could not arm auto-merge",
             )
+        # Closed-loop distiller: fold this PR's REQUEST_CHANGES findings into
+        # docs/LESSONS_LEARNED.md. Runs strictly AFTER auto-merge is armed and
+        # swallows every failure, so distillation can never fail or block the
+        # approved feature PR (issue #105).
+        if DISTILL_LESSONS_ENABLED and not is_lessons_pr(pr):
+            # A lessons PR distilling itself would be self-referential; only
+            # feature PRs feed the closed loop.
+            prior = load_pr_review_state().get(key) or {}
+            if int(prior.get("rounds", 0)) > 0 and prior.get("distilled_sha") != head:
+                try:
+                    distill_lessons_from_pr(pr, head)
+                except Exception as exc:
+                    log(
+                        f"[PR #{num}] Lesson distillation failed "
+                        f"({type(exc).__name__}: {exc}); feature PR unaffected."
+                    )
         return True
 
     if decision != "REQUEST_CHANGES":
@@ -2813,12 +3210,22 @@ def _review_single_pr_locked(pr: dict, review_model: str) -> bool:
         return False
 
     rounds_box: list[int] = []
+    findings_text = format_review_findings(verdict)[:4000]
 
     def _bump_rounds(s: dict, k: str = key, h: str = head) -> None:
         entry = s.setdefault(k, {})
         rounds_box.append(int(entry.get("rounds", 0)) + 1)
         entry["rounds"] = rounds_box[-1]
         entry["last_reviewed_sha"] = h
+        # Persist the findings for the closed-loop Distiller: when this PR is
+        # later APPROVED, its findings are distilled into
+        # docs/LESSONS_LEARNED.md by distill_lessons_from_pr(). Accumulate
+        # across rounds (bounded by FINDINGS_HISTORY_CAP) so an early round's
+        # recurring architectural finding is never overwritten by a later
+        # round's minor nit.
+        entry["last_findings"] = accumulate_review_findings(
+            str(entry.get("last_findings") or ""), findings_text
+        )
 
     update_pr_review_state(_bump_rounds)
     rounds = rounds_box[-1] if rounds_box else 1

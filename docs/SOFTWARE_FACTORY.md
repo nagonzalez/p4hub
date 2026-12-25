@@ -296,6 +296,28 @@ Related settings reused by the loop: `FACTORY_AGY_BIN`, `FACTORY_GEMINI_MIN_QUOT
 
 ---
 
+## Closed-Loop Review Distiller & Budgeted `docs/LESSONS_LEARNED.md`
+
+The factory learns from its own review history so local `qwen4` (and cloud burst) workers stop repeating the same mistakes across PRs:
+
+- **`docs/LESSONS_LEARNED.md`** is the factory's in-repo memory: concise sections (`Rust / Axum`, `React / TypeScript`, `Perforce / p4 -ztag`, `Shell / Docker`, `Factory`) with a **strict budget of <= 80 lines**, enforced both by a hygiene unit test in `scripts/test_factory.py` and by `enforce_lessons_budget()` in `scripts/factory.py`. `AGENTS.md` references it, and `lessons_prompt_block()` injects its contents (or an explicit read instruction when the file is unavailable) into **every** `pi` / `agy` worker prompt: issue dispatch (`build_prompt()`), CI auto-recovery (`build_recovery_prompt()`), and review-fix rounds (`build_review_fix_prompt()`). It is cheap to inject precisely because the budget caps it.
+- **Trigger:** when a factory PR that previously received `REQUEST_CHANGES` reviews is finally `APPROVED` by the isolated reviewer, `review_single_pr()` — strictly *after* GitHub auto-merge has been armed — runs the optional Distiller (`distill_lessons_from_pr()`), guarded per PR by `rounds >= 1` and a `distilled_sha` marker in `FACTORY_REVIEW_STATE_FILE` so a PR is distilled at most once.
+- **Distiller step:** the accumulated REQUEST_CHANGES findings (persisted as `last_findings` in the review state and appended round over round within an 8000-char cap, so an early round's architectural finding is never overwritten by a later minor nit) plus the current `docs/LESSONS_LEARNED.md` — read from a freshly fetched `origin/main:docs/LESSONS_LEARNED.md` (falling back to the local copy) so a stale checkout can never revert recently merged lessons — are sent to an **escalate-role** cloud model (`select_cloud_model("escalate")` — Gemini preferred, Claude fallback) via `agy --json-schema`, which must reply with strict JSON `{ "should_update": bool, "summary": str, "updated_markdown": str }`. One-off typos, PR-specific bugs, and rules already covered yield `should_update: false` (a clean no-op).
+- **On `should_update: true`:** the returned markdown is deduped/compacted to stay strictly <= 80 lines (output that would drop a required section heading after truncation is rejected rather than opened as a CI-breaking PR), committed on a `factory/lessons-pr-<N>` branch, and opened as a small `docs: distill lessons from PR #<N>` PR that goes through normal CI + review + auto-merge like every other factory PR: `fetch_open_factory_prs()` also lists `factory/lessons-pr-<N>` branches, the isolated reviewer reviews them (against the distillation PR description, since they have no linked issue), and immediate auto-merge is armed only when `FACTORY_REVIEW_ENABLED=false` — exactly matching feature PRs. A lessons PR never distills itself.
+- **Never blocks the feature PR:** distillation is best-effort — it runs after auto-merge is armed, quota/model/git/gh failures are logged and swallowed (quota errors still record the pool cooldown), and an exhausted quota or a crashed Distiller can never fail or delay the original feature PR.
+
+### Distiller Environment Variables
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `FACTORY_DISTILL_LESSONS` | `"true"` | Set `"false"`/`"0"` to disable post-approval lesson distillation entirely. |
+| `FACTORY_LESSONS_FILE` | `"<repo>/docs/LESSONS_LEARNED.md"` | Path of the budgeted lessons memory injected into worker prompts and updated by the Distiller. |
+| `FACTORY_LESSONS_MAX_LINES` | `"80"` | Strict line budget for `docs/LESSONS_LEARNED.md` (enforced by the hygiene test and `enforce_lessons_budget()`). |
+
+The Distiller reuses the existing escalate-role quota settings (`FACTORY_REVIEW_ESCALATE_MODEL` / `FACTORY_CLAUDE_ESCALATE_MODEL`, quota floors, cooldown files) — it never consumes a dedicated quota pool.
+
+---
+
 ## Observability Boundary (OTel / Grafana / Loki)
 
 We deliberately **do not build custom telemetry, metrics storage, or alerting UI inside `p4hub`** (neither in the Rust backend nor the React frontend, nor in the factory scripts). This is an explicit architectural decision to keep the codebase focused on its core value and to adopt boring, well-maintained infrastructure instead:
