@@ -36,7 +36,7 @@ P4HUB_PROVIDER=cli P4PORT=1666:root P4USER=p4admin docker compose up -d --build
 - `P4USER` — optional Perforce user passed to the CLI (`p4 -u`).
 - `P4_BIN` — optional path to the `p4` binary inside the container (defaults to `p4` on `PATH`).
 
-The runtime image ships the official `p4` CLI (Helix Core 2026.2) on `PATH`, so `P4HUB_PROVIDER=cli` works out of the box — no host binary mounting or baking required. To run p4hub against a specific different `p4` build instead, place it at `./p4` in the repository root and build with the `P4_RUNTIME=runtime-p4` stage selector, which overrides the baked-in CLI:
+The runtime image ships the official `p4` CLI (Helix Core 2026.2) on `PATH`, so `P4HUB_PROVIDER=cli` works out of the box — no host binary mounting or baking required. To run p4hub against a specific different `p4` build instead, place it at `./p4` in the repository root and build with the `P4_RUNTIME=runtime-p4` stage selector, which overrides the baked-in CLI (the binary must match the image architecture):
 
 ```bash
 cp "$(command -v p4)" p4
@@ -44,6 +44,20 @@ docker build --build-arg P4_RUNTIME=runtime-p4 -t p4hub:latest .
 ```
 
 (`docker-compose.yml` exposes the same selector under `build.args`.)
+
+### Platform support (amd64 + arm64)
+
+Both `linux/amd64` and `linux/arm64` are supported. The image auto-detects the build platform (native `docker build`/`docker compose up --build` on either architecture just works) and installs the matching official `p4` CLI from Perforce's per-architecture binary distribution, verified against the release's published `SHA256SUMS`.
+
+For cross-architecture builds or when the builder's detected architecture differs from the intended target, override it from a config file (`.env` / `.env.local` next to `docker-compose.yml`, which Docker Compose interpolates into `build.args`) or via `--build-arg`:
+
+```bash
+# .env — bake the arm64 p4 CLI into the image
+P4_CLI_ARCH=arm64
+
+# or build directly for a specific platform
+docker build --platform linux/arm64 -t p4hub:latest .
+```
 
 ### Live p4d sandbox (PoC)
 
@@ -56,7 +70,7 @@ docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d --build
 
 The overlay (`docker-compose.sandbox.yml`) brings up:
 
-- **`p4-commit-01`** — a license-free `p4d` 2026.2 commit server on port `1666` (built from `p4-sandbox/Dockerfile.p4d`), seeded from the Perforce Sample Depot with `bruno` as the `super` user (no password required). Depot data persists in the `p4-commit-01-data` volume.
+- **`p4-commit-01`** — a license-free `p4d` 2026.2 commit server on port `1666` (built from `p4-sandbox/Dockerfile.p4d`), seeded from the Perforce Sample Depot with `bruno` as the `super` user (no password required). Depot data persists in the `p4-commit-01-data` volume. The sandbox image supports `linux/amd64` and `linux/arm64` (arm64 installs `p4d`/`p4` from Perforce's official binary distribution, since the Perforce APT repository is amd64-only).
 - **`p4-sandbox-trim`** — a one-shot job that trims the Sample Depot to the Helix Core free-tier budgets (`<= 5` users, `<= 20` clients) while keeping `bruno` super.
 - **`p4hub`** — switched to `P4HUB_PROVIDER=cli` with `P4PORT=p4-commit-01:1666` and `P4USER=bruno`; it starts only after the server is healthy and the depot has been trimmed.
 
