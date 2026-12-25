@@ -12,6 +12,13 @@ worker (capped via FACTORY_MAX_PR_FIX_ATTEMPTS, tracked per PR + head SHA in
 FACTORY_PR_RECOVERY_STATE_FILE), then escalated to a human (`needs-human`) if
 recovery attempts are exhausted. Set FACTORY_PR_RECOVERY=false to disable.
 
+And an isolated adversarial PR review loop: once a factory PR's CI is fully
+green, Gemini Neon (XHigh) reviews it read-only in a fresh `agy` context
+(AGENTS.md + linked issue + PR diff only). APPROVE arms GitHub auto-merge;
+REQUEST_CHANGES is sent back to the local `pi` (qwen4) worker to fix, capped
+via FACTORY_MAX_REVIEW_ROUNDS and tracked in FACTORY_REVIEW_STATE_FILE. Set
+FACTORY_REVIEW_ENABLED=false to keep the old immediate auto-merge behavior.
+
 Usage:
   varlock run -- python3 scripts/factory.py --dry-run
   varlock run -- python3 scripts/factory.py --issue 3
@@ -88,6 +95,21 @@ PR_RECOVERY_STATE_FILE = Path(
     os.environ.get("FACTORY_PR_RECOVERY_STATE_FILE", "/tmp/p4hub-pr-recovery.json")
 )
 FAILED_CI_LOG_TAIL_CHARS = 2500
+
+# Isolated adversarial PR review: Gemini Neon (XHigh) must approve every
+# factory PR in a fresh, read-only context before GitHub auto-merge is armed.
+REVIEW_ENABLED = os.environ.get("FACTORY_REVIEW_ENABLED", "true").strip().lower() not in (
+    "false",
+    "0",
+)
+REVIEW_MODEL = os.environ.get("FACTORY_REVIEW_MODEL", "gemini-4-neon-xhigh")
+MAX_REVIEW_ROUNDS = int(os.environ.get("FACTORY_MAX_REVIEW_ROUNDS", "2"))
+# Tracks review rounds / approved head SHA per PR so a PR cannot loop forever
+# and an already-approved head SHA is never re-reviewed.
+PR_REVIEW_STATE_FILE = Path(
+    os.environ.get("FACTORY_REVIEW_STATE_FILE", "/tmp/p4hub-pr-reviews.json")
+)
+PR_DIFF_MAX_CHARS = 20000
 
 
 def log(msg: str) -> None:
@@ -631,7 +653,12 @@ def process_issue(issue: dict) -> bool:
         )
         pr_url = pr_res.stdout.strip()
         print(f"[#{num}] Opened PR: {pr_url}")
-        if AUTO_MERGE:
+        if AUTO_MERGE and REVIEW_ENABLED:
+            log(
+                f"[#{num}] Review loop enabled; auto-merge deferred until the isolated "
+                f"{REVIEW_MODEL} reviewer approves this PR."
+            )
+        elif AUTO_MERGE:
             am_res = run(
                 [
                     "gh",
@@ -1043,6 +1070,466 @@ def recover_failed_prs() -> bool:
     return all_ok
 
 
+# ---------------------------------------------------------------------------
+# Isolated Gemini Neon (XHigh) PR review-and-fix loop
+# ---------------------------------------------------------------------------
+
+
+def load_pr_review_state() -> dict:
+    """Load {"<pr_number>": {"rounds": int, "approved_sha": str, "last_reviewed_sha": str}}."""
+    if not PR_REVIEW_STATE_FILE.exists():
+        return {}
+    try:
+        data = json.loads(PR_REVIEW_STATE_FILE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_pr_review_state(state: dict) -> None:
+    try:
+        PR_REVIEW_STATE_FILE.write_text(json.dumps(state, indent=2) + "\n")
+    except OSError:
+        pass
+
+
+def pr_ci_all_success(pr: dict) -> bool:
+    """True when every statusCheckRollup entry completed with SUCCESS (none pending/failed)."""
+    for entry in pr.get("statusCheckRollup") or []:
+        if not entry:
+            continue
+        if entry.get("__typename") == "StatusContext":
+            if (entry.get("state") or "").upper() != "SUCCESS":
+                return False
+        elif (entry.get("conclusion") or "").upper() != "SUCCESS":
+            return False
+    return True
+
+
+def fetch_linked_issue(pr: dict) -> dict | None:
+    """Fetch the PR's linked issue, but only when authored by an allowlisted maintainer."""
+    num = linked_issue_number(pr)
+    if num is None:
+        return None
+    res = run(
+        ["gh", "issue", "view", str(num), "--repo", REPO, "--json", "number,title,body,author"],
+        check=False,
+    )
+    if res.returncode != 0:
+        return None
+    try:
+        issue = json.loads(res.stdout)
+    except ValueError:
+        return None
+    if (issue.get("author") or {}).get("login", "") not in ALLOWED_AUTHORS:
+        return None
+    return issue
+
+
+def fetch_pr_diff(pr_num: int) -> str:
+    """Fetch `gh pr diff`, truncated safely so a huge diff cannot blow up the prompt."""
+    res = run(["gh", "pr", "diff", str(pr_num), "--repo", REPO], check=False)
+    if res.returncode != 0:
+        return f"(could not fetch PR diff: {(res.stderr or res.stdout).strip()[:300]})"
+    diff = (res.stdout or "").strip()
+    if len(diff) > PR_DIFF_MAX_CHARS:
+        diff = diff[:PR_DIFF_MAX_CHARS] + "\n\n... (diff truncated for reviewer safety) ..."
+    return diff or "(empty diff)"
+
+
+def build_review_prompt(pr: dict, issue: dict, diff: str) -> str:
+    """Build the isolated reviewer prompt: AGENTS.md + linked issue + PR diff ONLY."""
+    agents_md = ""
+    agents_path = REPO_ROOT / "AGENTS.md"
+    if agents_path.exists():
+        try:
+            agents_md = agents_path.read_text()[:20000]
+        except OSError:
+            agents_md = ""
+    issue_body = (issue.get("body") or "").strip()[:20000]
+    return (
+        "You are an isolated, adversarial code reviewer for the p4hub repository. "
+        "This is a fresh read-only review: do not modify any files.\n\n"
+        "## Repository Standards (AGENTS.md)\n"
+        f"{agents_md or '(AGENTS.md unavailable)'}\n\n"
+        f"## Linked Issue #{issue['number']}: {issue['title']}\n{issue_body}\n\n"
+        f"## PR: {pr['title']} (branch {pr.get('headRefName', '')})\n\n"
+        "## PR Diff\n```diff\n"
+        f"{diff}\n```\n\n"
+        "Review the diff adversarially against the linked issue, the AGENTS.md "
+        "standards, and general correctness/security. Respond with ONLY a strict "
+        "JSON object (no prose) in exactly this shape:\n"
+        '{"verdict": "APPROVE" | "REQUEST_CHANGES", "summary": "...", '
+        '"findings": [{"severity": "high|medium|low", "file": "...", "comment": "..."}]}\n'
+        "Use APPROVE only when the change fully satisfies the issue with no "
+        "significant problems; otherwise REQUEST_CHANGES with concrete, actionable "
+        "findings."
+    )
+
+
+def parse_review_json(text: str) -> dict | None:
+    """Robustly extract the reviewer's JSON verdict, even when wrapped in ```json fences."""
+    fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
+    candidate = fence.group(1) if fence else text
+    start, end = candidate.find("{"), candidate.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        data = json.loads(candidate[start : end + 1])
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if str(data.get("verdict", "")).upper() in ("APPROVE", "REQUEST_CHANGES"):
+        return data
+    return None
+
+
+def format_review_findings(verdict: dict) -> str:
+    lines: list[str] = []
+    for finding in verdict.get("findings") or []:
+        if not isinstance(finding, dict):
+            continue
+        severity = str(finding.get("severity", "unknown")).lower()
+        file_ = finding.get("file", "")
+        comment = str(finding.get("comment", "")).strip()
+        lines.append(f"- **{severity}** `{file_}`: {comment}")
+    return "\n".join(lines) or "- (no structured findings provided)"
+
+
+def run_gemini_pr_review(prompt: str) -> tuple[int, str, bool]:
+    """Run the isolated read-only reviewer via `agy --mode plan --sandbox`.
+
+    Returns (returncode, combined_output, quota_exhausted). On quota errors the
+    Gemini cooldown is recorded so later bursts/reviews pause cleanly.
+    """
+    try:
+        res = run(
+            [
+                AGY_BIN,
+                "--mode",
+                "plan",
+                "--sandbox",
+                "--model",
+                REVIEW_MODEL,
+                "-p",
+                prompt,
+            ],
+            cwd=REPO_ROOT,
+            check=False,
+            timeout=WORKER_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return 1, f"{REVIEW_MODEL} review timed out after {WORKER_TIMEOUT_SECONDS}s.", False
+    combined = f"{res.stdout or ''}\n{res.stderr or ''}".strip()
+    if res.returncode != 0:
+        if is_quota_error(combined):
+            record_gemini_cooldown(combined)
+            return res.returncode, combined, True
+        return res.returncode, combined, False
+    return 0, (res.stdout or "").strip(), False
+
+
+def run_pi_worker(prompt: str, worktree: Path, container_name: str) -> tuple[int, str]:
+    """Run the local `pi` (Basalt qwen4) worker inside the sandbox container."""
+    try:
+        res = run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--name",
+                container_name,
+                "-e",
+                "BASALT_API_KEY",
+                "-e",
+                "BASALT_OPENAI_BASE_URL",
+                "-e",
+                "CARGO_TARGET_DIR=/cargo-target",
+                "-v",
+                "p4hub-cargo-registry:/usr/local/cargo/registry",
+                "-v",
+                "p4hub-cargo-target:/cargo-target",
+                "-v",
+                f"{worktree}:/workspace",
+                WORKER_IMAGE,
+                "--offline",
+                "--no-session",
+                "--provider",
+                "basalt",
+                "--model",
+                BASALT_MODEL,
+                "-p",
+                prompt,
+            ],
+            check=False,
+            timeout=WORKER_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        run(["docker", "rm", "-f", container_name], check=False)
+        return 1, f"Worker timed out after {WORKER_TIMEOUT_SECONDS}s."
+    if res.returncode != 0:
+        return res.returncode, (
+            res.stderr or res.stdout or "Worker exited non-zero"
+        ).strip()
+    return 0, (res.stdout or "").strip()
+
+
+def build_review_fix_prompt(pr: dict, issue: dict | None, verdict: dict, rounds: int) -> str:
+    findings = json.dumps(verdict.get("findings") or [], indent=2)[:8000]
+    issue_section = ""
+    if issue:
+        issue_section = (
+            f"## Linked Issue #{issue['number']}: {issue['title']}\n"
+            f"{(issue.get('body') or '').strip()[:8000]}\n\n"
+        )
+    return (
+        "You are addressing adversarial review feedback on an existing factory PR "
+        f"in {REPO}.\n"
+        "Follow AGENTS.md strictly. Only edit files inside the current repository directory.\n"
+        "Do NOT run git commit or git push — the host orchestrator handles git & PR updates.\n\n"
+        f"## PR: {pr['title']}\n"
+        f"Branch: {pr.get('headRefName', '')}\n\n"
+        f"{issue_section}"
+        f"## Reviewer Summary\n{str(verdict.get('summary', '')).strip()[:3000]}\n\n"
+        f"## Review Findings (round {rounds}/{MAX_REVIEW_ROUNDS})\n"
+        "Address EVERY finding below (high severity first), keeping the change "
+        "minimal and focused.\n"
+        f"```json\n{findings}\n```\n\n"
+        "All existing tests must keep passing (the full verification gate runs next).\n"
+        "Summarize what you changed and how each finding was addressed."
+    )
+
+
+def apply_review_fixes(pr: dict, issue: dict | None, verdict: dict, rounds: int) -> bool:
+    """Check out the PR branch in a temp sibling worktree, run the local worker
+    on the review findings, re-run the verification gate, and push the fix."""
+    num = pr["number"]
+    branch = pr.get("headRefName", "")
+    worktree = WORKTREES_DIR / f"pr-review-{num}"
+    WORKTREES_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        run(["git", "fetch", "origin", branch], cwd=REPO_ROOT)
+        if worktree.exists():
+            run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
+        run(
+            ["git", "worktree", "add", "--detach", str(worktree), f"origin/{branch}"],
+            cwd=REPO_ROOT,
+        )
+
+        prompt = build_review_fix_prompt(pr, issue, verdict, rounds)
+        log(f"[PR #{num}] Running local pi worker ({BASALT_MODEL}) on review findings...")
+        rc, output = run_pi_worker(prompt, worktree, f"p4hub-worker-pr-{num}-review{rounds}")
+        if rc != 0:
+            log(f"[PR #{num}] Review-fix worker error: {output[:300]}")
+            return False
+
+        ok, gate_msg = run_verification_gate(worktree)
+        if not ok:
+            log(f"[PR #{num}] Verification gate failed on review fixes: {gate_msg[:300]}")
+            return False
+
+        diff = run(["git", "status", "--porcelain"], cwd=worktree).stdout.strip()
+        if not diff:
+            log(f"[PR #{num}] Review-fix worker produced no changes.")
+            return False
+
+        run(["git", "add", "-A"], cwd=worktree)
+        run(["git", "commit", "-m", f"fix: address review feedback for {branch}"], cwd=worktree)
+        push_res = run(["git", "push", "origin", f"HEAD:{branch}"], cwd=worktree, check=False)
+        if push_res.returncode != 0:
+            detail = (push_res.stderr or push_res.stdout or "git push failed").strip()
+            log(f"[PR #{num}] {detail[:300]}")
+            return False
+        log(
+            f"[PR #{num}] Pushed review fixes to {branch}; "
+            "CI and a fresh Neon review will re-run on the new SHA."
+        )
+        return True
+    finally:
+        if worktree.exists():
+            run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
+
+
+def review_single_pr(pr: dict, state: dict) -> bool:
+    """Review one open factory PR with the isolated Gemini reviewer and act on the verdict."""
+    num = pr["number"]
+    head = pr.get("headRefOid") or "unknown"
+    url = pr.get("url", "")
+    key = str(num)
+    entry = state.setdefault(key, {})
+    log(f"[PR #{num}] Reviewing head {head[:12]} with isolated {REVIEW_MODEL} reviewer...")
+
+    issue = fetch_linked_issue(pr)
+    if issue is None:
+        log(
+            f"[PR #{num}] Linked issue missing or not authored by an allowlisted "
+            "maintainer; skipping review."
+        )
+        return True
+
+    prompt = build_review_prompt(pr, issue, fetch_pr_diff(num))
+    rc, output, quota_hit = run_gemini_pr_review(prompt)
+    if quota_hit:
+        log(
+            f"[PR #{num}] Gemini quota hit during review; cooldown recorded. "
+            "Leaving PR open without needs-human; will retry once quota replenishes."
+        )
+        return True
+    if rc != 0:
+        log(f"[PR #{num}] Reviewer failed: {output[:300]}")
+        return False
+
+    verdict = parse_review_json(output)
+    if verdict is None:
+        log(f"[PR #{num}] Could not parse reviewer JSON verdict; skipping this round.")
+        return False
+
+    decision = str(verdict.get("verdict", "")).upper()
+    summary = str(verdict.get("summary", "")).strip()
+
+    if decision == "APPROVE":
+        entry["approved_sha"] = head
+        entry["last_reviewed_sha"] = head
+        save_pr_review_state(state)
+        run(
+            [
+                "gh",
+                "pr",
+                "comment",
+                str(num),
+                "--repo",
+                REPO,
+                "--body",
+                f"Reviewed & approved by Gemini Neon (XHigh) (`{REVIEW_MODEL}`).\n\n"
+                f"{summary[:2000] or '(no summary returned)'}",
+            ],
+            check=False,
+        )
+        log(f"[PR #{num}] APPROVED by {REVIEW_MODEL}.")
+        if AUTO_MERGE:
+            am_res = run(
+                [
+                    "gh",
+                    "pr",
+                    "merge",
+                    url,
+                    "--repo",
+                    REPO,
+                    "--auto",
+                    "--squash",
+                    "--delete-branch",
+                ],
+                check=False,
+            )
+            if am_res.returncode == 0:
+                log(f"[PR #{num}] Armed GitHub auto-merge (squash) after review approval.")
+            else:
+                log(
+                    f"[PR #{num}] Could not arm auto-merge: "
+                    f"{(am_res.stderr or am_res.stdout).strip()[:200]}"
+                )
+        return True
+
+    if decision != "REQUEST_CHANGES":
+        log(f"[PR #{num}] Unknown reviewer verdict '{decision}'; skipping.")
+        return False
+
+    rounds = int(entry.get("rounds", 0)) + 1
+    entry["rounds"] = rounds
+    entry["last_reviewed_sha"] = head
+    save_pr_review_state(state)
+
+    run(
+        [
+            "gh",
+            "pr",
+            "comment",
+            str(num),
+            "--repo",
+            REPO,
+            "--body",
+            f"Isolated {REVIEW_MODEL} review requested changes (round {rounds}).\n\n"
+            f"{summary[:2000]}\n\n### Findings\n{format_review_findings(verdict)[:4000]}",
+        ],
+        check=False,
+    )
+
+    if rounds > MAX_REVIEW_ROUNDS:
+        run(
+            [
+                "gh",
+                "pr",
+                "comment",
+                str(num),
+                "--repo",
+                REPO,
+                "--body",
+                f"Reached the maximum of {MAX_REVIEW_ROUNDS} review round(s) "
+                "(FACTORY_MAX_REVIEW_ROUNDS) without approval; handing off to a human maintainer.",
+            ],
+            check=False,
+        )
+        issue_num = linked_issue_number(pr)
+        if issue_num:
+            set_labels(issue_num, add=["needs-human"])
+            log(f"[PR #{num}] Linked issue #{issue_num} labeled needs-human.")
+        log(f"[PR #{num}] Stopped after {rounds} review round(s).")
+        return False
+
+    log(f"[PR #{num}] REQUEST_CHANGES (round {rounds}/{MAX_REVIEW_ROUNDS}); dispatching fix worker.")
+    return apply_review_fixes(pr, issue, verdict, rounds)
+
+
+def review_open_prs() -> bool:
+    """Isolated adversarial PR review loop: Gemini Neon (XHigh) must approve a
+    green factory PR before GitHub auto-merge is armed; REQUEST_CHANGES loops
+    back to the local worker (capped) until approved or escalated.
+    """
+    if not REVIEW_ENABLED:
+        log("PR review: disabled (FACTORY_REVIEW_ENABLED=false); skipping.")
+        return True
+
+    try:
+        prs = fetch_open_factory_prs()
+    except subprocess.CalledProcessError as exc:
+        log(f"PR review: could not list PRs: {(exc.stderr or exc.stdout or '').strip()[:200]}")
+        return False
+
+    state = load_pr_review_state()
+    candidates: list[dict] = []
+    for pr in prs:
+        num = pr["number"]
+        head = pr.get("headRefOid") or ""
+        if not pr_ci_all_success(pr):
+            log(f"[PR #{num}] CI not fully green yet; skipping review.")
+            continue
+        entry = state.get(str(num)) or {}
+        if head and head == entry.get("last_reviewed_sha"):
+            log(f"[PR #{num}] Head {head[:12]} already reviewed; skipping.")
+            continue
+        candidates.append(pr)
+
+    if not candidates:
+        log(f"PR review: no open factory PR(s) awaiting review ({len(prs)} total).")
+        return True
+
+    quota_ok, quota_msg = check_gemini_quota_available()
+    if not quota_ok:
+        log(
+            f"PR review: pausing for {len(candidates)} PR(s) — {quota_msg}. "
+            "PRs stay open without auto-merge until Gemini quota replenishes."
+        )
+        return True
+
+    all_ok = True
+    for pr in candidates:
+        if not review_single_pr(pr, state):
+            all_ok = False
+        save_pr_review_state(state)
+    return all_ok
+
+
 def sync_and_deploy_if_needed() -> None:
     """Continuous local deployment: fast-forward local main and rebuild the
     p4hub container whenever origin/main advances."""
@@ -1122,6 +1609,7 @@ def main() -> int:
         if not args.dry_run:
             sync_and_deploy_if_needed()
             recover_failed_prs()
+            review_open_prs()
 
         issues = fetch_ready_issues(issue_number=args.issue)
         if not issues:
