@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   changeMatchesQuery,
+  commitServerMatches,
   formatEpoch,
   formatLag,
   formatRole,
   formatTimestamp,
   formatUptime,
   streamKind,
+  uniqueCommitServers,
 } from './utils';
 import type { Changelist, Stream } from './types';
 
@@ -124,5 +126,72 @@ describe('changeMatchesQuery', () => {
     const sparse = change({ path: null, changeType: null, description: '' });
     expect(changeMatchesQuery(sparse, '48231')).toBe(true);
     expect(changeMatchesQuery(sparse, '//game')).toBe(false);
+  });
+});
+
+describe('commit server filtering helpers', () => {
+  it('collects unique, sorted commit server IDs from entities', () => {
+    const entities = [
+      { commitServer: 'commit-eu-central' },
+      { commitServer: 'p4-commit-01' },
+      { commitServer: 'commit-eu-central' },
+      { commitServer: 'commit-us-west' },
+    ];
+    expect(uniqueCommitServers(entities)).toEqual([
+      'commit-eu-central',
+      'commit-us-west',
+      'p4-commit-01',
+    ]);
+  });
+
+  it('returns an empty option list for empty data', () => {
+    expect(uniqueCommitServers([])).toEqual([]);
+  });
+
+  it('ignores empty and whitespace-only commit server IDs', () => {
+    const entities = [
+      { commitServer: 'commit-us-west' },
+      { commitServer: '' },
+      { commitServer: '   ' },
+      { commitServer: 'p4-commit-01' },
+      { commitServer: 'commit-us-west' },
+    ];
+    expect(uniqueCommitServers(entities)).toEqual(['commit-us-west', 'p4-commit-01']);
+    expect(uniqueCommitServers([{ commitServer: '' }, { commitServer: '  ' }])).toEqual([]);
+  });
+
+  it('treats the empty selection as the All pill matching every server', () => {
+    expect(commitServerMatches('commit-us-west', [])).toBe(true);
+    expect(commitServerMatches('commit-eu-central', [])).toBe(true);
+  });
+
+  it('matches only the selected commit servers', () => {
+    const selected = ['commit-us-west', 'commit-eu-central'];
+    expect(commitServerMatches('commit-us-west', selected)).toBe(true);
+    expect(commitServerMatches('commit-eu-central', selected)).toBe(true);
+    expect(commitServerMatches('p4-commit-01', selected)).toBe(false);
+  });
+
+  it('matches selected servers even when the entity ID has stray whitespace', () => {
+    // `uniqueCommitServers` trims IDs when building pills; matching must
+    // tolerate the same whitespace on the entity side.
+    const selected = ['commit-us-west'];
+    expect(commitServerMatches('commit-us-west', selected)).toBe(true);
+    expect(commitServerMatches('  commit-us-west  ', selected)).toBe(true);
+    expect(commitServerMatches('\tcommit-eu-central', selected)).toBe(false);
+  });
+
+  it('narrows a multi-server dataset the way the views combine filters', () => {
+    const rows = [
+      { commitServer: 'p4-commit-01', name: 'game' },
+      { commitServer: 'commit-eu-central', name: 'tools' },
+      { commitServer: 'commit-us-west', name: 'docs' },
+    ];
+    const visible = rows.filter((row) =>
+      commitServerMatches(row.commitServer, ['p4-commit-01', 'commit-us-west']),
+    );
+    expect(visible.map((row) => row.name)).toEqual(['game', 'docs']);
+    // With All selected everything stays visible again.
+    expect(rows.filter((row) => commitServerMatches(row.commitServer, []))).toHaveLength(3);
   });
 });

@@ -50,6 +50,39 @@ export function changeMatchesQuery(change: Changelist, query: string): boolean {
   );
 }
 
+/**
+ * Collects the unique, sorted commit server IDs present in a list of entities
+ * (depots, streams, changelists, ...), used to build dynamic commit-server
+ * filter options from loaded data. Empty and whitespace-only IDs are ignored
+ * so the selector never renders a blank, unlabeled pill.
+ */
+export function uniqueCommitServers<T extends { commitServer: string }>(
+  items: readonly T[],
+): string[] {
+  return [
+    ...new Set(
+      items
+        .map((item) => item.commitServer.trim())
+        .filter((commitServer) => commitServer !== ''),
+    ),
+  ].sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * Whether `commitServer` passes a multi-commit-server selection.
+ *
+ * An empty selection is the `All` pill and matches every commit server;
+ * otherwise the entity must belong to one of the selected servers. The
+ * entity ID is trimmed so it matches the normalized pills produced by
+ * `uniqueCommitServers` even when it carries stray whitespace.
+ */
+export function commitServerMatches(
+  commitServer: string,
+  selected: readonly string[],
+): boolean {
+  return selected.length === 0 || selected.includes(commitServer.trim());
+}
+
 /** Human-readable label for every official Helix Core server/service role. */
 export function formatRole(role: ServerRole): string {
   switch (role) {

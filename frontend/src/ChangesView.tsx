@@ -1,7 +1,13 @@
 import { GitPullRequestArrow, RefreshCw, Search } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Changelist } from './types';
-import { changeMatchesQuery, formatTimestamp } from './utils';
+import CommitServerFilter, { CommitServerBadge } from './CommitServerFilter';
+import type { Changelist, TopologySnapshot } from './types';
+import {
+  changeMatchesQuery,
+  commitServerMatches,
+  formatTimestamp,
+  uniqueCommitServers,
+} from './utils';
 
 const LIMIT_OPTIONS = [10, 25, 50, 100, 200];
 
@@ -33,6 +39,9 @@ function ChangeRow({ change }: { change: Changelist }) {
           <GitPullRequestArrow className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
           {change.change}
         </span>
+      </td>
+      <td className="whitespace-nowrap px-4 py-3">
+        <CommitServerBadge commitServer={change.commitServer} />
       </td>
       <td className="whitespace-nowrap px-4 py-3">
         <span
@@ -85,10 +94,29 @@ export default function ChangesView() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [limit, setLimit] = useState(25);
+  // Selected commit server IDs (empty = All); options are discovered from the
+  // topology plus the loaded changelists.
+  const [selectedServers, setSelectedServers] = useState<string[]>([]);
+  // Commit server IDs reported by the topology so quieter servers with no
+  // entries in the latest `limit` changelists are still selectable.
+  const [topologyServers, setTopologyServers] = useState<string[]>([]);
+  // Commit server IDs discovered from unfiltered `/api/v1/changes` loads so
+  // selecting a single pill never collapses the other options if `/api/v1/topology`
+  // fails or resolves slowly.
+  const [knownChangeServers, setKnownChangeServers] = useState<string[]>([]);
   // Guards against out-of-order responses when `limit` changes or Refresh is
   // clicked while a slower request is still in flight.
   const requestIdRef = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
+  const topologyRequestIdRef = useRef(0);
+  const topologyControllerRef = useRef<AbortController | null>(null);
+
+  // Filter on the server before the `limit` is applied so each selected
+  // commit server contributes up to `limit` rows, not a shared slice of All.
+  const isFiltered = selectedServers.length > 0;
+  const serverParam = isFiltered
+    ? `&commitServer=${encodeURIComponent(selectedServers.join(','))}`
+    : '';
 
   const load = useCallback(async () => {
     controllerRef.current?.abort();
@@ -98,35 +126,97 @@ export default function ChangesView() {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/v1/changes?limit=${limit}`, {
+      const res = await fetch(`/api/v1/changes?limit=${limit}${serverParam}`, {
         signal: controller.signal,
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as Changelist[];
       if (requestId !== requestIdRef.current) return;
       setChanges(data);
+      if (!isFiltered) {
+        setKnownChangeServers(
+          uniqueCommitServers(data.map((change) => ({ commitServer: change.commitServer }))),
+        );
+      }
     } catch (err) {
       if (requestId !== requestIdRef.current) return;
       setError(err instanceof Error ? err.message : 'Failed to load changelists');
     } finally {
       if (requestId === requestIdRef.current) setLoading(false);
     }
-  }, [limit]);
+  }, [limit, serverParam, isFiltered]);
+
+  // Topology is fetched independently of the changelist request: a network or
+  // JSON failure only shrinks the pill list, it can never replace the view
+  // with an error banner. Previously discovered servers are kept on failure
+  // so pills (and the current selection) survive a transient topology outage.
+  const loadTopology = useCallback(async () => {
+    topologyControllerRef.current?.abort();
+    const controller = new AbortController();
+    topologyControllerRef.current = controller;
+    const requestId = ++topologyRequestIdRef.current;
+    try {
+      const res = await fetch('/api/v1/topology', { signal: controller.signal });
+      if (!res.ok) return;
+      const topology = (await res.json()) as TopologySnapshot;
+      if (requestId !== topologyRequestIdRef.current) return;
+      setTopologyServers(topology.groups.map((group) => group.commitServer.id));
+    } catch {
+      // Keep any previously discovered commit servers.
+    }
+  }, []);
 
   useEffect(() => {
     void load();
     return () => {
-      // Abort in-flight requests and invalidate their results when `limit`
-      // changes or on unmount so a stale response can never overwrite state.
+      // Abort in-flight requests and invalidate their results when `limit` or
+      // the commit server selection changes or on unmount, so a stale
+      // response can never overwrite state.
       controllerRef.current?.abort();
       requestIdRef.current += 1;
     };
   }, [load]);
 
+  // Topology is loaded once on mount (and on explicit Refresh); changing the
+  // `limit` or commit server selection never re-fetches it.
+  useEffect(() => {
+    void loadTopology();
+    return () => {
+      topologyControllerRef.current?.abort();
+      topologyRequestIdRef.current += 1;
+    };
+  }, [loadTopology]);
+
+  // Commit server pills discovered from topology, unfiltered changelist loads,
+  // and currently loaded changelists.
+  const commitServerOptions = useMemo(
+    () =>
+      uniqueCommitServers([
+        ...changes.map((change) => ({ commitServer: change.commitServer })),
+        ...knownChangeServers.map((commitServer) => ({ commitServer })),
+        ...topologyServers.map((commitServer) => ({ commitServer })),
+      ]),
+    [changes, knownChangeServers, topologyServers],
+  );
+  // Prune stale selections (a server that dropped out after a refresh or
+  // limit change) from state so a stale choice cannot silently reactivate
+  // when it reappears.
+  useEffect(() => {
+    setSelectedServers((current) => {
+      const pruned = current.filter((server) => commitServerOptions.includes(server));
+      return pruned.length === current.length ? current : pruned;
+    });
+  }, [commitServerOptions]);
+
   const query = search.trim().toLowerCase();
   const filtered = useMemo(
-    () => changes.filter((change) => changeMatchesQuery(change, query)),
-    [changes, query],
+    () =>
+      changes.filter(
+        (change) =>
+          commitServerMatches(change.commitServer, selectedServers) &&
+          changeMatchesQuery(change, query),
+      ),
+    [changes, selectedServers, query],
   );
 
   return (
@@ -161,7 +251,10 @@ export default function ChangesView() {
           </label>
           <button
             type="button"
-            onClick={() => void load()}
+            onClick={() => {
+              void load();
+              void loadTopology();
+            }}
             className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -169,6 +262,12 @@ export default function ChangesView() {
           </button>
         </div>
       </div>
+
+      <CommitServerFilter
+        servers={commitServerOptions}
+        selected={selectedServers}
+        onChange={setSelectedServers}
+      />
 
       {error && (
         <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-700 dark:text-rose-200">
@@ -194,10 +293,11 @@ export default function ChangesView() {
 
           {filtered.length > 0 ? (
             <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900/70 dark:shadow-none">
-              <table className="w-full min-w-[48rem] border-collapse text-left">
+              <table className="w-full min-w-[56rem] border-collapse text-left">
                 <thead>
                   <tr className="border-b border-slate-200 text-xs uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:text-slate-400">
                     <th scope="col" className="px-4 py-3 font-medium">CL</th>
+                    <th scope="col" className="px-4 py-3 font-medium">Commit Server</th>
                     <th scope="col" className="px-4 py-3 font-medium">Status</th>
                     <th scope="col" className="px-4 py-3 font-medium">User</th>
                     <th scope="col" className="px-4 py-3 font-medium">Client</th>
@@ -207,7 +307,10 @@ export default function ChangesView() {
                 </thead>
                 <tbody>
                   {filtered.map((change) => (
-                    <ChangeRow key={change.change} change={change} />
+                    <ChangeRow
+                      key={`${change.commitServer}:${change.change}`}
+                      change={change}
+                    />
                   ))}
                 </tbody>
               </table>
@@ -216,7 +319,7 @@ export default function ChangesView() {
             <p className="text-sm text-slate-500 dark:text-slate-400">
               {changes.length === 0
                 ? 'No recent changelists found.'
-                : 'No changelists match the current search.'}
+                : 'No changelists match the current search or commit server filter.'}
             </p>
           )}
         </section>
