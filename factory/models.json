@@ -1,0 +1,20 @@
+{
+  "providers": {
+    "basalt": {
+      "name": "Basalt (Local)",
+      "baseUrl": "http://basalt.noeg.ai:8080/v1",
+      "api": "openai-completions",
+      "apiKey": "$BASALT_API_KEY",
+      "models": [
+        {
+          "id": "qwen4",
+          "name": "Qwen 4 (Basalt Local)",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": 131072,
+          "maxTokens": 16384
+        }
+      ]
+    }
+  }
+}
