@@ -1,1 +1,18 @@
 @import "tailwindcss";
+
+/*
+ * Class-based dark mode (Tailwind v4): every `dark:*` utility activates when
+ * an ancestor carries the `dark` class (the <html> element toggled by
+ * src/theme.ts and the inline pre-paint script in index.html), instead of
+ * Tailwind v4's default `prefers-color-scheme` media query.
+ */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Let native controls (selects, scrollbars) follow the active theme. */
+:root {
+  color-scheme: light;
+}
+
+.dark {
+  color-scheme: dark;
+}
