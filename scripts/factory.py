@@ -1167,21 +1167,52 @@ def build_review_prompt(pr: dict, issue: dict, diff: str) -> str:
     )
 
 
+REVIEW_JSON_SCHEMA = json.dumps(
+    {
+        "type": "object",
+        "required": ["verdict", "summary", "findings"],
+        "properties": {
+            "verdict": {"type": "string", "enum": ["APPROVE", "REQUEST_CHANGES"]},
+            "summary": {"type": "string"},
+            "findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["severity", "file", "comment"],
+                    "properties": {
+                        "severity": {"type": "string", "enum": ["high", "medium", "low"]},
+                        "file": {"type": "string"},
+                        "comment": {"type": "string"},
+                    },
+                },
+            },
+        },
+    },
+    separators=(",", ":"),
+)
+
+
 def parse_review_json(text: str) -> dict | None:
-    """Robustly extract the reviewer's JSON verdict, even when wrapped in ```json fences."""
-    fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
-    candidate = fence.group(1) if fence else text
-    start, end = candidate.find("{"), candidate.rfind("}")
-    if start == -1 or end <= start:
-        return None
-    try:
-        data = json.loads(candidate[start : end + 1])
-    except ValueError:
-        return None
-    if not isinstance(data, dict):
-        return None
-    if str(data.get("verdict", "")).upper() in ("APPROVE", "REQUEST_CHANGES"):
-        return data
+    """Robustly extract the reviewer's JSON verdict from raw JSON or fenced blocks."""
+    candidates: list[str] = []
+    # Check fenced code blocks from last to first (in case prose includes earlier code snippets)
+    for match in reversed(list(re.finditer(r"```(?:json)?\s*(.*?)```", text, re.DOTALL))):
+        candidates.append(match.group(1).strip())
+    candidates.append(text.strip())
+
+    decoder = json.JSONDecoder()
+    for candidate in candidates:
+        # Try scanning every '{' from last to first so earlier braces don't break decoding
+        for idx in reversed([m.start() for m in re.finditer(r"\{", candidate)]):
+            try:
+                data, _ = decoder.raw_decode(candidate, idx)
+            except ValueError:
+                continue
+            if isinstance(data, dict) and str(data.get("verdict", "")).upper() in (
+                "APPROVE",
+                "REQUEST_CHANGES",
+            ):
+                return data
     return None
 
 
@@ -1212,6 +1243,8 @@ def run_gemini_pr_review(prompt: str) -> tuple[int, str, bool]:
                 "--sandbox",
                 "--model",
                 REVIEW_MODEL,
+                "--json-schema",
+                REVIEW_JSON_SCHEMA,
                 "-p",
                 prompt,
             ],
