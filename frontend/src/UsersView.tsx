@@ -140,33 +140,52 @@ export default function UsersView() {
   // the backend also accepts the same values via `commitServer`, which
   // matches `commitGroup`, `serverId`, or the commit server name.
   const isFiltered = selectedServers.length > 0;
-  const serverParam = isFiltered
-    ? `&commitGroup=${encodeURIComponent(selectedServers.join(','))}`
-    : '';
 
-  const load = useCallback(async () => {
-    controllerRef.current?.abort();
-    const controller = new AbortController();
-    controllerRef.current = controller;
-    const requestId = ++requestIdRef.current;
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await fetch(`/api/v1/users${serverParam}`, { signal: controller.signal });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as P4User[];
-      if (requestId !== requestIdRef.current) return;
-      setUsers(data);
-      if (!isFiltered) {
-        setKnownUserServers(uniqueCommitServers(data));
+  // Builds the `/api/v1/users` request URL with a proper `?`-delimited query
+  // string (never a bare `&commitGroup=...` suffix) so filtered requests are
+  // always valid paths. `refresh=true` bypasses the backend cache on explicit
+  // user-triggered refreshes.
+  const buildUsersUrl = useCallback(
+    (refresh: boolean) => {
+      const params = new URLSearchParams();
+      if (isFiltered) {
+        params.set('commitGroup', selectedServers.join(','));
       }
-    } catch (err) {
-      if (requestId !== requestIdRef.current) return;
-      setError(err instanceof Error ? err.message : 'Failed to load users');
-    } finally {
-      if (requestId === requestIdRef.current) setLoading(false);
-    }
-  }, [serverParam, isFiltered]);
+      if (refresh) {
+        params.set('refresh', 'true');
+      }
+      const query = params.toString();
+      return `/api/v1/users${query ? `?${query}` : ''}`;
+    },
+    [isFiltered, selectedServers],
+  );
+
+  const load = useCallback(
+    async (refresh = false) => {
+      controllerRef.current?.abort();
+      const controller = new AbortController();
+      controllerRef.current = controller;
+      const requestId = ++requestIdRef.current;
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await fetch(buildUsersUrl(refresh), { signal: controller.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = (await res.json()) as P4User[];
+        if (requestId !== requestIdRef.current) return;
+        setUsers(data);
+        if (!isFiltered) {
+          setKnownUserServers(uniqueCommitServers(data));
+        }
+      } catch (err) {
+        if (requestId !== requestIdRef.current) return;
+        setError(err instanceof Error ? err.message : 'Failed to load users');
+      } finally {
+        if (requestId === requestIdRef.current) setLoading(false);
+      }
+    },
+    [buildUsersUrl, isFiltered],
+  );
 
   // Topology is fetched independently of the users request: a network or JSON
   // failure only shrinks the pill list, it can never replace the view with an
@@ -263,7 +282,8 @@ export default function UsersView() {
         <button
           type="button"
           onClick={() => {
-            void load();
+            // Explicit user refresh must bypass the backend cache TTL.
+            void load(true);
             void loadTopology();
           }}
           className="inline-flex items-center gap-1.5 self-start rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500"
