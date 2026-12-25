@@ -64,6 +64,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKTREES_DIR = REPO_ROOT.parent / f"{REPO_ROOT.name}-worktrees"
 LOCK_FILE = Path(os.environ.get("FACTORY_LOCK_FILE", "/tmp/p4hub-factory.lock"))
 AUTO_DEPLOY = os.environ.get("FACTORY_AUTO_DEPLOY", "true").strip().lower()
+AUTO_MERGE = os.environ.get("FACTORY_AUTO_MERGE", "true").strip().lower() not in (
+    "false",
+    "0",
+)
 DEPLOY_STATE_FILE = Path(os.environ.get("FACTORY_DEPLOY_STATE_FILE", "/tmp/p4hub-deployed.sha"))
 
 
@@ -589,6 +593,26 @@ def process_issue(issue: dict) -> bool:
         )
         pr_url = pr_res.stdout.strip()
         print(f"[#{num}] Opened PR: {pr_url}")
+        if AUTO_MERGE:
+            am_res = run(
+                [
+                    "gh",
+                    "pr",
+                    "merge",
+                    pr_url,
+                    "--repo",
+                    REPO,
+                    "--auto",
+                    "--squash",
+                    "--delete-branch",
+                ],
+                cwd=worktree,
+                check=False,
+            )
+            if am_res.returncode == 0:
+                log(f"[#{num}] Enabled GitHub auto-merge (squash) on {pr_url}")
+            else:
+                log(f"[#{num}] Could not enable auto-merge: {(am_res.stderr or am_res.stdout).strip()[:200]}")
         set_labels(num, remove=["in-progress", "ready"])
         return True
 
