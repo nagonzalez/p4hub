@@ -717,24 +717,47 @@ pub fn changelist_from_record(record: &HashMap<String, String>) -> Option<Change
     })
 }
 
+/// Returns the next quote-aware token of `s` plus the remaining string.
+///
+/// Real `p4 -ztag triggers -o` tables double-quote fields that contain
+/// spaces (e.g. a depot path like `"//depot/My Project/..."`), so a plain
+/// `split_whitespace()` would corrupt them. A quoted token yields its
+/// content with the surrounding quotes stripped; an unterminated quote
+/// consumes the rest of the string as a single token.
+fn next_trigger_token(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        return match rest.find('"') {
+            Some(end) => Some((&rest[..end], &rest[end + 1..])),
+            None => Some((rest, "")),
+        };
+    }
+    let end = s.find(char::is_whitespace).unwrap_or(s.len());
+    Some((&s[..end], &s[end..]))
+}
+
 /// Parses one `TriggersN` triggers-table entry (`<name> <type> <path>
 /// <command>`) into a typed [`Trigger`].
 ///
 /// `p4 -ztag triggers -o` reports the triggers spec as a single record whose
 /// indexed `Triggers0`, `Triggers1`, ... fields each hold one table entry. The
-/// first three whitespace-separated tokens are the trigger name, type (e.g.
-/// `change-commit`, `change-content`, `form-in`), and path; everything after
-/// them is the command (which may itself contain spaces, e.g. arguments like
-/// `%a %g`). Entries with fewer than three tokens are skipped. The entry
-/// keeps its table `index` (the numeric suffix of `TriggersN`) so consumers
-/// can order and key rows even when the same trigger name repeats on
-/// consecutive lines.
+/// first three tokens are the trigger name, type (e.g. `change-commit`,
+/// `change-content`, `form-in`), and path; they are scanned quote-aware
+/// because paths containing spaces arrive double-quoted (e.g. `"//depot/My
+/// Project/..."`). Everything after the third token is the command, taken
+/// verbatim (only trimmed) so consecutive whitespace inside the command --
+/// and any quoting Perforce applied to it -- is preserved exactly. Entries
+/// with fewer than three tokens are skipped. The entry keeps its table
+/// `index` (the numeric suffix of `TriggersN`) so consumers can order and key
+/// rows even when the same trigger name repeats on consecutive lines.
 fn trigger_from_entry(index: usize, entry: &str) -> Option<Trigger> {
-    let mut tokens = entry.split_whitespace();
-    let name = tokens.next()?;
-    let trigger_type = tokens.next()?;
-    let path = tokens.next()?;
-    let command = tokens.collect::<Vec<_>>().join(" ");
+    let (name, rest) = next_trigger_token(entry)?;
+    let (trigger_type, rest) = next_trigger_token(rest)?;
+    let (path, rest) = next_trigger_token(rest)?;
+    let command = rest.trim().to_string();
     Some(Trigger {
         commit_server: String::new(),
         commit_group: String::new(),
@@ -774,6 +797,21 @@ pub fn triggers_from_record(record: &HashMap<String, String>) -> Vec<Trigger> {
         .into_iter()
         .filter_map(|(index, value)| trigger_from_entry(index, value))
         .collect()
+}
+
+/// True when `err` is a per-server privileges refusal (e.g. `triggers` is
+/// super/admin-only on that commit server) rather than a transport or
+/// execution failure. `p4` reports refusals as "User <name> does not have
+/// permission for that command." or "Access for user <name> has been
+/// denied."; other error kinds are always treated as real failures.
+fn is_permission_denied(err: &P4Error) -> bool {
+    match err {
+        P4Error::CommandFailed(message) => {
+            let lowered = message.to_lowercase();
+            lowered.contains("permission") || lowered.contains("access has been denied")
+        }
+        _ => false,
+    }
 }
 
 /// True when `version` carries a real server version rather than the
@@ -1009,31 +1047,64 @@ impl P4Client for CliP4Client {
         ordered.sort_by_key(|(index, _, _)| *index);
 
         let mut triggers = Vec::new();
+        let mut succeeded = 0usize;
+        // Failures are kept per-server so the total-failure guard below can
+        // tell a graceful permission skip from a transport/execution error.
+        let mut failures: Vec<(String, P4Error)> = Vec::new();
         for (_, target, result) in ordered {
-            let records = match result {
-                Ok(records) => records,
-                Err(err) => {
-                    tracing::warn!(
-                        commit_server = %target.id,
-                        %err,
-                        "p4 -ztag triggers -o failed on one commit server; skipping it so the remaining commit servers still report their triggers"
-                    );
-                    continue;
+            match result {
+                Ok(records) => {
+                    succeeded += 1;
+                    for record in &records {
+                        // Every `TriggersN` entry is preserved in table order:
+                        // a trigger name may legitimately repeat on
+                        // consecutive lines (e.g. one mapping per depot path),
+                        // so entries are never deduplicated.
+                        for mut trigger in triggers_from_record(record) {
+                            trigger.commit_server.clone_from(&target.id);
+                            trigger.commit_group.clone_from(&target.commit_group);
+                            trigger.server_id.clone_from(&target.id);
+                            triggers.push(trigger);
+                        }
+                    }
                 }
-            };
-            for record in &records {
-                // Every `TriggersN` entry is preserved in table order: a
-                // trigger name may legitimately repeat on consecutive lines
-                // (e.g. one mapping per depot path), so entries are never
-                // deduplicated.
-                for mut trigger in triggers_from_record(record) {
-                    trigger.commit_server.clone_from(&target.id);
-                    trigger.commit_group.clone_from(&target.commit_group);
-                    trigger.server_id.clone_from(&target.id);
-                    triggers.push(trigger);
-                }
+                Err(err) => failures.push((target.id, err)),
             }
         }
+
+        // Permission-denied commit servers are skipped gracefully so the
+        // remaining servers still report their triggers (requirement:
+        // `triggers` is super/admin-only on some deployments). But when
+        // *every* selected server fails and at least one failure is a
+        // transport/execution error rather than a privilege refusal, the
+        // failure must surface instead of being swallowed as an empty list
+        // (which the cache would persist and the UI would render as
+        // "No triggers found." instead of its error banner).
+        let mut transport_failures: Vec<String> = Vec::new();
+        for (server, err) in &failures {
+            if is_permission_denied(err) {
+                tracing::warn!(
+                    commit_server = %server,
+                    %err,
+                    "p4 -ztag triggers -o was refused on this commit server (insufficient privileges); skipping it so the remaining commit servers still report their triggers"
+                );
+            } else {
+                transport_failures.push(format!("{server}: {err}"));
+                tracing::warn!(
+                    commit_server = %server,
+                    %err,
+                    "p4 -ztag triggers -o failed on this commit server"
+                );
+            }
+        }
+
+        if succeeded == 0 && !transport_failures.is_empty() {
+            return Err(P4Error::CommandFailed(format!(
+                "p4 -ztag triggers -o failed on every selected commit server: {}",
+                transport_failures.join("; ")
+            )));
+        }
+
         Ok(triggers)
     }
 }
@@ -1043,7 +1114,8 @@ mod tests {
     use super::{
         changelist_from_record, depot_from_record, node_from_info, parse_ztag,
         server_node_from_record, server_role_from_service_token, server_role_from_services,
-        server_role_from_type, stream_from_record, triggers_from_record, HealthStatus, ServerRole,
+        server_role_from_type, stream_from_record, trigger_from_entry, triggers_from_record,
+        HealthStatus, ServerRole,
     };
     use crate::p4::{group_by_commit_server, summarize_servers};
     use std::collections::HashMap;
@@ -1211,6 +1283,44 @@ mod tests {
         assert_eq!(guard.trigger_type, "form-in");
         assert_eq!(guard.path, "*");
         assert_eq!(guard.command, "");
+    }
+
+    /// Real `p4 -ztag triggers -o` tables double-quote depot paths (and may
+    /// double-quote commands) that contain spaces; a naive whitespace split
+    /// would chop such entries in half.
+    #[test]
+    fn trigger_from_entry_is_quote_aware_for_paths_and_commands() {
+        // Quoted path with embedded spaces stays a single token, and the
+        // command after it is preserved verbatim.
+        let trigger = trigger_from_entry(
+            0,
+            "audit-project change-commit \"//depot/My Project/...\" /usr/local/bin/audit %a %g",
+        )
+        .expect("quoted path entry");
+        assert_eq!(trigger.name, "audit-project");
+        assert_eq!(trigger.trigger_type, "change-commit");
+        assert_eq!(trigger.path, "//depot/My Project/...");
+        assert_eq!(trigger.command, "/usr/local/bin/audit %a %g");
+
+        // A quoted command is taken verbatim: the remaining trimmed
+        // substring (quotes included) is never re-split or whitespace-collapsed.
+        let trigger = trigger_from_entry(
+            1,
+            "notify change-submit //depot/... \"cmd arg  %a\"   trailing",
+        )
+        .expect("quoted command entry");
+        assert_eq!(trigger.path, "//depot/...");
+        assert_eq!(trigger.command, "\"cmd arg  %a\"   trailing");
+
+        // An unquoted path with consecutive whitespace in the command is not
+        // collapsed either.
+        let trigger =
+            trigger_from_entry(2, "guard form-in *   /bin/echo    hello    world").expect("entry");
+        assert_eq!(trigger.path, "*");
+        assert_eq!(trigger.command, "/bin/echo    hello    world");
+
+        // Entries with fewer than three tokens are still skipped.
+        assert!(trigger_from_entry(3, "only-two tokens").is_none());
     }
 
     #[test]
@@ -3133,6 +3243,85 @@ esac"#,
                 .await
                 .expect("no matching commit server")
                 .is_empty());
+        }
+
+        /// When **every** selected commit server fails with a transport or
+        /// execution error (not a privilege refusal), the failure must surface
+        /// instead of being swallowed as an empty list: `CachedP4Client` would
+        /// cache the empty result and the UI would render "No triggers found."
+        /// instead of its error banner.
+        #[tokio::test]
+        async fn list_triggers_surfaces_total_transport_failure() {
+            let _guard = fake_p4_script_lock().lock().await;
+            // Both connections reject `triggers -o` with a transport-style
+            // error that says nothing about permissions.
+            let binary = write_fake_p4(
+                "multi-commit-triggers-transport-fail",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s
+' '... serverID commit-a' ;;
+  *) printf '%s
+' '... serverID commit-b' ;;
+  esac
+  ;;
+*triggers*) echo 'Connect to server failed.' >&2
+  exit 1 ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let err = client
+                .list_triggers(None)
+                .await
+                .expect_err("total failure must surface as an error");
+            let message = err.to_string();
+            assert!(
+                message.contains("commit-a") && message.contains("commit-b"),
+                "error must name every failing commit server: {message}"
+            );
+
+            // The same happens when filtering narrows the fan-out to a single
+            // failing server.
+            assert!(client
+                .list_triggers(Some(&filters("commit-a")))
+                .await
+                .is_err());
+        }
+
+        /// A partial failure (one commit server unreachable, another healthy)
+        /// still returns the healthy server's triggers: only a *total*
+        /// transport failure becomes an error.
+        #[tokio::test]
+        async fn list_triggers_partial_transport_failure_keeps_healthy_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "multi-commit-triggers-partial-fail",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s
+' '... serverID commit-a' ;;
+  *) printf '%s
+' '... serverID commit-b' ;;
+  esac
+  ;;
+*triggers*)
+  case "$*" in
+  *p4a*) printf '%s
+' '... Triggers0 change-submit-notify change-submit //game/... /usr/local/bin/notify' ;;
+  *) echo 'Connect to server failed.' >&2
+      exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let triggers = client.list_triggers(None).await.expect("triggers");
+            assert_eq!(triggers.len(), 1);
+            assert_eq!(triggers[0].commit_server, "commit-a");
         }
     }
 }
