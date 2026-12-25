@@ -155,7 +155,7 @@ The orchestrator deliberately has **no global tick lock**. Instead, every stage 
 | Lock | Scope | Guarantees |
 | :--- | :--- | :--- |
 | `deploy.lock` | Auto-deploy (`sync_and_deploy_if_needed()`) | Fast-forwards local `main` and rebuilds the container without ever waiting on workers or reviews; an overlapping tick skips the deploy cleanly. |
-| `pr-<num>.lock` | One pull request — shared by CI auto-recovery (`recover_failed_prs()`) and the Neon review/fix loop (`review_single_pr()`, `retry_deferred_review_fix()`) | The same PR is never recovered, reviewed, or fix-looped concurrently by two ticks, while **distinct PRs run fully concurrently** (reviews bounded by `FACTORY_REVIEW_CONCURRENCY`, default **3**). A newly opened, CI-green PR is picked up immediately even while other workers are still running. |
+| `pr-<num>.lock` | One pull request — shared by CI auto-recovery (`recover_failed_prs()`, tagged `recovery`) and the Neon review/fix loop (`review_single_pr()`, `retry_deferred_review_fix()`, tagged `review`) | The same PR is never recovered, reviewed, or fix-looped concurrently by two ticks, while **distinct PRs run fully concurrently**. Review-tagged locks are counted live across overlapping ticks, so the TOTAL number of in-flight Neon reviews never exceeds `FACTORY_REVIEW_CONCURRENCY` (default **3**): each tick caps its review dispatch to `max(0, FACTORY_REVIEW_CONCURRENCY − active review locks)`. A newly opened, CI-green PR is picked up immediately even while other workers are still running. |
 | `issue-<num>.lock` | One issue dispatch (`process_issue()`) | Never double-dispatches the same issue. While held, the lock file records the worker tier (`basalt` or `burst`), enabling **live slot counting**: each tick counts the `issue-*.lock` flocks currently held per tier, subtracts them from `BASALT_MAX_CONCURRENCY` (2) / `FACTORY_BURST_CONCURRENCY` (4), and skips issues whose lock is already live. A slot freed mid-flight is therefore refillable on the very next tick without waiting for sibling workers to finish. |
 
 Safety properties:
@@ -163,11 +163,13 @@ Safety properties:
 - **No double-dispatch / no double-review:** both guards are non-blocking `fcntl.flock` acquisitions — a tick that cannot take `issue-<N>.lock` or `pr-<N>.lock` skips the item this tick (a clean skip, never a failure).
 - **Caps hold across overlapping ticks:** live tier counting keeps total Basalt and cloud-burst usage within `BASALT_MAX_CONCURRENCY` / `FACTORY_BURST_CONCURRENCY` even when several ticks run at once; the in-process `BASALT_WORKER_SEMAPHORE` additionally caps Basalt within a single tick.
 - **Crash-safe cleanup:** `flock` lives on the open file descriptor and is released by the kernel automatically on process exit or crash — no PID files, no stale-lock surgery. Stale `issue-*.lock` metadata files (detected as unheld while probing) are removed safely.
+- **No flock + unlink double-acquire:** after every successful `flock`, acquisition re-verifies that the lock path still resolves to the locked inode (`os.fstat` vs `os.stat`) and retries on a fresh open if a concurrent stale-lock cleanup unlinked it; the cleaner likewise re-verifies the inode before `unlink()`. Mutual exclusion therefore holds even when probing races acquisition.
+- **No lost updates on shared state:** `FACTORY_PR_RECOVERY_STATE_FILE` / `FACTORY_REVIEW_STATE_FILE` are mutated only through short-lived read-modify-write helpers (`update_pr_recovery_state()` / `update_pr_review_state()`) that take a blocking flock on a sidecar lock file, freshly load the JSON from disk, apply the per-PR mutation, and atomically replace the file (temp file + `os.replace`) — overlapping ticks recovering/reviewing distinct PRs can never clobber each other's attempt counts, round counters, approved SHAs, or deferred fix verdicts.
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `FACTORY_STATE_DIR` | `"/tmp/p4hub-factory"` | Directory holding the independent `deploy.lock`, `issue-<N>.lock`, and `pr-<N>.lock` flocks. |
-| `FACTORY_REVIEW_CONCURRENCY` | `"3"` | Max open PRs reviewed concurrently per tick (reviews also run in parallel with Basalt issue dispatch). |
+| `FACTORY_REVIEW_CONCURRENCY` | `"3"` | Max open PRs under review concurrently across ALL overlapping ticks (live `review`-tagged `pr-<N>.lock` counting caps each tick's dispatch; reviews also run in parallel with Basalt issue dispatch). |
 
 ---
 
@@ -287,7 +289,7 @@ Because the review gates auto-merge, when `FACTORY_REVIEW_ENABLED` is true the o
 | `FACTORY_REVIEW_MODEL` | `"gemini-4-neon-medium"` | Antigravity model used for the isolated reviewer (Gemini pool preferred). |
 | `FACTORY_CLAUDE_REVIEW_MODEL` | `"claude-opus-5-5-medium"` | Claude fallback reviewer used when the Gemini quota pool is exhausted or in cooldown. |
 | `FACTORY_MAX_REVIEW_ROUNDS` | `"2"` | Max REQUEST_CHANGES fix rounds before escalating to `needs-human`. |
-| `FACTORY_REVIEW_CONCURRENCY` | `"3"` | Max open PRs reviewed concurrently (each guarded by its own `pr-<N>.lock`). |
+| `FACTORY_REVIEW_CONCURRENCY` | `"3"` | Max open PRs under review concurrently across all overlapping ticks (each guarded by its own `review`-tagged `pr-<N>.lock`; per-tick dispatch is capped by the live count). |
 | `FACTORY_REVIEW_STATE_FILE` | `"/tmp/p4hub-pr-reviews.json"` | Per-PR round counters and approved/reviewed head SHAs. |
 
 Related settings reused by the loop: `FACTORY_AGY_BIN`, `FACTORY_GEMINI_MIN_QUOTA_PCT`, `FACTORY_CLAUDE_MIN_QUOTA_PCT`, `FACTORY_GEMINI_COOLDOWN_SECONDS`, `FACTORY_GEMINI_COOLDOWN_FILE`, `FACTORY_CLAUDE_COOLDOWN_FILE`, `FACTORY_REVIEW_ESCALATE_MODEL`, `FACTORY_CLAUDE_ESCALATE_MODEL`, `FACTORY_AUTO_MERGE`, `BASALT_MODEL`.

@@ -17,8 +17,10 @@ green, Gemini Neon (XHigh) reviews it read-only in a fresh `agy` context
 (AGENTS.md + linked issue + PR diff only). APPROVE arms GitHub auto-merge;
 REQUEST_CHANGES is sent back to the local `pi` (qwen4) worker to fix, capped
 via FACTORY_MAX_REVIEW_ROUNDS and tracked in FACTORY_REVIEW_STATE_FILE. Open
-PRs are reviewed concurrently (FACTORY_REVIEW_CONCURRENCY) and in parallel
-with local Basalt issue dispatch; when the local round cap is exhausted, one
+PRs are reviewed concurrently (FACTORY_REVIEW_CONCURRENCY, enforced across
+overlapping ticks via live "review"-tagged pr-<N>.lock counting) and in
+parallel with local Basalt issue dispatch; when the local round cap is
+exhausted, one
 final fix round is escalated to the cloud (FACTORY_REVIEW_ESCALATE_MODEL)
 before labeling needs-human. Set FACTORY_REVIEW_ENABLED=false to keep the old
 immediate auto-merge behavior.
@@ -64,7 +66,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
-import copy
 import fcntl
 import http.client
 import json
@@ -79,7 +80,7 @@ import time
 import urllib.error
 import urllib.request
 from typing import TextIO
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -238,11 +239,15 @@ CLAUDE_ESCALATE_MODEL = os.environ.get(
 PR_REVIEW_STATE_FILE = Path(
     os.environ.get("FACTORY_REVIEW_STATE_FILE", "/tmp/p4hub-pr-reviews.json")
 )
-# Guards PR_REVIEW_STATE_FILE writes AND all mutations/reads of the shared
-# review state dict: review_open_prs() reviews PRs on a ThreadPoolExecutor.
-# Reentrant so a locked state-mutation block can call save_pr_review_state()
-# (which re-acquires the same lock) without deadlocking.
-REVIEW_STATE_LOCK = threading.RLock()
+# Cross-process safety: PR_RECOVERY_STATE_FILE and PR_REVIEW_STATE_FILE are
+# shared by overlapping factory ticks that recover/review DISTINCT PRs
+# concurrently (guarded per item by pr-<N>.lock, never by a global lock). A
+# load-once/overwrite-whole-file pattern would therefore lose updates: the
+# later writer would clobber the other tick's attempt counts, review round
+# counters, approved SHAs, or deferred fix verdicts. Every mutation instead
+# goes through update_pr_recovery_state() / update_pr_review_state() — a
+# short-lived blocking flock on a sidecar lock file + fresh load + mutate +
+# atomic os.replace read-modify-write.
 PR_DIFF_MAX_CHARS = int(os.environ.get("FACTORY_PR_DIFF_MAX_CHARS", "200000"))
 
 
@@ -256,19 +261,41 @@ def log(msg: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def try_acquire_stage_lock(name: str) -> TextIO | None:
+def try_acquire_stage_lock(name: str, _attempts: int = 5) -> TextIO | None:
     """Non-blocking flock on STATE_DIR/<name>: return the open file handle
     (the caller must release_stage_lock() it when done) or None when another
     factory process already holds the lock. Callers must skip the stage, never
-    wait on it."""
+    wait on it.
+
+    Guards against the classic flock + unlink inode race: a stale-lock prober
+    (_live_stage_locks()) may unlink <name> between our open() and our
+    flock(), leaving us holding the lock on an already-deleted inode while a
+    NEW file sits at <name> — a second acquirer would then flock that new
+    inode and double-acquire the same logical lock (double-dispatching the
+    issue). After every successful flock we therefore verify that the path
+    still resolves to the inode we locked (os.fstat vs os.stat) and retry on
+    a fresh open whenever it does not."""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    fh = open(STATE_DIR / name, "a+")
-    try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        fh.close()
-        return None
-    return fh
+    path = STATE_DIR / name
+    for _ in range(_attempts):
+        fh = open(path, "a+")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fh.close()
+            return None
+        try:
+            locked_ino = os.fstat(fh.fileno()).st_ino
+            path_ino = os.stat(path).st_ino
+        except OSError:
+            locked_ino, path_ino = -1, -2
+        if locked_ino == path_ino:
+            return fh
+        # We raced with a stale-lock cleanup (or the file vanished): drop the
+        # lock on the dead inode and retry against the current path inode.
+        release_stage_lock(fh)
+        time.sleep(0.01)
+    return None
 
 
 def release_stage_lock(fh: TextIO) -> None:
@@ -324,8 +351,13 @@ def _live_stage_locks(pattern: str) -> list[tuple[Path, str]]:
                 continue
             # Lock was acquirable here: the owning process is gone -> the
             # metadata file is stale; remove it while still holding the lock.
+            # Re-verify the path still resolves to the inode we hold before
+            # unlinking, so a concurrently replaced lock file is never
+            # deleted by mistake (the acquirer's post-flock inode check in
+            # try_acquire_stage_lock() covers the remaining race).
             try:
-                path.unlink()
+                if os.fstat(fh.fileno()).st_ino == os.stat(path).st_ino:
+                    path.unlink()
             except OSError:
                 pass
         finally:
@@ -353,6 +385,20 @@ def count_active_issue_locks() -> dict[str, int]:
     for tier in live_issue_locks().values():
         counts[tier if tier in counts else "basalt"] += 1
     return counts
+
+
+def count_active_review_locks() -> int:
+    """Count pr-<N>.lock flocks tagged "review" that are currently held by
+    live factory processes, so review_open_prs() can cap its per-tick review
+    dispatch to the remaining FACTORY_REVIEW_CONCURRENCY slots ACROSS
+    overlapping ticks (a tick reviewing 3 PRs must stop a second tick from
+    starting 3 more). CI-recovery locks are tagged "recovery" and untagged
+    legacy/other locks never count here."""
+    count = 0
+    for path, metadata in _live_stage_locks("pr-*.lock"):
+        if re.fullmatch(r"pr-\d+\.lock", path.name) and metadata.strip() == "review":
+            count += 1
+    return count
 
 
 def run(
@@ -1653,22 +1699,68 @@ def _process_issue_locked(issue: dict) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def load_pr_recovery_state() -> dict:
-    """Load {"<pr_number>@<head_sha>": attempt_count} from the temp state file."""
-    if not PR_RECOVERY_STATE_FILE.exists():
+def _read_json_dict(state_file: Path) -> dict:
+    """Load a JSON object state file, degrading to {} on any error."""
+    if not state_file.exists():
         return {}
     try:
-        data = json.loads(PR_RECOVERY_STATE_FILE.read_text())
+        data = json.loads(state_file.read_text())
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
-def save_pr_recovery_state(state: dict) -> None:
+def _locked_update_state_file(state_file: Path, mutate: Callable[[dict], None]) -> None:
+    """Cross-process-safe read-modify-write of a shared JSON state file.
+
+    Overlapping factory ticks mutate PR_RECOVERY_STATE_FILE /
+    PR_REVIEW_STATE_FILE concurrently for DISTINCT PRs (per-item pr-<N>.lock
+    guards, never a global lock), so a load-once/overwrite-whole-file pattern
+    would lose updates. Every mutation therefore takes a short-lived
+    BLOCKING flock on a sidecar lock file, freshly loads the state from disk,
+    applies `mutate`, and atomically replaces the state file (temp file in
+    the state file's parent dir + os.replace). The critical section is one
+    tiny JSON file, so blocking here never becomes a batch barrier, and a
+    crash mid-write can never leave a partial file behind.
+    """
     try:
-        PR_RECOVERY_STATE_FILE.write_text(json.dumps(state, indent=2) + "\n")
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = state_file.with_name(state_file.name + ".lock")
+        with open(lock_path, "a+") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                state = _read_json_dict(state_file)
+                mutate(state)
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=str(state_file.parent),
+                    prefix=f".{state_file.name}.",
+                    suffix=".tmp",
+                )
+                try:
+                    with os.fdopen(fd, "w") as fh:
+                        fh.write(json.dumps(state, indent=2) + "\n")
+                    os.replace(tmp_name, state_file)
+                finally:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
     except OSError:
         pass
+
+
+def load_pr_recovery_state() -> dict:
+    """Load {"<pr_number>@<head_sha>": attempt_count} from the temp state file."""
+    return _read_json_dict(PR_RECOVERY_STATE_FILE)
+
+
+def update_pr_recovery_state(mutate: Callable[[dict], None]) -> None:
+    """Apply `mutate` to the recovery state under a cross-process lock (fresh
+    load + atomic replace), so overlapping ticks recovering DIFFERENT PRs can
+    never clobber each other's attempt counters."""
+    _locked_update_state_file(PR_RECOVERY_STATE_FILE, mutate)
 
 
 def fetch_open_factory_prs() -> list[dict]:
@@ -1876,23 +1968,20 @@ def recover_failed_prs() -> bool:
         log(f"PR recovery: {len(prs)} open factory PR(s), no settled CI failures.")
         return True
 
-    state = load_pr_recovery_state()
     all_ok = True
-    touched = False
     for pr in failing:
         num = pr["number"]
-        pr_lock = try_acquire_stage_lock(f"pr-{num}.lock")
-        if pr_lock is None:
-            log(
-                f"[PR #{num}] CI recovery already running in another "
-                "factory tick (PR lock held); skipping this tick."
-            )
-            continue
-        try:
+        with stage_lock(f"pr-{num}.lock", metadata="recovery") as acquired:
+            if not acquired:
+                log(
+                    f"[PR #{num}] CI recovery already running in another "
+                    "factory tick (PR lock held); skipping this tick."
+                )
+                continue
             branch = pr["headRefName"]
             head_sha = pr.get("headRefOid") or "unknown"
             key = f"{num}@{head_sha}"
-            attempts = int(state.get(key, 0))
+            attempts = int(load_pr_recovery_state().get(key, 0))
             url = pr.get("url", "")
 
             if attempts >= MAX_PR_FIX_ATTEMPTS:
@@ -1901,7 +1990,6 @@ def recover_failed_prs() -> bool:
                     f"Recovery attempted {attempts} time(s) for head {head_sha[:12]} "
                     f"without producing a green fix.",
                 )
-                touched = True
                 continue
 
             # Basalt health gate: when the local inference server is offline,
@@ -1954,9 +2042,8 @@ def recover_failed_prs() -> bool:
 
                 for attempt in range(attempts + 1, MAX_PR_FIX_ATTEMPTS + 1):
                     attempts = attempt
-                    state[key] = attempts
-                    touched = True
-                    save_pr_recovery_state(state)
+                    _k, _a = key, attempts
+                    update_pr_recovery_state(lambda s: s.update({_k: _a}))
 
                     prompt = build_recovery_prompt(
                         pr, ci_log, linked_issue_number(pr), attempt, retry_error=retry_error
@@ -2054,10 +2141,13 @@ def recover_failed_prs() -> bool:
                                 fail_prefix="Could not re-arm auto-merge",
                             )
                         # Head SHA changed: clear stale attempt counters for this PR
-                        stale = [k for k in state if k.startswith(f"{num}@")]
-                        for k in stale:
-                            state.pop(k, None)
-                        save_pr_recovery_state(state)
+                        _prefix = f"{num}@"
+                        update_pr_recovery_state(
+                            lambda s: [
+                                s.pop(k, None)
+                                for k in [k for k in s if k.startswith(_prefix)]
+                            ]
+                        )
                         fixed = True
                         break
                     retry_error = gate_msg
@@ -2071,11 +2161,10 @@ def recover_failed_prs() -> bool:
                 # back so the cooldown does not burn a recovery attempt, then skip
                 # this PR cleanly until Basalt or quota comes back.
                 attempts = prev_attempts
-                if attempts:
-                    state[key] = attempts
-                else:
-                    state.pop(key, None)
-                save_pr_recovery_state(state)
+                _k, _a = key, attempts
+                update_pr_recovery_state(
+                    lambda s: s.update({_k: _a}) if _a else s.pop(_k, None)
+                )
                 continue
 
             if not fixed:
@@ -2084,8 +2173,6 @@ def recover_failed_prs() -> bool:
                     retry_error or f"Recovery failed for head {head_sha[:12]}.",
                 )
                 all_ok = False
-        finally:
-            release_stage_lock(pr_lock)
 
     return all_ok
 
@@ -2097,42 +2184,16 @@ def recover_failed_prs() -> bool:
 
 def load_pr_review_state() -> dict:
     """Load {"<pr_number>": {"rounds": int, "approved_sha": str, "last_reviewed_sha": str}}."""
-    if not PR_REVIEW_STATE_FILE.exists():
-        return {}
-    try:
-        data = json.loads(PR_REVIEW_STATE_FILE.read_text())
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return _read_json_dict(PR_REVIEW_STATE_FILE)
 
 
-def save_pr_review_state(state: dict) -> None:
-    """Persist review state thread-safely under REVIEW_STATE_LOCK: deep-copy,
-    JSON-serialize, and atomically replace the state file (temp file in the
-    state file's parent dir + os.replace) ALL inside the lock, so concurrent
-    review threads can never interleave partial writes or overwrite a newer
-    snapshot with a stale one."""
-    try:
-        with REVIEW_STATE_LOCK:
-            snapshot = copy.deepcopy(state)
-            payload = json.dumps(snapshot, indent=2) + "\n"
-            PR_REVIEW_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(
-                dir=str(PR_REVIEW_STATE_FILE.parent),
-                prefix=f".{PR_REVIEW_STATE_FILE.name}.",
-                suffix=".tmp",
-            )
-            try:
-                with os.fdopen(fd, "w") as fh:
-                    fh.write(payload)
-                os.replace(tmp_name, PR_REVIEW_STATE_FILE)
-            finally:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-    except OSError:
-        pass
+def update_pr_review_state(mutate: Callable[[dict], None]) -> None:
+    """Apply `mutate` to the review state under a cross-process lock (fresh
+    load + atomic replace), so overlapping ticks reviewing DIFFERENT PRs can
+    never clobber each other's round counters, approved SHAs, or deferred fix
+    verdicts (and concurrent review threads within one tick serialize on the
+    same sidecar flock)."""
+    _locked_update_state_file(PR_REVIEW_STATE_FILE, mutate)
 
 
 def pr_ci_all_success(pr: dict) -> bool:
@@ -2642,34 +2703,37 @@ def reviewer_description(model: str) -> str:
     return f"cloud fallback reviewer (`{model}`, {pool_label} pool)"
 
 
-def review_single_pr(pr: dict, state: dict, review_model: str) -> bool:
-    """Review one open factory PR, guarded by its per-PR lock (pr-<N>.lock)
-    so the same PR is never reviewed/fixed concurrently by two factory ticks;
+def review_single_pr(pr: dict, review_model: str) -> bool:
+    """Review one open factory PR, guarded by its per-PR lock (pr-<N>.lock,
+    tagged "review" for cross-tick FACTORY_REVIEW_CONCURRENCY counting) so
+    the same PR is never reviewed/fixed concurrently by two factory ticks;
     distinct PRs review fully concurrently (bounded by
-    FACTORY_REVIEW_CONCURRENCY)."""
+    FACTORY_REVIEW_CONCURRENCY across overlapping ticks)."""
     num = pr["number"]
-    with stage_lock(f"pr-{num}.lock") as acquired:
+    with stage_lock(f"pr-{num}.lock", metadata="review") as acquired:
         if not acquired:
             log(
                 f"[PR #{num}] Review/fix loop already running in another "
                 "factory tick (PR lock held); skipping this tick."
             )
             return True
-        return _review_single_pr_locked(pr, state, review_model)
+        return _review_single_pr_locked(pr, review_model)
 
 
-def _review_single_pr_locked(pr: dict, state: dict, review_model: str) -> bool:
+def _review_single_pr_locked(pr: dict, review_model: str) -> bool:
     """Review one open factory PR with the isolated cloud reviewer (Gemini
     preferred, Claude fallback per select_cloud_model("review")) and act on
-    the verdict."""
+    the verdict. Every state mutation is a locked cross-process
+    read-modify-write (update_pr_review_state), so overlapping ticks working
+    on distinct PRs never clobber each other's entries."""
     num = pr["number"]
     head = pr.get("headRefOid") or "unknown"
     url = pr.get("url", "")
     key = str(num)
-    with REVIEW_STATE_LOCK:
-        entry = state.setdefault(key, {})
-        # A fresh review run (new head SHA) supersedes any deferred fix verdict.
-        entry.pop("pending_fix_verdict", None)
+    # A fresh review run (new head SHA) supersedes any deferred fix verdict.
+    update_pr_review_state(
+        lambda s, k=key: s.get(k, {}).pop("pending_fix_verdict", None)
+    )
     log(f"[PR #{num}] Reviewing head {head[:12]} with isolated {review_model} reviewer...")
 
     issue = fetch_linked_issue(pr)
@@ -2702,10 +2766,11 @@ def _review_single_pr_locked(pr: dict, state: dict, review_model: str) -> bool:
     summary = str(verdict.get("summary", "")).strip()
 
     if decision == "APPROVE":
-        with REVIEW_STATE_LOCK:
-            entry["approved_sha"] = head
-            entry["last_reviewed_sha"] = head
-            save_pr_review_state(state)
+        update_pr_review_state(
+            lambda s, k=key, h=head: s.setdefault(k, {}).update(
+                {"approved_sha": h, "last_reviewed_sha": h}
+            )
+        )
         run(
             [
                 "gh",
@@ -2734,11 +2799,16 @@ def _review_single_pr_locked(pr: dict, state: dict, review_model: str) -> bool:
         log(f"[PR #{num}] Unknown reviewer verdict '{decision}'; skipping.")
         return False
 
-    with REVIEW_STATE_LOCK:
-        rounds = int(entry.get("rounds", 0)) + 1
-        entry["rounds"] = rounds
-        entry["last_reviewed_sha"] = head
-        save_pr_review_state(state)
+    rounds_box: list[int] = []
+
+    def _bump_rounds(s: dict, k: str = key, h: str = head) -> None:
+        entry = s.setdefault(k, {})
+        rounds_box.append(int(entry.get("rounds", 0)) + 1)
+        entry["rounds"] = rounds_box[-1]
+        entry["last_reviewed_sha"] = h
+
+    update_pr_review_state(_bump_rounds)
+    rounds = rounds_box[-1] if rounds_box else 1
 
     run(
         [
@@ -2761,14 +2831,17 @@ def _review_single_pr_locked(pr: dict, state: dict, review_model: str) -> bool:
         # MAX_REVIEW_ROUNDS fix rounds without approval. Before handing off to
         # a human, give one last fix round to a stronger cloud model (once per
         # PR, only when a cloud quota pool is available).
-        with REVIEW_STATE_LOCK:
-            already_escalated = bool(entry.get("cloud_escalated"))
+        already_escalated = bool(
+            (load_pr_review_state().get(key) or {}).get("cloud_escalated")
+        )
         if REVIEW_ESCALATE_ENABLED and not already_escalated:
             esc_model, esc_msg = select_cloud_model("escalate")
             if esc_model:
-                with REVIEW_STATE_LOCK:
-                    entry["cloud_escalated"] = True
-                    save_pr_review_state(state)
+                update_pr_review_state(
+                    lambda s, k=key: s.setdefault(k, {}).update(
+                        {"cloud_escalated": True}
+                    )
+                )
                 log(
                     f"[PR #{num}] Local review rounds exhausted; escalating one final "
                     f"fix round to cloud before needs-human — {esc_msg}."
@@ -2777,7 +2850,6 @@ def _review_single_pr_locked(pr: dict, state: dict, review_model: str) -> bool:
                     pr, issue, verdict, rounds, esc_model
                 )
                 if esc_status == "applied":
-                    save_pr_review_state(state)
                     return True
                 log(
                     f"[PR #{num}] Cloud escalation round {esc_status}; "
@@ -2812,7 +2884,6 @@ def _review_single_pr_locked(pr: dict, state: dict, review_model: str) -> bool:
     log(f"[PR #{num}] REQUEST_CHANGES (round {rounds}/{MAX_REVIEW_ROUNDS}); dispatching fix worker.")
     fix_status = apply_review_fixes(pr, issue, verdict, rounds)
     if fix_status == "applied":
-        save_pr_review_state(state)
         return True
     if fix_status == "skipped":
         # The Neon review already ran and posted its verdict for this head
@@ -2821,43 +2892,44 @@ def _review_single_pr_locked(pr: dict, state: dict, review_model: str) -> bool:
         # every tick while Basalt is offline). Persist the deferred verdict
         # so a later tick can retry apply_review_fixes() directly without
         # re-running the reviewer.
-        with REVIEW_STATE_LOCK:
-            entry["pending_fix_verdict"] = verdict
-            save_pr_review_state(state)
+        update_pr_review_state(
+            lambda s, k=key, v=verdict: s.setdefault(k, {}).update(
+                {"pending_fix_verdict": v}
+            )
+        )
         log(
             f"[PR #{num}] Review fix deferred; verdict saved for a direct fix-only "
             "retry on a later tick (no re-review of this SHA)."
         )
         return False
-    save_pr_review_state(state)
     return False
 
 
-def retry_deferred_review_fix(pr: dict, state: dict) -> bool:
+def retry_deferred_review_fix(pr: dict) -> bool:
     """Retry a review fix that was deferred on an earlier tick (Basalt offline
     and cloud fallback unavailable) using the verdict persisted in the review
     state file, guarded by the same per-PR lock as the review loop."""
     num = pr["number"]
-    with stage_lock(f"pr-{num}.lock") as acquired:
+    with stage_lock(f"pr-{num}.lock", metadata="review") as acquired:
         if not acquired:
             log(
                 f"[PR #{num}] Review/fix loop already running in another "
                 "factory tick (PR lock held); deferring the fix retry."
             )
             return True
-        return _retry_deferred_review_fix_locked(pr, state)
+        return _retry_deferred_review_fix_locked(pr)
 
 
-def _retry_deferred_review_fix_locked(pr: dict, state: dict) -> bool:
+def _retry_deferred_review_fix_locked(pr: dict) -> bool:
     """Retry a review fix that was deferred on an earlier tick (Basalt offline
     and cloud fallback unavailable) using the verdict persisted in the review
     state file. The Neon review for this head SHA already ran and posted its
     verdict, so we must NOT re-run the reviewer here - only the fix worker."""
     num = pr["number"]
-    with REVIEW_STATE_LOCK:
-        entry = state.setdefault(str(num), {})
-        verdict = entry.get("pending_fix_verdict") or {}
-        rounds = int(entry.get("rounds", 1))
+    key = str(num)
+    entry = load_pr_review_state().get(key) or {}
+    verdict = entry.get("pending_fix_verdict") or {}
+    rounds = int(entry.get("rounds", 1))
     issue = fetch_linked_issue(pr)
     log(
         f"[PR #{num}] Retrying deferred review fix (round {rounds}/{MAX_REVIEW_ROUNDS}) "
@@ -2865,15 +2937,15 @@ def _retry_deferred_review_fix_locked(pr: dict, state: dict) -> bool:
     )
     fix_status = apply_review_fixes(pr, issue, verdict, rounds)
     if fix_status == "applied":
-        with REVIEW_STATE_LOCK:
-            entry.pop("pending_fix_verdict", None)
-            save_pr_review_state(state)
+        update_pr_review_state(
+            lambda s, k=key: s.get(k, {}).pop("pending_fix_verdict", None)
+        )
         log(f"[PR #{num}] Deferred review fix applied on retry.")
         return True
     if fix_status == "failed":
-        with REVIEW_STATE_LOCK:
-            entry.pop("pending_fix_verdict", None)
-            save_pr_review_state(state)
+        update_pr_review_state(
+            lambda s, k=key: s.get(k, {}).pop("pending_fix_verdict", None)
+        )
         return False
     # Still "skipped": Basalt/quota unavailable; keep the verdict and retry
     # cleanly on a later tick.
@@ -2919,15 +2991,35 @@ def review_open_prs() -> bool:
 
     all_ok = True
     for pr, _entry in deferred:
-        if not retry_deferred_review_fix(pr, state):
+        if not retry_deferred_review_fix(pr):
             all_ok = False
-        save_pr_review_state(state)
 
     if not candidates:
         if deferred:
             return all_ok
         log(f"PR review: no open factory PR(s) awaiting review ({len(prs)} total).")
         return True
+
+    # Cross-tick review concurrency cap: count the pr-<N>.lock flocks tagged
+    # "review" that other overlapping ticks currently hold, so the TOTAL
+    # in-flight Neon reviews never exceed FACTORY_REVIEW_CONCURRENCY (a tick
+    # reviewing 3 PRs must not let a second tick start 3 more).
+    active_reviews = count_active_review_locks()
+    review_slots = max(0, REVIEW_CONCURRENCY - active_reviews)
+    if review_slots == 0:
+        log(
+            f"PR review: FACTORY_REVIEW_CONCURRENCY ({REVIEW_CONCURRENCY}) already "
+            f"saturated by {active_reviews} in-flight review(s) in other ticks; "
+            f"deferring {len(candidates)} candidate(s) to a later tick."
+        )
+        return all_ok
+    if len(candidates) > review_slots:
+        log(
+            f"PR review: capping this tick at {review_slots} review(s) — "
+            f"{active_reviews} already in flight in other ticks "
+            f"(FACTORY_REVIEW_CONCURRENCY={REVIEW_CONCURRENCY})."
+        )
+        candidates = candidates[:review_slots]
 
     review_model, review_msg = select_cloud_model("review")
     if review_model is None:
@@ -2938,38 +3030,36 @@ def review_open_prs() -> bool:
         return all_ok
     log(f"PR review: reviewer selection — {review_msg}")
 
-    # Review eligible PRs concurrently (capped by FACTORY_REVIEW_CONCURRENCY)
-    # so multiple ~3-minute Neon reviews overlap instead of serializing; state
-    # file writes are protected by REVIEW_STATE_LOCK inside review threads.
+    # Review eligible PRs concurrently (capped by FACTORY_REVIEW_CONCURRENCY,
+    # including reviews already in flight in other overlapping ticks) so
+    # multiple ~3-minute Neon reviews overlap instead of serializing; every
+    # state mutation inside the review threads is an atomic cross-process
+    # read-modify-write (update_pr_review_state).
     if REVIEW_CONCURRENCY > 1 and len(candidates) > 1:
         results: list[bool] = []
-        try:
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=min(REVIEW_CONCURRENCY, len(candidates))
-            ) as pool:
-                futures = [
-                    pool.submit(review_single_pr, pr, state, review_model)
-                    for pr in candidates
-                ]
-                for pr, future in zip(candidates, futures):
-                    try:
-                        results.append(bool(future.result()))
-                    except Exception as exc:
-                        # One failing review thread must never abort the batch,
-                        # drop sibling state persistence, or crash main().
-                        log(
-                            f"[PR {pr['number']}] Review thread error: "
-                            f"{type(exc).__name__}: {exc}"
-                        )
-                        results.append(False)
-        finally:
-            save_pr_review_state(state)
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(REVIEW_CONCURRENCY, len(candidates))
+        ) as pool:
+            futures = [
+                pool.submit(review_single_pr, pr, review_model)
+                for pr in candidates
+            ]
+            for pr, future in zip(candidates, futures):
+                try:
+                    results.append(bool(future.result()))
+                except Exception as exc:
+                    # One failing review thread must never abort the batch
+                    # or crash main().
+                    log(
+                        f"[PR {pr['number']}] Review thread error: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    results.append(False)
         all_ok = all_ok and all(results)
     else:
         for pr in candidates:
-            if not review_single_pr(pr, state, review_model):
+            if not review_single_pr(pr, review_model):
                 all_ok = False
-            save_pr_review_state(state)
     return all_ok
 
 
