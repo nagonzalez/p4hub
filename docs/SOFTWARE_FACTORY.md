@@ -143,7 +143,7 @@ The factory is built around a **Parallelize-First** principle: every stage of th
 - **Multi-server `p4` queries fan out.** Any code path that queries several commit servers (health probes, topology data, `CliP4Client` record fetches) issues the per-server queries concurrently, respecting the repo's Multi-Commit-Server-First convention.
 - **Independent verification steps run in parallel.** The verification gate's hygiene, backend, and frontend checks are independent and can be executed concurrently; only their aggregate result gates the PR.
 - **Issues are sliced for concurrency.** Epics are decomposed into small, non-overlapping slices (disjoint files/areas) so multiple `pi` workers can run simultaneously without worktree or file conflicts.
-- **Throughput is capped, correctness is not.** Concurrency always stays within `BASALT_MAX_CONCURRENCY` (local `qwen4` slots) and `FACTORY_BURST_CONCURRENCY` (Gemini overflow), and every worker keeps an isolated `git worktree` branch. Parallelism never means shared branches, racing commits, or exceeding hardware/quota limits — when capacity is exhausted, issues simply stay `ready` until a slot frees up.
+- **Throughput is capped, correctness is not.** Concurrency always stays within `BASALT_MAX_CONCURRENCY` (local `qwen4` slots) and `FACTORY_BURST_CONCURRENCY` (cloud overflow, default **4** — backed by both the Gemini and Claude quota pools), and every worker keeps an isolated `git worktree` branch. Parallelism never means shared branches, racing commits, or exceeding hardware/quota limits — when capacity is exhausted, issues simply stay `ready` until a slot frees up.
 
 ---
 
@@ -167,7 +167,8 @@ An autonomous coding agent triggered by GitHub Issues is a high-value target for
 | **Architect, Planner & Reviewer** | Antigravity (App / `agy` CLI) | **Gemini Neon** | System design, decomposing epics into small issues, hard debugging, PR reviews (automated for factory PRs via the [isolated PR review loop](#isolated-gemini-neon-xhigh-pr-review-loop)) |
 | **Default Execution Workers** (max 2 parallel) | `pi` + `varlock run` | **Basalt `qwen4`** | Well-scoped features, tests, refactors, docs, and test-fix retry loops |
 | **Escalation** | Antigravity (`agy` CLI / App) | **Gemini Neon** | Issues labeled `tier:cloud`, or local workers that fail verification after max retries — wired via the `FACTORY_ESCALATE_CMD` hook (see below) |
-| **Optional Burst** | Antigravity (`agy` CLI / App) | **Gemini Helium** | Issues labeled `burst-ok` when both Basalt slots (`2/2`) are busy and Google AI Pro quota has headroom — and **automatically in burst-only mode whenever Basalt is offline** (see below) |
+| **Optional Burst** | Antigravity (`agy` CLI / App) | **Gemini Helium** (fallback: **Claude Sonnet**) | Issues labeled `burst-ok` when both Basalt slots (`2/2`) are busy and a cloud quota pool has headroom — and **automatically in burst-only mode whenever Basalt is offline** (see below) |
+| **Quota Fallback** | Antigravity (`agy` CLI / App) | **Claude Sonnet 5.5** (bursts) / **Claude Opus 5.5** (reviews & escalations) | Automatic fallback on the separate `Claude and GPT models` quota pool whenever the Gemini pool drops to/below its floor or enters cooldown (see [Gemini → Claude Quota Fallback](#gemini--claude-quota-fallback)) |
 
 ---
 
@@ -194,34 +195,61 @@ Example: `FACTORY_ESCALATE_CMD='agy --prompt-file "$FACTORY_PROMPT_FILE" --workt
 The orchestrator is resilient to local Basalt downtime. On every factory tick, `main()` probes the local inference server before dispatching ready issues:
 
 - **Health probe:** `check_basalt_available()` in `scripts/factory.py` issues an HTTP `GET` to `{BASALT_OPENAI_BASE_URL.rstrip('/')}/models` using Python stdlib `urllib.request`, with an `Authorization: Bearer <BASALT_API_KEY>` header (when the key is set) and a short timeout controlled by `FACTORY_BASALT_HEALTH_TIMEOUT` (default `5` seconds). HTTP 200 means healthy; connection errors, DNS failures, timeouts, and non-200 statuses are all treated as "Basalt unavailable" with a human-readable reason.
-- **Basalt healthy:** normal Basalt-first routing — up to `BASALT_MAX_CONCURRENCY` local `pi` (`qwen4`) slots, plus up to `FACTORY_BURST_CONCURRENCY` overflow issues burst to Gemini Helium when quota is available.
-- **Basalt unavailable:** the orchestrator logs a clear timestamped line (`Basalt unavailable (...); entering burst-only mode.`), sets effective local capacity to `0`, and treats every queued ready issue as overflow for that tick. If `check_gemini_quota_available()` passes (quota above the floor, not in cooldown), up to `FACTORY_BURST_CONCURRENCY` issues are dispatched directly to Gemini burst (`worker_mode = "gemini_burst"`). If quota is below the floor or in cooldown, issues stay `ready` and the factory waits cleanly until either Basalt recovers or Gemini quota replenishes.
+- **Basalt healthy:** normal Basalt-first routing — up to `BASALT_MAX_CONCURRENCY` local `pi` (`qwen4`) slots, plus up to `FACTORY_BURST_CONCURRENCY` (default **4**) overflow issues burst to the cloud (Gemini pool preferred, Claude fallback pool — see [Gemini → Claude Quota Fallback](#gemini--claude-quota-fallback)) when a pool's quota is available.
+- **Basalt unavailable:** the orchestrator logs a clear timestamped line (`Basalt unavailable (...); entering burst-only mode.`), sets effective local capacity to `0`, and treats every queued ready issue as overflow for that tick. If `select_cloud_model("burst")` finds a usable pool (quota above the floor, not in cooldown — Gemini preferred, Claude fallback), up to `FACTORY_BURST_CONCURRENCY` issues are dispatched directly to cloud burst (`worker_mode = "gemini_burst"`). If **both** pools are below their floors or in cooldown, issues stay `ready` and the factory waits cleanly until either Basalt recovers or a cloud quota pool replenishes.
 - **Automatic recovery:** as soon as a later tick gets HTTP 200 from `{BASALT_OPENAI_BASE_URL}/models`, the orchestrator returns to normal Basalt-first routing with no manual intervention.
-- **PR fixes follow the same rule:** when a PR needs a fix commit (CI auto-recovery in `recover_failed_prs()` or review-fix commits in `apply_review_fixes()`) and Basalt is unavailable, the fix falls back to `run_gemini_burst()` when Gemini bursting is enabled (`FACTORY_BURST_ENABLED` true and `FACTORY_BURST_CONCURRENCY > 0`) and Gemini quota is available; otherwise the fix is skipped cleanly (without burning recovery attempts or re-running the reviewer) until Basalt or quota is available. A skipped review fix persists its verdict as `pending_fix_verdict` in the PR review state, so a later tick retries only the fix worker — never a duplicate Gemini Neon review of the same head SHA.
+- **PR fixes follow the same rule:** when a PR needs a fix commit (CI auto-recovery in `recover_failed_prs()` or review-fix commits in `apply_review_fixes()`) and Basalt is unavailable, the fix falls back to `run_cloud_burst()` when cloud bursting is enabled (`FACTORY_BURST_ENABLED` true and `FACTORY_BURST_CONCURRENCY > 0`) and either quota pool is available; otherwise the fix is skipped cleanly (without burning recovery attempts or re-running the reviewer) until Basalt or quota is available. A skipped review fix persists its verdict as `pending_fix_verdict` in the PR review state, so a later tick retries only the fix worker — never a duplicate cloud review of the same head SHA.
+
+### Gemini → Claude Quota Fallback
+
+`agy usage` reports **two independent quota pools**, and `scripts/factory.py` tracks the remaining 5-hour and weekly percentages for each, with **separate cooldown files** per pool (`/tmp/p4hub-gemini-cooldown.json` and `/tmp/p4hub-claude-cooldown.json`) so exhausting one pool never pauses the other:
+
+```text
+Quota:
+Gemini Models          Weekly Limit Remaining     93%   2026-12-31 18:46 PST
+Gemini Models          Five Hour Limit Remaining  74%   2026-12-24 23:46 PST
+Claude and GPT models  Weekly Limit Remaining     100%
+Claude and GPT models  Five Hour Limit Remaining  100%
+```
+
+`select_cloud_model(role)` picks the model for each role: it prefers the Gemini model whenever the Gemini pool is above its floor, otherwise it falls back to the Claude model when the Claude pool is above its floor, and only pauses cleanly when **both** pools are exhausted or in cooldown:
+
+| Role | Preferred (Gemini pool) | Fallback (Claude and GPT models pool) | Selection env vars |
+| :--- | :--- | :--- | :--- |
+| **Burst** (issue overflow & Basalt-offline fix commits) | `gemini-helium-medium` | **Claude Sonnet** `claude-sonnet-5-5-medium` | `FACTORY_BURST_MODEL` / `FACTORY_CLAUDE_BURST_MODEL` |
+| **Review** (isolated PR review loop) | `gemini-4-neon-xhigh` | **Claude Opus** `claude-opus-5-5-high` | `FACTORY_REVIEW_MODEL` / `FACTORY_CLAUDE_REVIEW_MODEL` |
+| **Escalate** (final review-fix round before needs-human) | `gemini-4-neon-medium` | **Claude Opus** `claude-opus-5-5-medium` | `FACTORY_REVIEW_ESCALATE_MODEL` / `FACTORY_CLAUDE_ESCALATE_MODEL` |
+
+Every selection is logged with the chosen model & pool (e.g. `Gemini quota low (8% 5h); falling back to claude-sonnet-5-5-medium (100% 5h)`), and PR review/approval comments name the actual reviewer model, including when it is a Claude fallback.
 
 ### Failover Environment Variables
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `FACTORY_BASALT_HEALTH_TIMEOUT` | `"5"` | Seconds to wait for the `{BASALT_OPENAI_BASE_URL}/models` health probe before declaring Basalt offline. |
-| `FACTORY_BURST_ENABLED` | `"true"` | Set `"false"`/`"0"` to disable Gemini bursting entirely (burst-only mode then waits for Basalt instead of falling back). |
-| `FACTORY_BURST_CONCURRENCY` | `"2"` | Max issues dispatched per tick to Gemini burst (both in overflow and burst-only mode). |
-| `FACTORY_GEMINI_MIN_QUOTA_PCT` | `"10"` | Safety floor: burst-only mode pauses when remaining Gemini quota drops to or below this percentage. |
+| `FACTORY_BURST_ENABLED` | `"true"` | Set `"false"`/`"0"` to disable cloud bursting entirely (burst-only mode then waits for Basalt instead of falling back). |
+| `FACTORY_BURST_CONCURRENCY` | `"4"` | Max issues dispatched per tick to cloud burst (both in overflow and burst-only mode). Raised from `2` to `4`: cloud burst capacity is backed by two independent quota pools (Gemini + Claude fallback), so large issue waves drain significantly faster. |
+| `FACTORY_GEMINI_MIN_QUOTA_PCT` | `"10"` | Safety floor: the Gemini pool is skipped when remaining 5-hour or weekly quota drops to or below this percentage. |
+| `FACTORY_CLAUDE_MIN_QUOTA_PCT` | `"10"` | Safety floor for the `Claude and GPT models` fallback pool. |
+| `FACTORY_CLAUDE_BURST_MODEL` | `"claude-sonnet-5-5-medium"` | Claude fallback model for issue bursts. |
+| `FACTORY_CLAUDE_REVIEW_MODEL` | `"claude-opus-5-5-high"` | Claude fallback model for the isolated PR reviewer. |
+| `FACTORY_CLAUDE_ESCALATE_MODEL` | `"claude-opus-5-5-medium"` | Claude fallback model for the final cloud escalation round. |
+| `FACTORY_CLAUDE_COOLDOWN_FILE` | `"/tmp/p4hub-claude-cooldown.json"` | Separate cooldown file for the Claude pool (Gemini uses `FACTORY_GEMINI_COOLDOWN_FILE`). |
 
-Related quota/cooldown settings reused by the failover path: `FACTORY_GEMINI_COOLDOWN_SECONDS`, `FACTORY_GEMINI_COOLDOWN_FILE`, `FACTORY_AGY_BIN`, `FACTORY_BURST_MODEL`.
+Related quota/cooldown settings reused by the failover path: `FACTORY_GEMINI_COOLDOWN_SECONDS` (shared by both pools), `FACTORY_GEMINI_COOLDOWN_FILE`, `FACTORY_AGY_BIN`, `FACTORY_BURST_MODEL`.
 
 ---
 
 ## Isolated Gemini Neon (XHigh) PR Review Loop
 
-Every factory PR gets an **adversarial second pair of eyes** before it can merge: a fresh, isolated read-only review by **Gemini Neon (XHigh)** (`gemini-4-neon-xhigh` via `agy --mode plan --sandbox`), followed by an automatic fix loop back to the local `pi` (`qwen4`) worker whenever changes are requested.
+Every factory PR gets an **adversarial second pair of eyes** before it can merge: a fresh, isolated read-only review by the cloud reviewer — **Gemini Neon (XHigh)** (`gemini-4-neon-xhigh` via `agy --mode plan --sandbox`), or **Claude Opus** (`claude-opus-5-5-high`) when the Gemini quota pool is exhausted or in cooldown — followed by an automatic fix loop back to the local `pi` (`qwen4`) worker whenever changes are requested.
 
 Flow (executed by `review_open_prs()` in `scripts/factory.py` on every factory tick, right after CI auto-recovery):
 
 1. **Selection:** open PRs in the repo whose branch starts with `factory/issue-` and whose author is in `ALLOWED_AUTHORS` are candidates. A PR is only reviewed when every `statusCheckRollup` check has `COMPLETED` with `SUCCESS` (no pending or failed checks) and its current `headRefOid` has not already been reviewed.
-2. **Quota-safe pause:** the orchestrator checks Gemini quota (`check_gemini_quota_available()`) before invoking `agy`. If quota is below the floor or in cooldown, the run **pauses/skips** with a clear log line — the PR simply stays open without auto-merge until quota replenishes. A mid-review `429`/quota error records the Gemini cooldown and skips the round without marking `needs-human`.
+2. **Quota-safe pause:** the orchestrator picks the reviewer via `select_cloud_model("review")` (Gemini Neon preferred, Claude Opus fallback) before invoking `agy`. If **both** quota pools are below their floors or in cooldown, the run **pauses/skips** with a clear log line — the PR simply stays open without auto-merge until a pool replenishes. A mid-review `429`/quota error records the cooldown for that pool only and skips the round without marking `needs-human`.
 3. **Isolated read-only review:** `agy` runs in plan/sandbox mode and receives **only** `AGENTS.md`, the linked issue title/body (fetched strictly from allowlisted authors), and `gh pr diff <pr>` (safely truncated for huge diffs). The reviewer must reply with a strict JSON object: `{"verdict": "APPROVE" | "REQUEST_CHANGES", "summary": "...", "findings": [{"severity": "high|medium|low", "file": "...", "comment": "..."}]}` (parsed robustly even when wrapped in a markdown ```json fence).
-4. **On `APPROVE`:** the head SHA is recorded as approved in `FACTORY_REVIEW_STATE_FILE`, a concise approval comment (`Reviewed & approved by Gemini Neon (XHigh)` + summary) is posted, and GitHub auto-merge is armed (`gh pr merge <pr> --auto --squash --delete-branch`).
+4. **On `APPROVE`:** the head SHA is recorded as approved in `FACTORY_REVIEW_STATE_FILE`, a concise approval comment naming the actual reviewer model (Gemini Neon (XHigh), or the Claude Opus fallback when used) + summary is posted, and GitHub auto-merge is armed (`gh pr merge <pr> --auto --squash --delete-branch`).
 5. **On `REQUEST_CHANGES`:** the findings are posted as a PR comment and the PR's round counter is incremented. Within the round cap, the PR branch is checked out in a temporary sibling worktree (`../p4hub-worktrees/pr-review-<N>`), the local `pi` (`qwen4`) worker addresses every finding, the full verification gate re-runs, and the fix is committed + pushed — re-triggering CI and a fresh Neon review on the new SHA.
 6. **Cap:** once `rounds > FACTORY_MAX_REVIEW_ROUNDS` without approval, the orchestrator comments that the max review rounds were reached, labels the linked issue `needs-human`, and stops.
 
@@ -232,11 +260,12 @@ Because the review gates auto-merge, when `FACTORY_REVIEW_ENABLED` is true the o
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `FACTORY_REVIEW_ENABLED` | `"true"` | Set `"false"`/`"0"` to bypass the review loop and merge immediately. |
-| `FACTORY_REVIEW_MODEL` | `"gemini-4-neon-xhigh"` | Antigravity model used for the isolated reviewer. |
+| `FACTORY_REVIEW_MODEL` | `"gemini-4-neon-xhigh"` | Antigravity model used for the isolated reviewer (Gemini pool preferred). |
+| `FACTORY_CLAUDE_REVIEW_MODEL` | `"claude-opus-5-5-high"` | Claude fallback reviewer used when the Gemini quota pool is exhausted or in cooldown. |
 | `FACTORY_MAX_REVIEW_ROUNDS` | `"2"` | Max REQUEST_CHANGES fix rounds before escalating to `needs-human`. |
 | `FACTORY_REVIEW_STATE_FILE` | `"/tmp/p4hub-pr-reviews.json"` | Per-PR round counters and approved/reviewed head SHAs. |
 
-Related settings reused by the loop: `FACTORY_AGY_BIN`, `FACTORY_GEMINI_MIN_QUOTA_PCT`, `FACTORY_GEMINI_COOLDOWN_SECONDS`, `FACTORY_GEMINI_COOLDOWN_FILE`, `FACTORY_AUTO_MERGE`, `BASALT_MODEL`.
+Related settings reused by the loop: `FACTORY_AGY_BIN`, `FACTORY_GEMINI_MIN_QUOTA_PCT`, `FACTORY_CLAUDE_MIN_QUOTA_PCT`, `FACTORY_GEMINI_COOLDOWN_SECONDS`, `FACTORY_GEMINI_COOLDOWN_FILE`, `FACTORY_CLAUDE_COOLDOWN_FILE`, `FACTORY_REVIEW_ESCALATE_MODEL`, `FACTORY_CLAUDE_ESCALATE_MODEL`, `FACTORY_AUTO_MERGE`, `BASALT_MODEL`.
 
 ---
 
@@ -258,7 +287,7 @@ Consequence for contributors and factory workers: any observability requirement 
 - `in-progress` — Currently assigned to an active worker worktree.
 - `tier:local` *(default)* — Route to `pi` + Basalt `qwen4`.
 - `tier:cloud` — Route directly to Antigravity (**Gemini Neon**) via `FACTORY_ESCALATE_CMD` (see [Phase 4 Hybrid Escalation Hook](#phase-4-hybrid-escalation-hook-factory_escalate_cmd)). If the hook is not configured, the orchestrator skips the issue with a log line.
-- `burst-ok` — Allowed to overflow to **Gemini Helium** if Basalt is saturated.
+- `burst-ok` — Allowed to overflow to the cloud burst pool (**Gemini Helium**, falling back to **Claude Sonnet**) if Basalt is saturated.
 - `needs-human` — Applied automatically if a worker exhausts retries or hits an ambiguity.
 
 ---

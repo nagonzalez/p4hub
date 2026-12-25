@@ -27,8 +27,13 @@ Resilience: every tick probes BASALT_OPENAI_BASE_URL/models
 (check_basalt_available(), timeout via FACTORY_BASALT_HEALTH_TIMEOUT). When
 Basalt is offline the orchestrator switches to burst-only mode — all queued
 ready issues (plus CI recovery and review fix commits) run on Antigravity
-Gemini while quota remains above the safety floor — and resumes normal
-Basalt-first routing automatically once Basalt answers HTTP 200 again.
+while quota remains above the safety floor — and resumes normal Basalt-first
+routing automatically once Basalt answers HTTP 200 again. Cloud work uses two
+independent `agy usage` quota pools ("Gemini Models" and "Claude and GPT
+models"): select_cloud_model() prefers the Gemini model for each role and
+automatically falls back to Claude Sonnet (bursts) or Claude Opus (reviews &
+escalations) when the Gemini pool is exhausted or in cooldown, pausing
+cleanly only when BOTH pools are unavailable.
 
 Usage:
   varlock run -- python3 scripts/factory.py --dry-run
@@ -88,17 +93,26 @@ BURST_ENABLED = os.environ.get("FACTORY_BURST_ENABLED", "true").strip().lower() 
     "false",
     "0",
 )
-BURST_CONCURRENCY = int(os.environ.get("FACTORY_BURST_CONCURRENCY", "2"))
+# Raised default (2 -> 4): cloud burst capacity is backed by two independent
+# quota pools (Gemini + Claude fallback), so larger overflow waves can drain
+# faster. Override via FACTORY_BURST_CONCURRENCY.
+BURST_CONCURRENCY = int(os.environ.get("FACTORY_BURST_CONCURRENCY", "4"))
 # Basalt health probe timeout for burst-only failover when the local
 # inference server (BASALT_OPENAI_BASE_URL) is offline.
 BASALT_HEALTH_TIMEOUT_SECONDS = float(
     os.environ.get("FACTORY_BASALT_HEALTH_TIMEOUT", "5")
 )
 BURST_MODEL = os.environ.get("FACTORY_BURST_MODEL", "gemini-helium-medium")
+# Claude fallback pool ("Claude and GPT models" in `agy usage`): used for
+# bursts whenever the Gemini quota pool drops to/below its floor or enters
+# cooldown. Review/escalation fallbacks are defined next to REVIEW_MODEL.
+CLAUDE_BURST_MODEL = os.environ.get(
+    "FACTORY_CLAUDE_BURST_MODEL", "claude-sonnet-5-5-medium"
+)
 
 
 def burst_fallback_enabled() -> tuple[bool, str]:
-    """Shared gate for Gemini burst dispatch: bursting is enabled only when
+    """Shared gate for cloud burst dispatch: bursting is enabled only when
     FACTORY_BURST_ENABLED is true AND FACTORY_BURST_CONCURRENCY > 0.
     Used consistently by main(), recover_failed_prs(), and apply_review_fixes()."""
     if not BURST_ENABLED:
@@ -111,6 +125,17 @@ GEMINI_COOLDOWN_SECONDS = int(os.environ.get("FACTORY_GEMINI_COOLDOWN_SECONDS", 
 GEMINI_COOLDOWN_FILE = Path(
     os.environ.get("FACTORY_GEMINI_COOLDOWN_FILE", "/tmp/p4hub-gemini-cooldown.json")
 )
+CLAUDE_MIN_QUOTA_PCT = int(os.environ.get("FACTORY_CLAUDE_MIN_QUOTA_PCT", "10"))
+CLAUDE_COOLDOWN_FILE = Path(
+    os.environ.get("FACTORY_CLAUDE_COOLDOWN_FILE", "/tmp/p4hub-claude-cooldown.json")
+)
+# The two independent cloud quota pools reported by `agy usage`, each with its
+# own cooldown file so a Gemini exhaustion never pauses Claude work (and vice
+# versa).
+QUOTA_POOLS = {
+    "gemini": {"label": "Gemini Models", "cooldown_file": GEMINI_COOLDOWN_FILE},
+    "claude": {"label": "Claude and GPT models", "cooldown_file": CLAUDE_COOLDOWN_FILE},
+}
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKTREES_DIR = REPO_ROOT.parent / f"{REPO_ROOT.name}-worktrees"
@@ -134,8 +159,9 @@ PR_RECOVERY_STATE_FILE = Path(
 )
 FAILED_CI_LOG_TAIL_CHARS = 2500
 
-# Isolated adversarial PR review: Gemini Neon (XHigh) must approve every
-# factory PR in a fresh, read-only context before GitHub auto-merge is armed.
+# Isolated adversarial PR review: an isolated cloud reviewer (Gemini Neon
+# (XHigh) preferred, Claude Opus fallback) must approve every factory PR in a
+# fresh, read-only context before GitHub auto-merge is armed.
 REVIEW_ENABLED = os.environ.get("FACTORY_REVIEW_ENABLED", "true").strip().lower() not in (
     "false",
     "0",
@@ -152,6 +178,14 @@ REVIEW_ESCALATE_ENABLED = os.environ.get(
 ).strip().lower() not in ("false", "0")
 REVIEW_ESCALATE_MODEL = os.environ.get(
     "FACTORY_REVIEW_ESCALATE_MODEL", "gemini-4-neon-medium"
+)
+# Claude fallbacks (isolated PR reviews & final escalation rounds) used when
+# the Gemini quota pool is exhausted or in cooldown.
+CLAUDE_REVIEW_MODEL = os.environ.get(
+    "FACTORY_CLAUDE_REVIEW_MODEL", "claude-opus-5-5-high"
+)
+CLAUDE_ESCALATE_MODEL = os.environ.get(
+    "FACTORY_CLAUDE_ESCALATE_MODEL", "claude-opus-5-5-medium"
 )
 # Tracks review rounds / approved head SHA per PR so a PR cannot loop forever
 # and an already-approved head SHA is never re-reviewed.
@@ -361,25 +395,43 @@ def run_verification_gate(worktree: Path) -> tuple[bool, str]:
     return True, "All local verification checks passed."
 
 
-def parse_gemini_quota_pcts(usage_output: str) -> tuple[int | None, int | None]:
-    """Parse (five_hour_pct, weekly_pct) remaining for Gemini Models from `agy usage`."""
-    five_hr: int | None = None
-    weekly: int | None = None
+def parse_pool_quota_pcts(usage_output: str) -> dict[str, tuple[int | None, int | None]]:
+    """Parse remaining quota percentages for every `agy usage` pool.
+
+    Handles both pools reported by `agy usage`, e.g.:
+        Gemini Models          Five Hour Limit Remaining  74%   2026-12-24 23:46 PST
+        Claude and GPT models  Weekly Limit Remaining     100%
+
+    Returns {"gemini": (five_hour_pct, weekly_pct), "claude": (five_hour_pct,
+    weekly_pct)} where each percentage is None when the line was not reported.
+    """
+    pcts: dict[str, tuple[int | None, int | None]] = {p: (None, None) for p in QUOTA_POOLS}
     for line in usage_output.splitlines():
-        if "Gemini Models" not in line:
+        pool = next(
+            (name for name, cfg in QUOTA_POOLS.items() if cfg["label"] in line), None
+        )
+        if pool is None:
             continue
         m = re.search(r"(\d+)%", line)
         if not m:
             continue
         pct = int(m.group(1))
+        five_hr, weekly = pcts[pool]
         if "Five Hour" in line:
             five_hr = pct
         elif "Weekly" in line:
             weekly = pct
-    return five_hr, weekly
+        pcts[pool] = (five_hr, weekly)
+    return pcts
 
 
-def record_gemini_cooldown(reason: str, seconds: int = GEMINI_COOLDOWN_SECONDS) -> None:
+def cloud_pool_for_model(model: str) -> str:
+    """Map a cloud model name to its quota pool key ("claude" vs "gemini")."""
+    return "claude" if model.startswith("claude") else "gemini"
+
+
+def record_pool_cooldown(pool: str, reason: str, seconds: int = GEMINI_COOLDOWN_SECONDS) -> None:
+    """Record a cooldown for one quota pool (its own file, never the other's)."""
     resume_at = time.time() + seconds
     payload = {
         "resume_at": resume_at,
@@ -387,40 +439,87 @@ def record_gemini_cooldown(reason: str, seconds: int = GEMINI_COOLDOWN_SECONDS) 
         "reason": reason[:300],
     }
     try:
-        GEMINI_COOLDOWN_FILE.write_text(json.dumps(payload, indent=2) + "\n")
+        QUOTA_POOLS[pool]["cooldown_file"].write_text(json.dumps(payload, indent=2) + "\n")
     except OSError:
         pass
 
 
-def check_gemini_quota_available() -> tuple[bool, str]:
-    """Check whether Gemini burst via `agy` is allowed (not in cooldown & above quota floor)."""
-    if GEMINI_COOLDOWN_FILE.exists():
-        try:
-            data = json.loads(GEMINI_COOLDOWN_FILE.read_text())
-            resume_at = float(data.get("resume_at", 0))
-            if time.time() < resume_at:
-                return False, f"in cooldown until {data.get('resume_at_iso', '?')} ({data.get('reason', '')})"
-            GEMINI_COOLDOWN_FILE.unlink(missing_ok=True)
-        except (OSError, ValueError):
-            pass
+def _pool_cooldown_message(pool: str) -> str | None:
+    """Return a cooldown message if `pool` is still cooling down; clear the
+    pool's cooldown file when the cooldown has expired."""
+    cooldown_file = QUOTA_POOLS[pool]["cooldown_file"]
+    if not cooldown_file.exists():
+        return None
+    try:
+        data = json.loads(cooldown_file.read_text())
+        resume_at = float(data.get("resume_at", 0))
+        if time.time() < resume_at:
+            return (
+                f"{QUOTA_POOLS[pool]['label']} in cooldown until "
+                f"{data.get('resume_at_iso', '?')} ({data.get('reason', '')})"
+            )
+        cooldown_file.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def select_cloud_model(role: str) -> tuple[str | None, str]:
+    """Pick the cloud model for a factory role across both quota pools.
+
+    Roles and preferred/fallback models:
+    - "burst":    FACTORY_BURST_MODEL -> FACTORY_CLAUDE_BURST_MODEL
+    - "review":   FACTORY_REVIEW_MODEL -> FACTORY_CLAUDE_REVIEW_MODEL
+    - "escalate": FACTORY_REVIEW_ESCALATE_MODEL -> FACTORY_CLAUDE_ESCALATE_MODEL
+
+    A pool is usable when it is not in cooldown and both its reported 5-hour
+    and weekly remaining percentages are above its floor
+    (FACTORY_GEMINI_MIN_QUOTA_PCT / FACTORY_CLAUDE_MIN_QUOTA_PCT). The Gemini
+    model is always preferred; when the Gemini pool is exhausted or cooling
+    down the factory falls back to the Claude pool, and only pauses cleanly
+    (model is None) when BOTH pools are unavailable.
+
+    Returns (model, note): a human-readable selection/fallback note describing
+    the chosen model & pool, or (None, reason) when both pools are down.
+    """
+    gemini_model, claude_model = {
+        "burst": (BURST_MODEL, CLAUDE_BURST_MODEL),
+        "review": (REVIEW_MODEL, CLAUDE_REVIEW_MODEL),
+        "escalate": (REVIEW_ESCALATE_MODEL, CLAUDE_ESCALATE_MODEL),
+    }[role]
 
     if not Path(AGY_BIN).exists():
-        return False, f"agy binary not found at {AGY_BIN}"
-
+        return None, f"agy binary not found at {AGY_BIN}"
     res = run([AGY_BIN, "usage"], check=False)
     if res.returncode != 0:
-        return False, f"agy usage check failed: {(res.stderr or res.stdout).strip()[:200]}"
+        return None, f"agy usage check failed: {(res.stderr or res.stdout).strip()[:200]}"
+    pcts = parse_pool_quota_pcts(res.stdout)
 
-    five_hr, weekly = parse_gemini_quota_pcts(res.stdout)
-    if five_hr is None and weekly is None:
-        return False, "could not parse Gemini quota from `agy usage`"
+    notes: list[str] = []
+    for pool, model in (("gemini", gemini_model), ("claude", claude_model)):
+        label = QUOTA_POOLS[pool]["label"]
+        floor = GEMINI_MIN_QUOTA_PCT if pool == "gemini" else CLAUDE_MIN_QUOTA_PCT
+        cooldown_msg = _pool_cooldown_message(pool)
+        if cooldown_msg:
+            notes.append(cooldown_msg)
+            continue
+        five_hr, weekly = pcts[pool]
+        if five_hr is None and weekly is None:
+            notes.append(f"could not parse {label} quota from `agy usage`")
+            continue
+        if (
+            (five_hr is not None and five_hr <= floor)
+            or (weekly is not None and weekly <= floor)
+        ):
+            notes.append(
+                f"{label} quota low ({five_hr}% 5h, {weekly}% weekly, floor {floor}%)"
+            )
+            continue
+        if pool == "claude" and notes:
+            return model, f"{'; '.join(notes)}; falling back to {model} ({five_hr}% 5h)"
+        return model, f"{label} quota ok (5h={five_hr}%, weekly={weekly}%); using {model}"
 
-    if five_hr is not None and five_hr <= GEMINI_MIN_QUOTA_PCT:
-        return False, f"Gemini 5h quota remaining {five_hr}% <= floor {GEMINI_MIN_QUOTA_PCT}%"
-    if weekly is not None and weekly <= GEMINI_MIN_QUOTA_PCT:
-        return False, f"Gemini weekly quota remaining {weekly}% <= floor {GEMINI_MIN_QUOTA_PCT}%"
-
-    return True, f"Gemini quota ok (5h={five_hr}%, weekly={weekly}%)"
+    return None, "; ".join(notes) or "both cloud quota pools unavailable"
 
 
 def check_basalt_available() -> tuple[bool, str]:
@@ -428,7 +527,7 @@ def check_basalt_available() -> tuple[bool, str]:
 
     Returns (True, "ok") on HTTP 200; (False, reason) on connection error,
     DNS failure, timeout, or any non-200 status. Used to decide whether the
-    factory runs Basalt-first routing or burst-only Gemini mode.
+    factory runs Basalt-first routing or burst-only cloud mode.
     """
     base_url = os.environ.get("BASALT_OPENAI_BASE_URL", "").strip()
     if not base_url:
@@ -465,10 +564,17 @@ def is_quota_error(text: str) -> bool:
     )
 
 
-def run_gemini_burst(issue: dict, worktree: Path, prompt: str) -> tuple[bool, str, bool]:
-    """Run an overflow issue on Gemini via `agy -p`. Returns (ok, output, quota_exhausted)."""
+def run_cloud_burst(issue: dict, worktree: Path, prompt: str, model: str) -> tuple[bool, str, bool]:
+    """Run an overflow issue on the selected cloud model via `agy -p`.
+
+    Returns (ok, output, quota_exhausted). On a quota error the model's own
+    pool cooldown is recorded, so only that pool pauses and the other pool
+    keeps serving bursts/reviews.
+    """
     num = issue["number"]
-    log(f"[#{num}] Bursting to Antigravity ({BURST_MODEL})...")
+    pool = cloud_pool_for_model(model)
+    label = QUOTA_POOLS[pool]["label"]
+    log(f"[#{num}] Bursting to Antigravity ({model}, {label} pool)...")
     try:
         res = run(
             [
@@ -477,7 +583,7 @@ def run_gemini_burst(issue: dict, worktree: Path, prompt: str) -> tuple[bool, st
                 "auto",
                 "--sandbox",
                 "--model",
-                BURST_MODEL,
+                model,
                 "-p",
                 prompt,
             ],
@@ -486,13 +592,13 @@ def run_gemini_burst(issue: dict, worktree: Path, prompt: str) -> tuple[bool, st
             timeout=WORKER_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
-        log(f"[#{num}] Gemini burst timed out after {WORKER_TIMEOUT_SECONDS}s.")
-        return False, f"Gemini burst timed out after {WORKER_TIMEOUT_SECONDS}s.", False
+        log(f"[#{num}] Cloud burst timed out after {WORKER_TIMEOUT_SECONDS}s.")
+        return False, f"Cloud burst timed out after {WORKER_TIMEOUT_SECONDS}s.", False
     combined = f"{res.stdout or ''}\n{res.stderr or ''}".strip()
     if res.returncode != 0:
         if is_quota_error(combined):
-            record_gemini_cooldown(combined)
-            log(f"[#{num}] Gemini quota exhausted; entering cooldown and returning issue to ready queue.")
+            record_pool_cooldown(pool, combined)
+            log(f"[#{num}] {label} quota exhausted; entering cooldown and returning issue to ready queue.")
             return False, combined, True
         return False, (res.stderr or res.stdout or "agy exited non-zero").strip(), False
     return True, (res.stdout or "").strip(), False
@@ -575,9 +681,10 @@ def process_issue(issue: dict) -> bool:
         prompt = build_prompt(issue)
 
         if issue.get("worker_mode") == "gemini_burst":
+            burst_model = issue.get("burst_model") or BURST_MODEL
             for attempt in range(1, MAX_RETRIES + 1):
                 prompt = build_prompt(issue, retry_error=retry_error)
-                ok, summary, quota_hit = run_gemini_burst(issue, worktree, prompt)
+                ok, summary, quota_hit = run_cloud_burst(issue, worktree, prompt, burst_model)
                 if quota_hit:
                     # Leave `ready` intact so Basalt picks it up once a local slot opens
                     set_labels(num, remove=["in-progress"])
@@ -585,16 +692,16 @@ def process_issue(issue: dict) -> bool:
                 last_summary = summary
                 if not ok:
                     retry_error = summary
-                    print(f"[#{num}] Gemini burst error: {retry_error[:300]}")
+                    print(f"[#{num}] Cloud burst error: {retry_error[:300]}")
                     continue
                 ok, gate_msg = run_verification_gate(worktree)
                 if ok:
                     verified = True
                     bursted = True
-                    print(f"[#{num}] Verification gate passed after Gemini burst.")
+                    print(f"[#{num}] Verification gate passed after cloud burst.")
                     break
                 retry_error = gate_msg
-                print(f"[#{num}] Verification gate failed after Gemini burst: {gate_msg}")
+                print(f"[#{num}] Verification gate failed after cloud burst: {gate_msg}")
         elif issue.get("escalate_only"):
             # tier:cloud with FACTORY_ESCALATE_CMD configured: skip local worker.
             ok, summary = run_escalation(issue, worktree, prompt)
@@ -715,7 +822,12 @@ def process_issue(issue: dict) -> bool:
         run(["git", "push", "-u", "origin", branch], cwd=worktree)
 
         if bursted:
-            engine_note = f"Overflow-bursted to Antigravity (`{BURST_MODEL}`) while Basalt was at capacity.\n\n"
+            burst_model_used = issue.get("burst_model") or BURST_MODEL
+            pool_label = QUOTA_POOLS[cloud_pool_for_model(burst_model_used)]["label"]
+            engine_note = (
+                f"Overflow-bursted to Antigravity (`{burst_model_used}`, {pool_label} pool) "
+                "while Basalt was at capacity.\n\n"
+            )
         elif escalated:
             engine_note = "Escalated to the cloud engine via `FACTORY_ESCALATE_CMD` after local retries were exhausted.\n\n"
         else:
@@ -748,7 +860,7 @@ def process_issue(issue: dict) -> bool:
         if AUTO_MERGE and REVIEW_ENABLED:
             log(
                 f"[#{num}] Review loop enabled; auto-merge deferred until the isolated "
-                f"{REVIEW_MODEL} reviewer approves this PR."
+                "cloud reviewer approves this PR."
             )
         elif AUTO_MERGE:
             am_res = run(
@@ -1023,11 +1135,12 @@ def recover_failed_prs() -> bool:
             continue
 
         # Basalt health gate: when the local inference server is offline,
-        # fix commits fall back to a Gemini burst (if enabled and quota is
-        # available); otherwise skip this PR cleanly without burning an
-        # attempt, until Basalt or quota comes back.
+        # fix commits fall back to a cloud burst (Gemini pool preferred, Claude
+        # pool fallback, if enabled and either quota is available); otherwise
+        # skip this PR cleanly without burning an attempt, until Basalt or
+        # quota comes back.
         basalt_ok, basalt_msg = check_basalt_available()
-        gemini_fallback = False
+        cloud_fallback_model: str | None = None
         if not basalt_ok:
             burst_ok, burst_msg = burst_fallback_enabled()
             if not burst_ok:
@@ -1036,18 +1149,18 @@ def recover_failed_prs() -> bool:
                     f"({burst_msg}) until Basalt is back online."
                 )
                 continue
-            quota_ok, quota_msg = check_gemini_quota_available()
-            if not quota_ok:
+            burst_model, quota_msg = select_cloud_model("burst")
+            if burst_model is None:
                 log(
-                    f"[PR #{num}] Basalt unavailable ({basalt_msg}) and Gemini burst "
+                    f"[PR #{num}] Basalt unavailable ({basalt_msg}) and cloud burst "
                     f"unavailable ({quota_msg}); skipping CI recovery until Basalt or "
                     "quota is available."
                 )
                 continue
-            gemini_fallback = True
+            cloud_fallback_model = burst_model
             log(
-                f"[PR #{num}] Basalt unavailable ({basalt_msg}); falling back to Gemini "
-                f"burst ({BURST_MODEL}) for the CI recovery fix commit."
+                f"[PR #{num}] Basalt unavailable ({basalt_msg}); falling back to cloud "
+                f"burst for the CI recovery fix commit — {quota_msg}."
             )
 
         log(f"[PR #{num}] CI failure detected on {branch}; attempting recovery "
@@ -1078,13 +1191,13 @@ def recover_failed_prs() -> bool:
                 prompt = build_recovery_prompt(
                     pr, ci_log, linked_issue_number(pr), attempt, retry_error=retry_error
                 )
-                if gemini_fallback:
-                    ok, output, quota_hit = run_gemini_burst(
-                        {"number": num}, worktree, prompt
+                if cloud_fallback_model:
+                    ok, output, quota_hit = run_cloud_burst(
+                        {"number": num}, worktree, prompt, cloud_fallback_model
                     )
                     if quota_hit:
                         log(
-                            f"[PR #{num}] Gemini quota hit during recovery; cooldown "
+                            f"[PR #{num}] Cloud quota hit during recovery; cooldown "
                             "recorded. Skipping until quota replenishes."
                         )
                         quota_aborted = True
@@ -1199,7 +1312,7 @@ def recover_failed_prs() -> bool:
                 run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
 
         if quota_aborted:
-            # Gemini quota was exhausted mid-recovery: roll the attempt counter
+            # Cloud quota was exhausted mid-recovery: roll the attempt counter
             # back so the cooldown does not burn a recovery attempt, then skip
             # this PR cleanly until Basalt or quota comes back.
             attempts = prev_attempts
@@ -1420,11 +1533,13 @@ def format_review_findings(verdict: dict) -> str:
     return "\n".join(lines) or "- (no structured findings provided)"
 
 
-def run_gemini_pr_review(prompt: str) -> tuple[int, str, bool]:
-    """Run the isolated read-only reviewer via `agy --mode auto --sandbox --json-schema`.
+def run_cloud_pr_review(prompt: str, model: str) -> tuple[int, str, bool]:
+    """Run the isolated read-only reviewer via `agy --mode auto --sandbox --json-schema`
+    on the selected cloud model (Gemini pool preferred, Claude fallback).
 
     Returns (returncode, combined_output, quota_exhausted). On quota errors the
-    Gemini cooldown is recorded so later bursts/reviews pause cleanly.
+    model's own pool cooldown is recorded so later bursts/reviews on that pool
+    pause cleanly without touching the other pool.
     """
     no_tools_prompt = (
         "IMPORTANT: Do NOT call any tools, do NOT read files, and do NOT run commands. "
@@ -1441,7 +1556,7 @@ def run_gemini_pr_review(prompt: str) -> tuple[int, str, bool]:
                 "--sandbox",
                 "--disable-slash-commands",
                 "--model",
-                REVIEW_MODEL,
+                model,
                 "--output-format",
                 "json",
                 "--json-schema",
@@ -1454,11 +1569,11 @@ def run_gemini_pr_review(prompt: str) -> tuple[int, str, bool]:
             timeout=WORKER_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
-        return 1, f"{REVIEW_MODEL} review timed out after {WORKER_TIMEOUT_SECONDS}s.", False
+        return 1, f"{model} review timed out after {WORKER_TIMEOUT_SECONDS}s.", False
     combined = f"{res.stdout or ''}\n{res.stderr or ''}".strip()
     if res.returncode != 0:
         if is_quota_error(combined):
-            record_gemini_cooldown(combined)
+            record_pool_cooldown(cloud_pool_for_model(model), combined)
             return res.returncode, combined, True
         return res.returncode, combined, False
     return 0, (res.stdout or "").strip(), False
@@ -1542,9 +1657,9 @@ def apply_review_fixes(pr: dict, issue: dict | None, verdict: dict, rounds: int)
     Returns a 3-way status so callers can distinguish a deferred skip from a
     completed fix round:
     - "applied": fixes were committed and pushed to the PR branch.
-    - "skipped": Basalt was offline and the Gemini fallback was unavailable
-      (disabled, quota below floor, or quota hit); the PR was left untouched
-      and should retry cleanly on a later tick.
+    - "skipped": Basalt was offline and the cloud fallback was unavailable
+      (disabled, both quota pools below floor/cooldown, or quota hit); the PR
+      was left untouched and should retry cleanly on a later tick.
     - "failed": a worker, verification gate, or push error occurred.
     """
     num = pr["number"]
@@ -1552,9 +1667,10 @@ def apply_review_fixes(pr: dict, issue: dict | None, verdict: dict, rounds: int)
 
     # Basalt health gate: checked up front (before any network git fetch or
     # worktree churn) so a deferred tick does no work at all. When the local
-    # inference server is offline, fall back to a Gemini burst for fix commits
-    # (if enabled and quota is available); otherwise skip cleanly.
-    use_gemini = False
+    # inference server is offline, fall back to a cloud burst for fix commits
+    # (Gemini pool preferred, Claude pool fallback; if enabled and either
+    # quota is available); otherwise skip cleanly.
+    use_cloud_model: str | None = None
     basalt_ok, basalt_msg = check_basalt_available()
     if not basalt_ok:
         burst_ok, burst_msg = burst_fallback_enabled()
@@ -1564,18 +1680,18 @@ def apply_review_fixes(pr: dict, issue: dict | None, verdict: dict, rounds: int)
                 f"({burst_msg}) until Basalt is back online."
             )
             return "skipped"
-        quota_ok, quota_msg = check_gemini_quota_available()
-        if not quota_ok:
+        burst_model, quota_msg = select_cloud_model("burst")
+        if burst_model is None:
             log(
-                f"[PR #{num}] Basalt unavailable ({basalt_msg}) and Gemini burst "
+                f"[PR #{num}] Basalt unavailable ({basalt_msg}) and cloud burst "
                 f"unavailable ({quota_msg}); skipping review fixes until Basalt "
                 "or quota is available."
             )
             return "skipped"
-        use_gemini = True
+        use_cloud_model = burst_model
         log(
-            f"[PR #{num}] Basalt unavailable ({basalt_msg}); falling back to "
-            f"Gemini burst ({BURST_MODEL}) for review fixes."
+            f"[PR #{num}] Basalt unavailable ({basalt_msg}); falling back to cloud "
+            f"burst for review fixes — {quota_msg}."
         )
 
     worktree = WORKTREES_DIR / f"pr-review-{num}"
@@ -1591,16 +1707,18 @@ def apply_review_fixes(pr: dict, issue: dict | None, verdict: dict, rounds: int)
 
         prompt = build_review_fix_prompt(pr, issue, verdict, rounds)
 
-        if use_gemini:
-            ok, output, quota_hit = run_gemini_burst({"number": num}, worktree, prompt)
+        if use_cloud_model:
+            ok, output, quota_hit = run_cloud_burst(
+                {"number": num}, worktree, prompt, use_cloud_model
+            )
             if quota_hit:
                 log(
-                    f"[PR #{num}] Gemini quota hit during review fixes; cooldown recorded. "
+                    f"[PR #{num}] Cloud quota hit during review fixes; cooldown recorded. "
                     "Will retry once quota replenishes."
                 )
                 return "skipped"
             if not ok:
-                log(f"[PR #{num}] Gemini burst review-fix error: {output[:300]}")
+                log(f"[PR #{num}] Cloud burst review-fix error: {output[:300]}")
                 return "failed"
         else:
             log(f"[PR #{num}] Running local pi worker ({BASALT_MODEL}) on review findings...")
@@ -1641,12 +1759,15 @@ def apply_review_fixes(pr: dict, issue: dict | None, verdict: dict, rounds: int)
             run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
 
 
-def apply_cloud_review_escalation(pr: dict, issue: dict | None, verdict: dict, rounds: int) -> str:
+def apply_cloud_review_escalation(
+    pr: dict, issue: dict | None, verdict: dict, rounds: int, escalate_model: str
+) -> str:
     """One final review-fix round on the cloud after local qwen4 exhausted
     FACTORY_MAX_REVIEW_ROUNDS. Runs `agy --mode auto --sandbox --model
-    FACTORY_REVIEW_ESCALATE_MODEL` directly in the PR worktree, verifies via
-    run_verification_gate(), and pushes the fix. Caller decides whether to
-    fall back to needs-human based on the returned status.
+    <escalate_model>` (Gemini escalation model or its Claude fallback, as
+    selected by select_cloud_model("escalate")) directly in the PR worktree,
+    verifies via run_verification_gate(), and pushes the fix. Caller decides
+    whether to fall back to needs-human based on the returned status.
 
     Git/worktree failures (CalledProcessError) are contained here and return
     "failed" so the caller can fall back to needs-human instead of crashing
@@ -1676,7 +1797,7 @@ def apply_cloud_review_escalation(pr: dict, issue: dict | None, verdict: dict, r
         prompt = build_review_fix_prompt(pr, issue, verdict, rounds)
         log(
             f"[PR #{num}] Final cloud escalation fix round with "
-            f"{REVIEW_ESCALATE_MODEL} (agy) on {branch}..."
+            f"{escalate_model} (agy) on {branch}..."
         )
         try:
             res = run(
@@ -1686,7 +1807,7 @@ def apply_cloud_review_escalation(pr: dict, issue: dict | None, verdict: dict, r
                     "auto",
                     "--sandbox",
                     "--model",
-                    REVIEW_ESCALATE_MODEL,
+                    escalate_model,
                     "-p",
                     prompt,
                 ],
@@ -1703,7 +1824,7 @@ def apply_cloud_review_escalation(pr: dict, issue: dict | None, verdict: dict, r
         output = f"{res.stdout or ''}\n{res.stderr or ''}".strip()
         if res.returncode != 0:
             if is_quota_error(output):
-                record_gemini_cooldown(output)
+                record_pool_cooldown(cloud_pool_for_model(escalate_model), output)
             log(f"[PR #{num}] Cloud escalation fix error: {output[:300]}")
             return "failed"
 
@@ -1742,8 +1863,8 @@ def apply_cloud_review_escalation(pr: dict, issue: dict | None, verdict: dict, r
             log(f"[PR #{num}] {detail[:300]}")
             return "failed"
         log(
-            f"[PR #{num}] Pushed cloud escalation fixes ({REVIEW_ESCALATE_MODEL}) to {branch}; "
-            "CI and a fresh Neon review will re-run on the new SHA."
+            f"[PR #{num}] Pushed cloud escalation fixes ({escalate_model}) to {branch}; "
+            "CI and a fresh review will re-run on the new SHA."
         )
         return "applied"
     except subprocess.CalledProcessError as exc:
@@ -1755,8 +1876,19 @@ def apply_cloud_review_escalation(pr: dict, issue: dict | None, verdict: dict, r
             run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
 
 
-def review_single_pr(pr: dict, state: dict) -> bool:
-    """Review one open factory PR with the isolated Gemini reviewer and act on the verdict."""
+def reviewer_description(model: str) -> str:
+    """Human-readable reviewer label for PR comments, naming the fallback
+    model & pool when the Gemini reviewer was replaced by Claude."""
+    if model == REVIEW_MODEL:
+        return f"Gemini Neon (XHigh) (`{model}`)"
+    pool_label = QUOTA_POOLS[cloud_pool_for_model(model)]["label"]
+    return f"cloud fallback reviewer (`{model}`, {pool_label} pool)"
+
+
+def review_single_pr(pr: dict, state: dict, review_model: str) -> bool:
+    """Review one open factory PR with the isolated cloud reviewer (Gemini
+    preferred, Claude fallback per select_cloud_model("review")) and act on
+    the verdict."""
     num = pr["number"]
     head = pr.get("headRefOid") or "unknown"
     url = pr.get("url", "")
@@ -1765,7 +1897,7 @@ def review_single_pr(pr: dict, state: dict) -> bool:
         entry = state.setdefault(key, {})
         # A fresh review run (new head SHA) supersedes any deferred fix verdict.
         entry.pop("pending_fix_verdict", None)
-    log(f"[PR #{num}] Reviewing head {head[:12]} with isolated {REVIEW_MODEL} reviewer...")
+    log(f"[PR #{num}] Reviewing head {head[:12]} with isolated {review_model} reviewer...")
 
     issue = fetch_linked_issue(pr)
     if issue is None:
@@ -1776,11 +1908,12 @@ def review_single_pr(pr: dict, state: dict) -> bool:
         return True
 
     prompt = build_review_prompt(pr, issue, fetch_pr_diff(num))
-    rc, output, quota_hit = run_gemini_pr_review(prompt)
+    rc, output, quota_hit = run_cloud_pr_review(prompt, review_model)
     if quota_hit:
         log(
-            f"[PR #{num}] Gemini quota hit during review; cooldown recorded. "
-            "Leaving PR open without needs-human; will retry once quota replenishes."
+            f"[PR #{num}] {QUOTA_POOLS[cloud_pool_for_model(review_model)]['label']} "
+            "quota hit during review; cooldown recorded. Leaving PR open without "
+            "needs-human; will retry once quota replenishes."
         )
         return True
     if rc != 0:
@@ -1809,12 +1942,12 @@ def review_single_pr(pr: dict, state: dict) -> bool:
                 "--repo",
                 REPO,
                 "--body",
-                f"Reviewed & approved by Gemini Neon (XHigh) (`{REVIEW_MODEL}`).\n\n"
+                f"Reviewed & approved by {reviewer_description(review_model)}.\n\n"
                 f"{summary[:2000] or '(no summary returned)'}",
             ],
             check=False,
         )
-        log(f"[PR #{num}] APPROVED by {REVIEW_MODEL}.")
+        log(f"[PR #{num}] APPROVED by {review_model}.")
         if AUTO_MERGE:
             am_res = run(
                 [
@@ -1858,7 +1991,8 @@ def review_single_pr(pr: dict, state: dict) -> bool:
             "--repo",
             REPO,
             "--body",
-            f"Isolated {REVIEW_MODEL} review requested changes (round {rounds}).\n\n"
+            f"Isolated {reviewer_description(review_model)} review requested changes "
+            f"(round {rounds}).\n\n"
             f"{summary[:2000]}\n\n### Findings\n{format_review_findings(verdict)[:4000]}",
         ],
         check=False,
@@ -1868,20 +2002,22 @@ def review_single_pr(pr: dict, state: dict) -> bool:
         # Final cloud escalation: local qwen4 has completed
         # MAX_REVIEW_ROUNDS fix rounds without approval. Before handing off to
         # a human, give one last fix round to a stronger cloud model (once per
-        # PR, only when Gemini quota is available).
+        # PR, only when a cloud quota pool is available).
         with REVIEW_STATE_LOCK:
             already_escalated = bool(entry.get("cloud_escalated"))
         if REVIEW_ESCALATE_ENABLED and not already_escalated:
-            esc_quota_ok, esc_quota_msg = check_gemini_quota_available()
-            if esc_quota_ok:
+            esc_model, esc_msg = select_cloud_model("escalate")
+            if esc_model:
                 with REVIEW_STATE_LOCK:
                     entry["cloud_escalated"] = True
                     save_pr_review_state(state)
                 log(
                     f"[PR #{num}] Local review rounds exhausted; escalating one final "
-                    f"fix round to cloud ({REVIEW_ESCALATE_MODEL}) before needs-human."
+                    f"fix round to cloud before needs-human — {esc_msg}."
                 )
-                esc_status = apply_cloud_review_escalation(pr, issue, verdict, rounds)
+                esc_status = apply_cloud_review_escalation(
+                    pr, issue, verdict, rounds, esc_model
+                )
                 if esc_status == "applied":
                     save_pr_review_state(state)
                     return True
@@ -1891,7 +2027,7 @@ def review_single_pr(pr: dict, state: dict) -> bool:
                 )
             else:
                 log(
-                    f"[PR #{num}] Cloud escalation unavailable ({esc_quota_msg}); "
+                    f"[PR #{num}] Cloud escalation unavailable ({esc_msg}); "
                     "handing off to a human."
                 )
         run(
@@ -1941,7 +2077,7 @@ def review_single_pr(pr: dict, state: dict) -> bool:
 
 def retry_deferred_review_fix(pr: dict, state: dict) -> bool:
     """Retry a review fix that was deferred on an earlier tick (Basalt offline
-    and Gemini fallback unavailable) using the verdict persisted in the review
+    and cloud fallback unavailable) using the verdict persisted in the review
     state file. The Neon review for this head SHA already ran and posted its
     verdict, so we must NOT re-run the reviewer here - only the fix worker."""
     num = pr["number"]
@@ -1972,9 +2108,11 @@ def retry_deferred_review_fix(pr: dict, state: dict) -> bool:
 
 
 def review_open_prs() -> bool:
-    """Isolated adversarial PR review loop: Gemini Neon (XHigh) must approve a
-    green factory PR before GitHub auto-merge is armed; REQUEST_CHANGES loops
-    back to the local worker (capped) until approved or escalated.
+    """Isolated adversarial PR review loop: an isolated cloud reviewer
+    (Gemini Neon (XHigh) preferred, Claude Opus fallback when the Gemini
+    quota pool is exhausted) must approve a green factory PR before GitHub
+    auto-merge is armed; REQUEST_CHANGES loops back to the local worker
+    (capped) until approved or escalated.
     """
     if not REVIEW_ENABLED:
         log("PR review: disabled (FACTORY_REVIEW_ENABLED=false); skipping.")
@@ -2018,13 +2156,14 @@ def review_open_prs() -> bool:
         log(f"PR review: no open factory PR(s) awaiting review ({len(prs)} total).")
         return True
 
-    quota_ok, quota_msg = check_gemini_quota_available()
-    if not quota_ok:
+    review_model, review_msg = select_cloud_model("review")
+    if review_model is None:
         log(
-            f"PR review: pausing for {len(candidates)} PR(s) — {quota_msg}. "
-            "PRs stay open without auto-merge until Gemini quota replenishes."
+            f"PR review: pausing for {len(candidates)} PR(s) — {review_msg}. "
+            "PRs stay open without auto-merge until a cloud quota pool replenishes."
         )
         return all_ok
+    log(f"PR review: reviewer selection — {review_msg}")
 
     # Review eligible PRs concurrently (capped by FACTORY_REVIEW_CONCURRENCY)
     # so multiple ~3-minute Neon reviews overlap instead of serializing; state
@@ -2035,7 +2174,10 @@ def review_open_prs() -> bool:
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=min(REVIEW_CONCURRENCY, len(candidates))
             ) as pool:
-                futures = [pool.submit(review_single_pr, pr, state) for pr in candidates]
+                futures = [
+                    pool.submit(review_single_pr, pr, state, review_model)
+                    for pr in candidates
+                ]
                 for pr, future in zip(candidates, futures):
                     try:
                         results.append(bool(future.result()))
@@ -2052,7 +2194,7 @@ def review_open_prs() -> bool:
         all_ok = all_ok and all(results)
     else:
         for pr in candidates:
-            if not review_single_pr(pr, state):
+            if not review_single_pr(pr, state, review_model):
                 all_ok = False
             save_pr_review_state(state)
     return all_ok
@@ -2117,7 +2259,8 @@ def sync_and_deploy_if_needed() -> None:
 
 def dispatch_ready_issues(args: argparse.Namespace) -> bool:
     """Fetch eligible `ready` issues and dispatch workers for them (local
-    Basalt batch + Gemini burst overflow), in parallel per issue. Returns True
+    Basalt batch + cloud burst overflow, Gemini preferred with Claude
+    fallback), in parallel per issue. Returns True
     when every dispatched issue completed successfully.
 
     Designed to run concurrently with review_open_prs() so local Basalt stays
@@ -2135,9 +2278,9 @@ def dispatch_ready_issues(args: argparse.Namespace) -> bool:
         return True
 
     # Basalt health probe: when the local inference server is offline,
-    # switch to burst-only mode (Gemini) while quota holds; normal
-    # Basalt-first routing resumes automatically on a later tick once
-    # Basalt answers HTTP 200 again.
+    # switch to burst-only mode (cloud: Gemini preferred, Claude fallback)
+    # while quota holds; normal Basalt-first routing resumes automatically on
+    # a later tick once Basalt answers HTTP 200 again.
     basalt_ok, basalt_msg = check_basalt_available()
     if basalt_ok:
         local_capacity = MAX_CONCURRENCY
@@ -2156,37 +2299,38 @@ def dispatch_ready_issues(args: argparse.Namespace) -> bool:
         if not burst_ok:
             if local_capacity == 0:
                 log(
-                    f"Gemini burst is disabled ({burst_msg}); leaving issue(s) "
+                    f"Cloud burst is disabled ({burst_msg}); leaving issue(s) "
                     "ready until Basalt recovers."
                 )
         else:
-            quota_ok, quota_msg = check_gemini_quota_available()
-            if quota_ok:
+            burst_model, quota_msg = select_cloud_model("burst")
+            if burst_model:
                 burst_batch = overflow[:BURST_CONCURRENCY]
                 for i in burst_batch:
                     i["worker_mode"] = "gemini_burst"
+                    i["burst_model"] = burst_model
                 if local_capacity == 0:
                     log(
                         f"Local capacity exhausted; bursting {len(burst_batch)} issue(s) "
-                        f"to {BURST_MODEL} ({quota_msg})."
+                        f"— {quota_msg}."
                     )
                 else:
-                    log(f"Basalt at capacity ({len(local_batch)}/{MAX_CONCURRENCY}); bursting {len(burst_batch)} overflow issue(s) to {BURST_MODEL} ({quota_msg}).")
+                    log(f"Basalt at capacity ({len(local_batch)}/{MAX_CONCURRENCY}); bursting {len(burst_batch)} overflow issue(s) — {quota_msg}")
             else:
                 if local_capacity == 0:
                     log(
-                        f"Local capacity exhausted and Gemini burst unavailable ({quota_msg}); "
+                        f"Local capacity exhausted and cloud burst unavailable ({quota_msg}); "
                         f"leaving {len(overflow)} issue(s) ready until Basalt recovers "
-                        "or Gemini quota replenishes."
+                        "or cloud quota replenishes."
                     )
                 else:
-                    log(f"Basalt at capacity; skipping Gemini burst for {len(overflow)} overflow issue(s): {quota_msg}")
+                    log(f"Basalt at capacity; skipping cloud burst for {len(overflow)} overflow issue(s): {quota_msg}")
 
     batch = local_batch + burst_batch
     if not batch:
         log("Nothing to dispatch this tick; waiting cleanly.")
         return True
-    log(f"Dispatching {len(batch)} issue(s) ({len(local_batch)} local Basalt, {len(burst_batch)} Gemini burst)...")
+    log(f"Dispatching {len(batch)} issue(s) ({len(local_batch)} local Basalt, {len(burst_batch)} cloud burst)...")
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as pool:
         results = list(pool.map(process_issue, batch))
 
