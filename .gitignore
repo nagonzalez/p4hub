@@ -11,6 +11,7 @@ backend/target/
 frontend/node_modules/
 frontend/dist/
 .pnpm-store/
+*.tsbuildinfo
 
 # Python
 __pycache__/
