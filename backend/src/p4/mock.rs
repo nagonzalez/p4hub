@@ -555,9 +555,15 @@ fn mock_clients() -> Vec<ClientWorkspace> {
             root: Some("/Users/alice/depot/game".into()),
             stream: Some("//game/main".into()),
             description: "Alice's main game workspace.".into(),
+            options: Some("noallwrite noclobber nocompress unlocked nomodtime normdir".into()),
+            submit_options: Some("submitunchanged".into()),
+            line_end: Some("local".into()),
+            client_type: Some("stream".into()),
+            stream_at_change: Some(48_100),
+            backup: Some(1_739_900_000),
+            client_server_id: Some(COMMIT_US_WEST.into()),
             update: Some(1_738_150_000),
             access: Some(1_740_086_400),
-            access_count: Some(4_521),
         },
         ClientWorkspace {
             commit_server: COMMIT_US_WEST.into(),
@@ -569,9 +575,15 @@ fn mock_clients() -> Vec<ClientWorkspace> {
             root: Some("/home/bob/engine".into()),
             stream: Some("//engine/main".into()),
             description: "Bob's engine development workspace.".into(),
+            options: Some("noallwrite noclobber nocompress unlocked nomodtime normdir".into()),
+            submit_options: Some("submitunchanged".into()),
+            line_end: Some("local".into()),
+            client_type: Some("stream".into()),
+            stream_at_change: None,
+            backup: Some(1_738_900_000),
+            client_server_id: None,
             update: Some(1_737_200_000),
             access: Some(1_740_000_000),
-            access_count: Some(3_987),
         },
         ClientWorkspace {
             commit_server: COMMIT_US_WEST.into(),
@@ -583,9 +595,15 @@ fn mock_clients() -> Vec<ClientWorkspace> {
             root: Some("C:\\Users\\dave\\engine".into()),
             stream: Some("//engine/dev".into()),
             description: "Dave's engine integration workspace.".into(),
+            options: Some("noallwrite noclobber nocompress unlocked nomodtime normdir".into()),
+            submit_options: Some("submitunchanged".into()),
+            line_end: Some("local".into()),
+            client_type: Some("stream".into()),
+            stream_at_change: None,
+            backup: None,
+            client_server_id: None,
             update: Some(1_739_000_000),
             access: Some(1_739_900_000),
-            access_count: Some(2_154),
         },
         ClientWorkspace {
             commit_server: COMMIT_US_WEST.into(),
@@ -597,9 +615,15 @@ fn mock_clients() -> Vec<ClientWorkspace> {
             root: Some("/Users/erin/depot/game".into()),
             stream: Some("//game/dev".into()),
             description: "Erin's gameplay development workspace.".into(),
+            options: Some("noallwrite noclobber nocompress unlocked nomodtime normdir".into()),
+            submit_options: Some("submitunchanged".into()),
+            line_end: Some("local".into()),
+            client_type: Some("stream".into()),
+            stream_at_change: None,
+            backup: Some(1_739_500_000),
+            client_server_id: None,
             update: Some(1_738_900_000),
             access: Some(1_739_654_400),
-            access_count: Some(1_876),
         },
         ClientWorkspace {
             commit_server: COMMIT_US_WEST.into(),
@@ -611,9 +635,15 @@ fn mock_clients() -> Vec<ClientWorkspace> {
             root: None,
             stream: None,
             description: String::new(),
+            options: Some("nocompress unlocked".into()),
+            submit_options: Some("submitunchanged+flush".into()),
+            line_end: Some("local".into()),
+            client_type: None,
+            stream_at_change: None,
+            backup: None,
+            client_server_id: None,
             update: Some(1_736_480_000),
             access: Some(1_740_172_800),
-            access_count: Some(128_402),
         },
         ClientWorkspace {
             commit_server: COMMIT_EU_CENTRAL.into(),
@@ -625,9 +655,15 @@ fn mock_clients() -> Vec<ClientWorkspace> {
             root: Some("/Users/franz/depot/tools".into()),
             stream: Some("//tools/main".into()),
             description: "Franz's tools workspace.".into(),
+            options: Some("noallwrite noclobber nocompress unlocked nomodtime normdir".into()),
+            submit_options: Some("submitunchanged".into()),
+            line_end: Some("local".into()),
+            client_type: Some("stream".into()),
+            stream_at_change: None,
+            backup: Some(1_739_800_000),
+            client_server_id: None,
             update: Some(1_737_900_000),
             access: Some(1_740_172_800),
-            access_count: Some(2_905),
         },
         ClientWorkspace {
             commit_server: COMMIT_EU_CENTRAL.into(),
@@ -639,9 +675,15 @@ fn mock_clients() -> Vec<ClientWorkspace> {
             root: Some("/home/carol/tools".into()),
             stream: Some("//tools/integration".into()),
             description: "Carol's tools integration workspace.".into(),
+            options: Some("noallwrite noclobber nocompress unlocked nomodtime normdir".into()),
+            submit_options: Some("submitunchanged".into()),
+            line_end: Some("local".into()),
+            client_type: Some("stream".into()),
+            stream_at_change: None,
+            backup: None,
+            client_server_id: None,
             update: Some(1_738_300_000),
             access: Some(1_739_913_600),
-            access_count: Some(3_412),
         },
         ClientWorkspace {
             commit_server: COMMIT_EU_CENTRAL.into(),
@@ -655,9 +697,16 @@ fn mock_clients() -> Vec<ClientWorkspace> {
             // `Stream` for clients without a stream spec-feed.
             stream: None,
             description: "Lena's spec forms workspace.".into(),
+            options: Some("noallwrite noclobber nocompress unlocked nomodtime normdir".into()),
+            submit_options: Some("submitunchanged".into()),
+            line_end: Some("local".into()),
+            // View-based clients omit the optional `Type` field.
+            client_type: None,
+            stream_at_change: None,
+            backup: Some(1_739_100_000),
+            client_server_id: None,
             update: Some(1_739_200_000),
             access: Some(1_739_568_000),
-            access_count: Some(1_243),
         },
         ClientWorkspace {
             commit_server: COMMIT_EU_CENTRAL.into(),
@@ -669,9 +718,15 @@ fn mock_clients() -> Vec<ClientWorkspace> {
             root: Some("/var/tmp/ci-runner".into()),
             stream: None,
             description: String::new(),
+            options: Some("nocompress unlocked".into()),
+            submit_options: Some("submitunchanged+flush".into()),
+            line_end: Some("local".into()),
+            client_type: None,
+            stream_at_change: None,
+            backup: None,
+            client_server_id: None,
             update: Some(1_736_480_000),
             access: Some(1_740_172_800),
-            access_count: Some(96_755),
         },
     ]
 }
@@ -1122,7 +1177,16 @@ mod tests {
         assert_eq!(alice.owner, "alice");
         assert_eq!(alice.host.as_deref(), Some("alice-workstation"));
         assert_eq!(alice.stream.as_deref(), Some("//game/main"));
-        assert!(alice.access_count.is_some());
+        assert_eq!(
+            alice.options.as_deref(),
+            Some("noallwrite noclobber nocompress unlocked nomodtime normdir")
+        );
+        assert_eq!(alice.submit_options.as_deref(), Some("submitunchanged"));
+        assert_eq!(alice.line_end.as_deref(), Some("local"));
+        assert_eq!(alice.client_type.as_deref(), Some("stream"));
+        assert_eq!(alice.stream_at_change, Some(48_100));
+        assert!(alice.backup.is_some());
+        assert_eq!(alice.client_server_id.as_deref(), Some(COMMIT_US_WEST));
 
         // CI/service clients omit the optional host/root/stream/description
         // fields the way real servers do.
@@ -1134,7 +1198,11 @@ mod tests {
         assert_eq!(ci.root, None);
         assert_eq!(ci.stream, None);
         assert_eq!(ci.description, "");
-        assert!(ci.access_count.is_some());
+        // CI/service clients omit the optional conditional fields.
+        assert_eq!(ci.client_type, None);
+        assert_eq!(ci.stream_at_change, None);
+        assert_eq!(ci.backup, None);
+        assert_eq!(ci.client_server_id, None);
 
         // `commitServer` filters accept the ServerID or the p4 server name.
         let eu = client

@@ -188,9 +188,15 @@ describe('clientMatchesQuery', () => {
     root: '/Users/alice/depot/game',
     stream: '//game/main',
     description: "Alice's main game workspace.",
+    options: 'noallwrite noclobber nocompress unlocked nomodtime normdir',
+    submitOptions: 'submitunchanged',
+    lineEnd: 'local',
+    clientType: 'stream',
+    streamAtChange: 48_100,
+    backup: 1_739_900_000,
+    clientServerId: null,
     update: 1_738_150_000,
     access: 1_740_086_400,
-    accessCount: 4_521,
     ...overrides,
   });
 

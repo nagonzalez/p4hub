@@ -25,11 +25,22 @@ function OptionalCell({ value, mono = true }: { value: string | null; mono?: boo
 function ClientRow({ client }: { client: ClientWorkspace }) {
   return (
     <tr className="border-b border-slate-200 last:border-b-0 dark:border-slate-800/80">
-      <td className="whitespace-nowrap px-4 py-3">
+      <td className="px-4 py-3">
         <span className="inline-flex items-center gap-1.5 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
           <Laptop className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
           {client.client}
         </span>
+        {/* The description is searchable via `clientMatchesQuery`, so it must
+            be visible: render it as a muted subtitle under the workspace name
+            (multiline-safe: first line only, full text as tooltip). */}
+        {client.description ? (
+          <span
+            className="mt-0.5 block truncate pl-5 text-xs text-slate-500 dark:text-slate-400"
+            title={client.description}
+          >
+            {client.description.split('\n')[0]}
+          </span>
+        ) : null}
       </td>
       <td className="whitespace-nowrap px-4 py-3">
         <CommitServerBadge commitServer={client.commitServer} />
@@ -59,9 +70,6 @@ function ClientRow({ client }: { client: ClientWorkspace }) {
         ) : (
           <span className="text-slate-400 dark:text-slate-500">—</span>
         )}
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 text-right font-mono text-xs text-slate-500 dark:text-slate-400">
-        {client.accessCount !== null ? client.accessCount.toLocaleString() : '—'}
       </td>
     </tr>
   );
@@ -228,7 +236,7 @@ export default function ClientsView() {
             type="search"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search client, owner, host, root…"
+            placeholder="Search client, owner, host, root, description…"
             aria-label="Search Perforce clients"
             className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500/50 focus:outline-none focus:ring-1 focus:ring-indigo-500/30 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-100 dark:placeholder:text-slate-500"
           />
@@ -288,7 +296,6 @@ export default function ClientsView() {
                     <th scope="col" className="px-4 py-3 font-medium">Stream</th>
                     <th scope="col" className="px-4 py-3 font-medium">Last Update</th>
                     <th scope="col" className="px-4 py-3 font-medium">Last Access</th>
-                    <th scope="col" className="px-4 py-3 text-right font-medium">Access Count</th>
                   </tr>
                 </thead>
                 <tbody>

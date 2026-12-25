@@ -1353,9 +1353,19 @@ mod tests {
         assert_eq!(alice["root"], "/Users/alice/depot/game");
         assert_eq!(alice["stream"], "//game/main");
         assert_eq!(alice["description"], "Alice's main game workspace.");
+        assert_eq!(
+            alice["options"],
+            "noallwrite noclobber nocompress unlocked nomodtime normdir"
+        );
+        assert_eq!(alice["submitOptions"], "submitunchanged");
+        assert_eq!(alice["lineEnd"], "local");
+        assert_eq!(alice["clientType"], "stream");
+        assert_eq!(alice["streamAtChange"], 48_100);
+        assert_eq!(alice["backup"], 1_739_900_000);
+        assert_eq!(alice["clientServerId"], "commit-us-west");
         assert_eq!(alice["update"], 1_738_150_000);
         assert_eq!(alice["access"], 1_740_086_400);
-        assert_eq!(alice["accessCount"], 4_521);
+        assert!(alice.get("accessCount").is_none());
         assert_eq!(alice["commitServer"], "commit-us-west");
         assert_eq!(alice["commitGroup"], "commit-us-west");
         assert_eq!(alice["serverId"], "commit-us-west");
@@ -1370,6 +1380,11 @@ mod tests {
         assert!(ci["root"].is_null());
         assert!(ci["stream"].is_null());
         assert_eq!(ci["description"], "");
+        // Optional conditional fields stay `null` for CI/service clients.
+        assert!(ci["clientType"].is_null());
+        assert!(ci["streamAtChange"].is_null());
+        assert!(ci["backup"].is_null());
+        assert!(ci["clientServerId"].is_null());
     }
 
     /// `?commitServer=` / `?commitGroup=` narrow the client workspace list to

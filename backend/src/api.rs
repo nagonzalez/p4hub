@@ -280,9 +280,11 @@ pub async fn users(
 /// Strictly read-only (`p4 -ztag clients`): never invokes interactive or
 /// mutating flags. Supports the shared `?commitServer=` / `?commitGroup=`
 /// filters and `?refresh=true` cache bypass like every other cached GET
-/// endpoint. A commit server that denies `p4 clients` (insufficient
-/// permissions, e.g. a `super`/`admin`-only installation) is skipped by the
-/// provider instead of failing the whole request.
+/// endpoint. A commit server that denies `p4 clients` with a permission
+/// error (insufficient permissions, e.g. a `super`/`admin`-only installation)
+/// is skipped by the provider while other commit servers succeed; genuine
+/// failures (unreachable server, auth error) propagate as 502 instead of
+/// being masked as an empty list.
 pub async fn clients(
     State(state): State<AppState>,
     Query(query): Query<CommitServerQuery>,

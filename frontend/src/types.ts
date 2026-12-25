@@ -188,10 +188,22 @@ export interface ClientWorkspace {
   stream: string | null;
   /** Multiline-safe workspace description. */
   description: string;
+  /** Space-separated client options (`noallwrite`, `noclobber`, `nocompress`, `unlocked`, ...). */
+  options: string | null;
+  /** Submit options (`submitunchanged`, `submitready`, `submit+flush`, ...). */
+  submitOptions: string | null;
+  /** Line-ending policy (`local`, `unicode`, `same`). */
+  lineEnd: string | null;
+  /** Client type (`stream`, ...); `null` when the server omits it. */
+  clientType: string | null;
+  /** Change the stream client is synced at; `null` when not reported. */
+  streamAtChange: number | null;
+  /** Last backup time (unix epoch seconds); `null` when not reported. */
+  backup: number | null;
+  /** Client-bound `ServerID` (the server the client spec is bound to, which can differ from the reporting commit server); `null` when not reported. */
+  clientServerId: string | null;
   /** Last update time (unix epoch seconds) reported by `p4 -ztag clients`. */
   update: number | null;
   /** Last access time (unix epoch seconds) reported by `p4 -ztag clients`. */
   access: number | null;
-  /** Number of times the workspace has been used. */
-  accessCount: number | null;
 }

@@ -266,9 +266,11 @@ pub struct P4User {
 /// A Perforce client workspace as reported by `p4 -ztag clients`, tagged with
 /// the commit server that reported it.
 ///
-/// Mirrors the field set real `p4 -ztag clients` output can report. `Option`
-/// fields are those real servers omit for some clients (CI/service workspaces
-/// commonly have no `Stream`, `Description`, or `Root`).
+/// Mirrors the complete field set real `p4 -ztag clients` output can report.
+/// `Option` fields are those real servers omit for some clients: CI/service
+/// workspaces commonly have no `Stream`, `Description`, or `Root`, and
+/// `Type`, `StreamAtChange`, `Backup`, and the client-bound `ServerID` only
+/// appear under some conditions.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientWorkspace {
@@ -279,7 +281,7 @@ pub struct ClientWorkspace {
     pub commit_group: String,
     /// `ServerID` of the commit server that reported this workspace.
     pub server_id: String,
-    /// Client workspace name reported by `p4 -ztag clients` (`name`).
+    /// Client workspace name reported by `p4 -ztag clients` (`client`).
     pub client: String,
     /// Owner reported by `p4 -ztag clients` (`Owner`).
     pub owner: String,
@@ -290,15 +292,35 @@ pub struct ClientWorkspace {
     /// Stream spec-feeding path for stream clients (`Stream`); `null` for
     /// non-stream (View-based) clients.
     pub stream: Option<String>,
-    /// Workspace description, mapped from the multiline `desc` field and made
-    /// multiline-safe by [`parse_ztag`](crate::p4::cli::parse_ztag).
+    /// Workspace description, mapped from the multiline `Description` field
+    /// and made multiline-safe by [`parse_ztag`](crate::p4::cli::parse_ztag).
     pub description: String,
+    /// Space-separated client options reported by `p4 -ztag clients`
+    /// (`Options`: `noallwrite`, `noclobber`, `nocompress`, `unlocked`,
+    /// `nomodtime`, `normdir`, ...).
+    pub options: Option<String>,
+    /// Submit options reported by `p4 -ztag clients` (`SubmitOptions`:
+    /// `submitunchanged`, `submitready`, `submit+flush`, ...).
+    pub submit_options: Option<String>,
+    /// Line-ending policy reported by `p4 -ztag clients` (`LineEnd`: `local`,
+    /// `unicode`, `same`).
+    pub line_end: Option<String>,
+    /// Client type reported by `p4 -ztag clients` (`Type`: `stream`, ...);
+    /// optional, omitted by real servers for many clients.
+    pub client_type: Option<String>,
+    /// Change the stream client is synced at (`StreamAtChange`); optional,
+    /// only reported under some conditions.
+    pub stream_at_change: Option<i64>,
+    /// Epoch seconds of the workspace's last backup (`Backup`); optional.
+    pub backup: Option<i64>,
+    /// Client-bound `ServerID` reported by `p4 -ztag clients`: the server the
+    /// client spec is bound to, which can differ from the commit server that
+    /// reported this record; optional.
+    pub client_server_id: Option<String>,
     /// Epoch seconds when the workspace spec was last updated (`Update`).
     pub update: Option<i64>,
     /// Epoch seconds of the workspace's last access (`Access`).
     pub access: Option<i64>,
-    /// Number of times the workspace has been used (`AccessCount`).
-    pub access_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

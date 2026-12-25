@@ -185,7 +185,7 @@ pub async fn handle_mcp(
                     },
                     {
                         "name": "p4_list_clients",
-                        "description": "List Perforce client workspaces across every configured commit server (strictly read-only p4 clients query), each attributed to the commit server that reported it, with workspace name, owner, host, root, spec-feed stream, last update/access timestamps, access count, and (multiline-safe) description.",
+                        "description": "List Perforce client workspaces across every configured commit server (strictly read-only p4 clients query), each attributed to the commit server that reported it, with workspace name, owner, host, root, spec-feed stream, spec options, submit options, line-end type, optional client type/stream-at-change/backup/client-bound ServerID, last update/access timestamps, and (multiline-safe) description.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {

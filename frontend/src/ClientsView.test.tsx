@@ -59,10 +59,16 @@ function makeClient(
     host: 'alice-workstation',
     root: '/Users/alice/depot/game',
     stream: '//game/main',
-    description: "Alice's main game workspace.",
+    description: "Alice's main game workspace for daily terrain work.",
+    options: 'noallwrite noclobber nocompress unlocked nomodtime normdir',
+    submitOptions: 'submitunchanged',
+    lineEnd: 'local',
+    clientType: 'stream',
+    streamAtChange: 48_100,
+    backup: 1_739_900_000,
+    clientServerId: null,
     update: 1_738_150_000,
     access: 1_740_086_400,
-    accessCount: 4_521,
     ...overrides,
   };
 }
@@ -79,7 +85,6 @@ const FIXTURE_CLIENTS: ClientWorkspace[] = [
     description: "Franz's tools workspace.",
     update: 1_737_900_000,
     access: 1_740_172_800,
-    accessCount: 2_905,
   }),
   // A CI/service client omitting the optional host/root/stream fields.
   makeClient({
@@ -90,7 +95,10 @@ const FIXTURE_CLIENTS: ClientWorkspace[] = [
     root: null,
     stream: null,
     description: '',
-    accessCount: 128_402,
+    clientType: null,
+    streamAtChange: null,
+    backup: null,
+    clientServerId: null,
   }),
 ];
 
@@ -218,6 +226,28 @@ describe('ClientsView', () => {
     // Host, root, and stream are all omitted for this client: three em-dash
     // placeholders render instead of crashing the table.
     expect(within(row as HTMLElement).getAllByText('—').length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('renders the workspace description and matches description-only searches', async () => {
+    const user = userEvent.setup();
+    mockFetch();
+    render(<ClientsView />);
+
+    await waitFor(() => expect(screen.getByText('alice_game_ws')).toBeInTheDocument());
+
+    // The description is visible under the workspace name so description
+    // search matches always have visible, explaining text.
+    const table = screen.getByRole('table');
+    expect(
+      within(table).getByText("Alice's main game workspace for daily terrain work."),
+    ).toBeInTheDocument();
+
+    // "terrain" exists solely in alice's description: the search still
+    // surfaces her row, and the matched text is visible in it.
+    await user.type(screen.getByRole('searchbox', { name: /search perforce clients/i }), 'terrain');
+    expect(within(table).getByText('alice_game_ws')).toBeInTheDocument();
+    expect(within(table).queryByText('franz_tools_ws')).not.toBeInTheDocument();
+    expect(screen.getByText('1 of 3')).toBeInTheDocument();
   });
 
   it('shows the empty state when no clients are returned', async () => {
