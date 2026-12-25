@@ -199,7 +199,7 @@ first_boot_init_studio() {
   # 2. Schema upgrade + security=0 for local passwordless bruno super access.
   log "running schema upgrade (p4d -xu)"
   p4d -r "$P4ROOT" -J "$JOURNAL_FILE" -xu
-  p4d -r "$P4ROOT" "-cset security=0"
+  p4d -r "$P4ROOT" -J "$JOURNAL_FILE" "-cset security=0"
 
   # 3. Temporary p4d for seeding the studio depot, then stop it.
   log "starting temporary p4d on ${P4_LISTEN} for studio seeding"

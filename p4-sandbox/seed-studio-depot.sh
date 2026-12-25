@@ -20,21 +20,24 @@
 #              //sdk/main, and //release-tools authored by bruno, alex, maya,
 #              and ci-bot, plus 2 pending changelists.
 #
-# The script is idempotent: when //platform/main already resolves (non-empty
-# `p4 streams` output) the depot is considered seeded and the script exits 0
-# without touching anything.
+# The script is idempotent: it considers the depot seeded only when the final
+# seeding artifact exists (submitted changelists across //platform, //sdk, and
+# //release-tools), so a retry after a partial failure re-runs the remaining
+# steps instead of skipping them (every step below is individually safe to
+# re-apply). Note that //platform/main alone is NOT a valid guard: it is
+# created before clients, server registration, and changelists.
 #
 # Environment (all optional):
 #   P4PORT             p4d address to seed               (default: localhost:1666)
 #   P4USER             administrative user               (default: bruno)
-#   P4_SERVER_ID       commit ServerID to register       (default: p4-commit-01)
+#   P4_SERVER_ID       commit ServerID to register       (default: p4-commit-02)
 #   P4_SEED_WORKDIR    client workspace root directory   (default: /tmp/p4-studio-seed)
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
 : "${P4PORT:=localhost:1666}"
 : "${P4USER:=bruno}"
-: "${P4_SERVER_ID:=p4-commit-01}"
+: "${P4_SERVER_ID:=p4-commit-02}"
 : "${P4_SEED_WORKDIR:=/tmp/p4-studio-seed}"
 export P4PORT P4USER
 
@@ -70,9 +73,11 @@ wait_for_server() {
 # the protect table is updated.
 create_users() {
   local existing u
+  # `p4 users` lines look like `alex <<alex@example.com>> (Studio alex) ...`,
+  # so match the username only at the start of a line followed by whitespace.
   existing="$(p4as "$P4USER" users 2>/dev/null || true)"
   for u in bruno alex maya ci-bot; do
-    if printf '%s\n' "$existing" | grep -qx "$u"; then
+    if printf '%s\n' "$existing" | grep -qE "^${u}[[:space:]]"; then
       log "user already exists: $u"
       continue
     fi
@@ -84,8 +89,15 @@ create_users() {
 
 # --- Protect table: bruno super + write access for the studio users ----------
 # `p4 protect -o` reads the table (with the `Protections:` header and
-# tab-indented rules); `p4 protect -i` writes it back. `p4 protects` (no
-# header/indentation) is only used to verify effective access.
+# tab-indented rules); `p4 protect -i` writes it back. Protection entries use
+# the five-column form <access>\t<type>\t<user|group>\t<host>\t<depot>: the
+# type column (`user` or `group`) is mandatory, and `p4 protect -i` rejects
+# entries without it. `p4 protects` (no header/indentation) is used to verify
+# effective access.
+# NOTE: on an empty server `p4 protect -o` synthesizes a default
+# `super user bruno` line before db.protect is persisted, so the idempotency
+# guard additionally requires a persisted studio write entry; returning early
+# on the synthesized default alone would leave the protect table unsaved.
 ensure_bruno_super() {
   local current u
   current="$(p4as "$P4USER" protect -o 2>/dev/null)" || {
@@ -93,21 +105,23 @@ ensure_bruno_super() {
     return 1
   }
   if printf '%s\n' "$current" \
-    | grep -qE '^[[:space:]]+super[[:space:]]+'"$P4USER"'([[:space:]]|$)'; then
-    log "$P4USER already has super access"
+      | grep -qE "^[[:space:]]+super[[:space:]]+user[[:space:]]+${P4USER}([[:space:]]|$)" \
+    && printf '%s\n' "$current" \
+      | grep -qE "^[[:space:]]+write[[:space:]]+user[[:space:]]+alex([[:space:]]|$)"; then
+    log "protect table already persisted (super + studio write access)"
     return 0
   fi
   log "granting super access to $P4USER"
   {
     printf '%s\n' "$current"
-    # Lowercase access level, tab-indented rules: <access>\t<user>\t<host>\t<depot>
-    printf '\tsuper\t%s\t*\t//...\n' "$P4USER"
+    # Tab-indented rules: <access>\t<type>\t<user|group>\t<host>\t<depot>
+    printf '\tsuper\tuser\t%s\t*\t//...\n' "$P4USER"
     for u in alex maya ci-bot; do
-      printf '\twrite\t%s\t*\t//...\n' "$u"
+      printf '\twrite\tuser\t%s\t*\t//...\n' "$u"
     done
   } | p4as "$P4USER" protect -i >/dev/null
   if ! p4as "$P4USER" protects 2>/dev/null \
-    | grep -qE '^[[:space:]]*super[[:space:]]+'"$P4USER"'([[:space:]]|$)'; then
+    | grep -qE "^[[:space:]]*super[[:space:]]+user[[:space:]]+${P4USER}([[:space:]]|$)"; then
     err "failed to update protect table (no super access for $P4USER)"
     return 1
   fi
@@ -116,27 +130,30 @@ ensure_bruno_super() {
 
 # --- Depots ------------------------------------------------------------------
 # Every `p4 depot -i` spec requires a `Map:` field; stream depots carry
-# StreamDepth and the spec depot carries Suffix (.p4s).
+# StreamDepth and the spec depot carries Suffix (.p4s). `Map:` is a server
+# filesystem path relative to $P4ROOT (never a // depot path: a leading //
+# would resolve to an absolute path outside the persistent depot volume), so
+# the mappings below are relative: platform/..., sdk/..., etc.
 create_depots() {
-  printf 'Depot:\tplatform\nType:\tstream\nMap:\t//platform/...\nStreamDepth:\t//platform/1\nDescription:\tStudio platform engine sources.\n' \
+  printf 'Depot:\tplatform\nType:\tstream\nMap:\tplatform/...\nStreamDepth:\t//platform/1\nDescription:\tStudio platform engine sources.\n' \
     | p4as "$P4USER" depot -i >/dev/null
-  printf 'Depot:\tsdk\nType:\tstream\nMap:\t//sdk/...\nStreamDepth:\t//sdk/1\nDescription:\tStudio SDK sources.\n' \
+  printf 'Depot:\tsdk\nType:\tstream\nMap:\tsdk/...\nStreamDepth:\t//sdk/1\nDescription:\tStudio SDK sources.\n' \
     | p4as "$P4USER" depot -i >/dev/null
-  printf 'Depot:\trelease-tools\nType:\tlocal\nMap:\t//release-tools/...\nDescription:\tStudio release tooling.\n' \
+  printf 'Depot:\trelease-tools\nType:\tlocal\nMap:\trelease-tools/...\nDescription:\tStudio release tooling.\n' \
     | p4as "$P4USER" depot -i >/dev/null
-  printf 'Depot:\tspec\nType:\tspec\nMap:\t//spec/...\nSuffix:\t.p4s\nDescription:\tStudio spec depot (depot, user, client, ...).\n' \
+  printf 'Depot:\tspec\nType:\tspec\nMap:\tspec/...\nSuffix:\t.p4s\nDescription:\tStudio spec depot (depot, user, client, ...).\n' \
     | p4as "$P4USER" depot -i >/dev/null
   log "created depots: //platform //sdk //release-tools //spec"
 }
 
 # --- Streams ------------------------------------------------------------------
 # Valid stream spec fields: Stream (//prefixed), Name, Type, Parent (none for
-# mainlines), Owner, Description, Paths.
+# mainlines), Owner, Description, Paths. There is no `Path:` field (`p4 stream
+# -i` fails with `Unknown field name 'Path'`).
 stream_spec() {
   local stream="$1" name="$2" type="$3" parent="$4" desc="$5"
   printf 'Stream:\t%s\n' "$stream"
   printf 'Name:\t%s\n' "$name"
-  printf 'Path:\t%s\n' "${stream#//}"
   printf 'Type:\t%s\n' "$type"
   printf 'Parent:\t%s\n' "$parent"
   printf 'Owner:\t%s\n' "$P4USER"
@@ -207,31 +224,41 @@ create_clients() {
 }
 
 # --- Register the commit server spec so `p4 -ztag servers` is not empty -------
+# NOTE: `p4 server -o <ServerID>` always exits 0, printing a fully commented
+# template spec (defaulting `Services: standard`) when no spec exists, so
+# existence must be probed for an uncommented `ServerID:` field instead of the
+# command exit status.
 register_server() {
   local spec_file
   spec_file="$(mktemp)"
   trap 'rm -f "$spec_file"' RETURN
 
-  # Start from the existing spec for this ServerID when present, otherwise
-  # seed a minimal commit-server spec.
-  if ! p4as "$P4USER" server -o "$P4_SERVER_ID" >"$spec_file" 2>/dev/null; then
+  if p4as "$P4USER" server -o "$P4_SERVER_ID" 2>/dev/null | grep -qE '^ServerID:'; then
+    log "server spec already registered: ${P4_SERVER_ID}"
+  else
+    # Seed a minimal commit-server spec with real spec fields (ServerID, Type,
+    # Name, Address, Services). The template's `Services: standard` default
+    # must not be written back, or the server registers as a standard server.
     cat >"$spec_file" <<EOF
-ServerName:	${P4_SERVER_ID}
-ServerAddress:	${P4PORT}
-ServerType:	commit
+ServerID:	${P4_SERVER_ID}
+Type:	server
+Name:	${P4_SERVER_ID}
+Address:	${P4PORT}
 Services:	commit-server
 EOF
+    if ! p4as "$P4USER" server -i <"$spec_file" >/dev/null 2>&1; then
+      # Non-fatal: the local commit server is still discoverable via `p4 servers`.
+      log "warning: p4 server spec registration failed; continuing"
+    fi
   fi
 
-  if ! p4as "$P4USER" server -i <"$spec_file" >/dev/null 2>&1; then
-    # Non-fatal: the local commit server is still discoverable via `p4 servers`.
-    log "warning: p4 server spec registration failed; continuing"
-  fi
-
-  # Verify the commit server is returned cleanly.
+  # Verify the commit server role is reported. `-ztag servers` emits lines
+  # prefixed with `... ` and carries the role as `... Services commit-server`
+  # (there is no `Type:` ztag field for the server role).
   local i
   for i in 1 2 3 4 5; do
-    if p4as "$P4USER" -ztag servers 2>/dev/null | grep -qE '^Type:[[:space:]]*commit'; then
+    if p4as "$P4USER" -ztag servers 2>/dev/null \
+      | grep -qE '^\.\.\. Services[[:space:]]+commit-server'; then
       log "commit server registered (ServerID: ${P4_SERVER_ID})"
       return 0
     fi
@@ -252,18 +279,30 @@ write_file() {
   printf '%s\n' "$content" >"$file"
 }
 
-# Open the given files via the client and submit exactly them with a description.
+# Open the given files via the client and submit them in the default
+# changelist with a description. Callers must pass explicit file paths
+# (no `...` wildcards: `p4 add` does not expand wildcards against local
+# directories), and `p4 submit` is invoked without file arguments since it
+# accepts at most one pattern. Retries are safe: when every file is already
+# submitted (nothing opened), the submit step is skipped.
 submit_as() {
   local user="$1" client="$2" desc="$3"; shift 3
   p4as "$user" -c "$client" add "$@" >/dev/null
-  p4as "$user" -c "$client" submit -d "$desc" "$@" >/dev/null
-  log "submitted ($user@$client): $desc"
+  if p4as "$user" -c "$client" opened | grep -q .; then
+    p4as "$user" -c "$client" submit -d "$desc" >/dev/null
+    log "submitted ($user@$client): $desc"
+  else
+    log "nothing to submit ($user@$client): $desc (already submitted?)"
+  fi
 }
 
 # Open the given files (added via the client) in a fresh pending changelist.
-# Usage: open_pending <user> <client> <description> <pathspec>...
+# Usage: open_pending <user> <client> <description> <file>...
+# Any of the files left opened from a previous partial run are reverted first
+# so `p4 add` does not fail on already-open files during retries.
 open_pending() {
   local user="$1" client="$2" desc="$3"; shift 3
+  p4as "$user" -c "$client" revert "$@" >/dev/null 2>&1 || true
   p4as "$user" -c "$client" add "$@" >/dev/null
   local num
   num="$(printf 'Change:\tnew\n\nDescription:\n\t%s\n' "$desc" \
@@ -282,7 +321,7 @@ seed_changes() {
     '#pragma once
 // p4-commit-02 studio seed: platform core engine header.'
   submit_as bruno studio-bruno-platform 'Bruno: seed platform core engine.' \
-    //platform/main/core/...
+    //platform/main/core/engine.cpp //platform/main/core/engine.h
 
   write_file alex platform/render/pipeline.cpp \
     '// p4-commit-02 studio seed: render pipeline module.'
@@ -361,12 +400,23 @@ verify() {
 }
 
 main() {
-  # Wait for p4d first, then apply the idempotency check. `p4 streams` exits 0
-  # with empty output when no stream matches, so test for non-empty output
-  # (a bare exit-status test would falsely skip seeding on an empty server).
+  # Wait for p4d first, then apply the idempotency check. The guard must key
+  # off the LAST seeding artifact (submitted changelists across //platform,
+  # //sdk, and //release-tools), not //platform/main: streams are created
+  # before clients, server registration, and changelists, so a retry after a
+  # partial failure would otherwise exit 0 with a half-seeded depot and the
+  # entrypoint would mark it initialized. `p4 changes` exits 0 with empty
+  # output when nothing matches, so test for non-empty output.
   wait_for_server
-  if p4as "$P4USER" streams //platform/main 2>/dev/null | grep -q .; then
-    log "studio depot already seeded (//platform/main exists); nothing to do"
+  local seeded=1 d
+  for d in //platform/... //sdk/... //release-tools/...; do
+    if ! p4as "$P4USER" changes -s submitted "$d" 2>/dev/null | grep -q '^Change ' ; then
+      seeded=0
+      break
+    fi
+  done
+  if [ "$seeded" -eq 1 ]; then
+    log "studio depot already seeded (submitted changelists present); nothing to do"
     return 0
   fi
 
