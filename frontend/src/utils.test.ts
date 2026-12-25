@@ -8,10 +8,11 @@ import {
   formatRole,
   formatTimestamp,
   formatUptime,
+  monitorMatchesQuery,
   streamKind,
   uniqueCommitServers,
 } from './utils';
-import type { Changelist, Stream } from './types';
+import type { Changelist, MonitorProcess, Stream } from './types';
 
 describe('formatters', () => {
   it('formats uptime across minutes, hours, and days', () => {
@@ -131,6 +132,48 @@ describe('changeMatchesQuery', () => {
     const sparse = change({ path: null, changeType: null, description: '' });
     expect(changeMatchesQuery(sparse, '48231')).toBe(true);
     expect(changeMatchesQuery(sparse, '//game')).toBe(false);
+  });
+});
+
+describe('monitorMatchesQuery', () => {
+  const monitor = (overrides: Partial<MonitorProcess> = {}): MonitorProcess => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    num: 4821,
+    user: 'alice',
+    description: '//game/main/... - submitting changelist 48233',
+    since: 1_740_086_500,
+    client: 'alice_game_ws',
+    cmd: 'submit',
+    lastCmd: 'submit',
+    progress: 62,
+    state: 'active',
+    ...overrides,
+  });
+
+  it('matches an empty or whitespace-only query', () => {
+    expect(monitorMatchesQuery(monitor(), '')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), '   ')).toBe(true);
+  });
+
+  it('matches request number, user, client, command, state, and description case-insensitively', () => {
+    expect(monitorMatchesQuery(monitor(), '4821')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'ALICE')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'game_ws')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'SUBMIT')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'active')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'changelist 48233')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(monitorMatchesQuery(monitor(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates monitor processes with missing optional fields', () => {
+    const sparse = monitor({ lastCmd: null, progress: null, since: null });
+    expect(monitorMatchesQuery(sparse, '4821')).toBe(true);
+    expect(monitorMatchesQuery(sparse, 'reconcile')).toBe(false);
   });
 });
 

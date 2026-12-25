@@ -226,6 +226,47 @@ pub struct Changelist {
     pub description: String,
 }
 
+/// One monitored Perforce server process, as reported by the read-only
+/// `p4 -ztag monitor show -a -l` command.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorProcess {
+    /// Identifier of the commit server reporting this process (`ServerID`).
+    ///
+    /// p4hub is multi-commit-server first: every Perforce entity carries the
+    /// originating commit server so list views can show and filter by it.
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this process's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server reporting this process.
+    pub server_id: String,
+    /// Monitor request number reported by `p4 monitor show` (`num`).
+    pub num: u64,
+    /// User who started the monitored command (`user`).
+    pub user: String,
+    /// Monitored command description, mapped from the multiline `desc`
+    /// field and made multiline-safe by
+    /// [`parse_ztag`](crate::p4::cli::parse_ztag).
+    pub description: String,
+    /// Start time reported by `p4 monitor show` (`since`, unix epoch seconds);
+    /// optional when the server omits it.
+    pub since: Option<i64>,
+    /// Client workspace the monitored command runs under (`client`).
+    pub client: String,
+    /// Command being monitored (`cmd`, e.g. `submit`, `reconcile`, `sync`).
+    pub cmd: String,
+    /// Last command executed by a multi-command process (`lastCmd`);
+    /// optional when the server omits it.
+    pub last_cmd: Option<String>,
+    /// Reported progress percentage (0-100, `progress`); optional when the
+    /// command does not report progress.
+    pub progress: Option<u32>,
+    /// Raw process state as reported by p4 (`active`, `done`, `suspended`,
+    /// `aborted`, ...).
+    pub state: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -475,6 +516,13 @@ pub trait P4Client: Send + Sync {
         depot: Option<&str>,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<Changelist>, P4Error>;
+    /// Lists monitored server processes (`p4 -ztag monitor show -a -l`,
+    /// strictly read-only) across every configured commit server, merged
+    /// newest-first, optionally filtered by commit server.
+    async fn list_monitor(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<MonitorProcess>, P4Error>;
 }
 
 /// Normalizes and de-duplicates an optional commit server filter.
@@ -564,6 +612,22 @@ pub fn sort_changelists_newest_first(changes: &mut [Changelist]) {
             .unwrap_or(i64::MIN)
             .cmp(&left.time.unwrap_or(i64::MIN))
             .then_with(|| right.change.cmp(&left.change))
+    });
+}
+
+/// Sorts merged monitor processes newest-first by start time, breaking ties
+/// by monitor request number.
+///
+/// Monitor numbers are independent per commit server, so the merged
+/// cross-server list is re-sorted here: newest start first (larger request
+/// numbers are newer on tie), and processes without a reported `since` last.
+pub fn sort_monitors_newest_first(monitors: &mut [MonitorProcess]) {
+    monitors.sort_by(|left, right| {
+        right
+            .since
+            .unwrap_or(i64::MIN)
+            .cmp(&left.since.unwrap_or(i64::MIN))
+            .then_with(|| right.num.cmp(&left.num))
     });
 }
 
@@ -1159,6 +1223,52 @@ mod tests {
                 (100, "commit-b"),
                 (150, "commit-a"),
                 // Changelists without a reported time sort last.
+                (300, "commit-b"),
+            ]
+        );
+    }
+
+    #[test]
+    fn sorts_merged_monitors_newest_first_with_stable_ties() {
+        let process = |server: &str, num: u64, since: Option<i64>| MonitorProcess {
+            commit_server: server.to_string(),
+            commit_group: server.to_string(),
+            server_id: server.to_string(),
+            num,
+            user: "alice".into(),
+            description: String::new(),
+            since,
+            client: "alice_ws".into(),
+            cmd: "submit".into(),
+            last_cmd: None,
+            progress: None,
+            state: "active".into(),
+        };
+
+        // Two servers report overlapping request numbers; merge order is
+        // arbitrary.
+        let mut monitors = vec![
+            process("commit-b", 100, Some(1_740_000_000)),
+            process("commit-a", 200, Some(1_740_086_400)),
+            process("commit-b", 300, None),
+            process("commit-a", 150, Some(1_739_000_000)),
+            process("commit-b", 150, Some(1_740_086_400)),
+        ];
+        sort_monitors_newest_first(&mut monitors);
+
+        let order: Vec<(u64, &str)> = monitors
+            .iter()
+            .map(|monitor| (monitor.num, monitor.commit_server.as_str()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                // Same start time: the higher monitor number wins.
+                (200, "commit-a"),
+                (150, "commit-b"),
+                (100, "commit-b"),
+                (150, "commit-a"),
+                // Processes without a reported start time sort last.
                 (300, "commit-b"),
             ]
         );

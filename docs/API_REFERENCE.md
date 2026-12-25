@@ -420,6 +420,73 @@ curl "http://localhost:8080/api/v1/changes?commitServer=commit-eu-central"
 
 ---
 
+## `GET /api/v1/monitor`
+
+Lists monitored Perforce server processes (backed by the strictly read-only
+`p4 -ztag monitor show -a -l`) across every configured commit server.
+Monitor request numbers are independent per commit server, so the merged
+result is always sorted newest-first (by start time, then by request number).
+
+Commit servers that refuse `p4 monitor show` (for example because the
+configured `p4` user lacks `super` or `admin` privileges) are logged and
+skipped individually, so one restricted server never hides the results of the
+others. The endpoint only fails with `502` when **no** configured commit
+server could be queried at all.
+
+**Query parameters**
+
+| Parameter      | Type   | Required | Description                                                              |
+|----------------|--------|----------|--------------------------------------------------------------------------|
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
+| `commitGroup`  | string | no       | Commit group filter matching an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+
+**Example request**
+
+```bash
+curl http://localhost:8080/api/v1/monitor
+curl "http://localhost:8080/api/v1/monitor?commitServer=commit-eu-central"
+```
+
+**Example response** — `200 OK`
+
+```json
+[
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "num": 4821,
+    "user": "alice",
+    "description": "//game/main/... - submitting changelist 48233",
+    "since": 1740086500,
+    "client": "alice_game_ws",
+    "cmd": "submit",
+    "lastCmd": "submit",
+    "progress": 62,
+    "state": "active"
+  }
+]
+```
+
+`MonitorProcess` fields:
+
+| Field         | Type            | Description                                                        |
+|---------------|-----------------|--------------------------------------------------------------------|
+| `commitServer`| string          | Identifier of the commit server reporting the process.              |
+| `commitGroup` | string          | Commit group (commit root `ServerID`) the commit server belongs to. |
+| `serverId`    | string          | `ServerID` of the reporting commit server.                          |
+| `num`         | integer         | Monitor request number (`p4 monitor show`).                         |
+| `user`        | string          | User who started the monitored command.                             |
+| `description` | string          | Monitored command description; multiline-safe.                      |
+| `since`       | integer \| null | Start time (unix epoch seconds); `null` only when `p4` omits it.    |
+| `client`      | string          | Client workspace the command runs under.                            |
+| `cmd`         | string          | Command being monitored (`submit`, `reconcile`, `sync`, ...).       |
+| `lastCmd`     | string \| null  | Last command of a multi-command process; `null` when not reported.  |
+| `progress`    | integer \| null | Reported progress percentage (0-100); `null` when not reported.     |
+| `state`       | string          | Raw process state (`active`, `done`, `suspended`, `aborted`, ...).  |
+
+---
+
 ## Endpoint summary
 
 | Method | Path                 | Description                                  |
@@ -429,3 +496,4 @@ curl "http://localhost:8080/api/v1/changes?commitServer=commit-eu-central"
 | GET    | `/api/v1/depots`     | Depots across all commit servers, with `?commitServer=` filter. |
 | GET    | `/api/v1/streams`    | Streams, with `?depot=` and `?commitServer=` filters. |
 | GET    | `/api/v1/changes`    | Recent changelists, with `?limit=`, `?depot=`, and `?commitServer=` filters. |
+| GET    | `/api/v1/monitor`    | Monitored server processes (read-only `p4 monitor show`), with `?commitServer=` filter. |

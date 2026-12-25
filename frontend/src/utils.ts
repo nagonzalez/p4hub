@@ -1,4 +1,4 @@
-import type { Changelist, ServerRole, Stream } from './types';
+import type { Changelist, MonitorProcess, ServerRole, Stream } from './types';
 
 export function formatUptime(seconds: number): string {
   if (seconds <= 0) return '0m';
@@ -47,6 +47,22 @@ export function changeMatchesQuery(change: Changelist, query: string): boolean {
     change.client.toLowerCase().includes(needle) ||
     (change.path?.toLowerCase().includes(needle) ?? false) ||
     change.description.toLowerCase().includes(needle)
+  );
+}
+
+/** Case-insensitive monitor search across request number, user, client, command, state, and description. */
+export function monitorMatchesQuery(monitor: MonitorProcess, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    String(monitor.num).includes(needle) ||
+    monitor.user.toLowerCase().includes(needle) ||
+    monitor.client.toLowerCase().includes(needle) ||
+    monitor.cmd.toLowerCase().includes(needle) ||
+    (monitor.lastCmd?.toLowerCase().includes(needle) ?? false) ||
+    monitor.state.toLowerCase().includes(needle) ||
+    monitor.description.toLowerCase().includes(needle)
   );
 }
 

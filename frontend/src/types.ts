@@ -143,3 +143,29 @@ export interface Changelist {
   /** Multiline-safe changelist description. */
   description: string;
 }
+
+/** One monitored Perforce server process reported by read-only `p4 -ztag monitor show -a -l`. */
+export interface MonitorProcess {
+  /** Identifier of the commit server reporting this process (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this process's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server reporting this process. */
+  serverId: string;
+  /** Monitor request number reported by `p4 monitor show`. */
+  num: number;
+  user: string;
+  /** Multiline-safe monitored command description. */
+  description: string;
+  /** Start time (unix epoch seconds); `null` when `p4` omits `since`. */
+  since: number | null;
+  client: string;
+  /** Command being monitored (`submit`, `reconcile`, `sync`, ...). */
+  cmd: string;
+  /** Last command of a multi-command process; `null` when not reported. */
+  lastCmd: string | null;
+  /** Reported progress percentage (0-100); `null` when not reported. */
+  progress: number | null;
+  /** Raw process state as reported by p4 (`active`, `done`, `suspended`, `aborted`, ...). */
+  state: string;
+}

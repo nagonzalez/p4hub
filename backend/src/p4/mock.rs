@@ -2,8 +2,9 @@ use async_trait::async_trait;
 
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
-    summarize_servers, validate_depot_name, Changelist, Depot, HealthStatus, P4Client, P4Error,
-    ServerNode, ServerRole, Stream, TopologySnapshot,
+    sort_monitors_newest_first, summarize_servers, validate_depot_name, Changelist, Depot,
+    HealthStatus, MonitorProcess, P4Client, P4Error, ServerNode, ServerRole, Stream,
+    TopologySnapshot,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -255,6 +256,105 @@ fn mock_streams() -> Vec<Stream> {
     ]
 }
 
+/// Realistic `p4 -ztag monitor show -a -l` fixtures mirroring `CliP4Client`'s
+/// mapping of monitor show field shapes. Every process attributes to a commit
+/// server; `-a` also reports recently completed processes, and the optional
+/// fields (`lastCmd`, `progress`) are exercised. The fixture list is kept
+/// sorted newest start time first across both commit servers.
+fn mock_monitor_processes() -> Vec<MonitorProcess> {
+    let mut processes = vec![
+        MonitorProcess {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            num: 4821,
+            user: "alice".into(),
+            description: "//game/main/... - submitting changelist 48233".into(),
+            since: Some(1_740_086_500),
+            client: "alice_game_ws".into(),
+            cmd: "submit".into(),
+            last_cmd: Some("submit".into()),
+            progress: Some(62),
+            state: "active".into(),
+        },
+        MonitorProcess {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            num: 1177,
+            user: "franz".into(),
+            description: "//tools/... - verifying depot metadata".into(),
+            since: Some(1_740_086_200),
+            client: "franz_tools_ws".into(),
+            cmd: "verify".into(),
+            last_cmd: Some("verify".into()),
+            progress: Some(15),
+            state: "active".into(),
+        },
+        MonitorProcess {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            num: 4820,
+            user: "bob".into(),
+            description:
+                "//engine/... - reconciling files\n\nVerified against the release manifest.".into(),
+            since: Some(1_740_086_000),
+            client: "bob_engine_ws".into(),
+            cmd: "reconcile".into(),
+            last_cmd: Some("reconcile".into()),
+            progress: Some(100),
+            state: "done".into(),
+        },
+        // Optional fields stay optional: a long-running `sync` that does not
+        // report progress and has no multi-command history.
+        MonitorProcess {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            num: 4819,
+            user: "erin".into(),
+            description: "//game/dev/... - syncing files".into(),
+            since: Some(1_740_085_000),
+            client: "erin_game_ws".into(),
+            cmd: "sync".into(),
+            last_cmd: None,
+            progress: None,
+            state: "active".into(),
+        },
+        MonitorProcess {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            num: 1176,
+            user: "carol".into(),
+            description: "//spec/... - populating from //spec/src/...".into(),
+            since: Some(1_740_084_000),
+            client: "carol_spec_ws".into(),
+            cmd: "populate".into(),
+            last_cmd: Some("copy".into()),
+            progress: Some(100),
+            state: "done".into(),
+        },
+        MonitorProcess {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            num: 1175,
+            user: "lena".into(),
+            description: "//tools/... - copying legacy tools".into(),
+            since: Some(1_740_083_000),
+            client: "lena_tools_ws".into(),
+            cmd: "copy".into(),
+            last_cmd: Some("copy".into()),
+            progress: None,
+            state: "aborted".into(),
+        },
+    ];
+    sort_monitors_newest_first(&mut processes);
+    processes
+}
+
 /// Recent changelists mixing submitted and pending changes across both mock
 /// commit servers and every mock depot, mirroring `p4 -ztag changes -l` field
 /// semantics. Each changelist carries the `ServerID` of the commit server it
@@ -460,6 +560,20 @@ impl P4Client for MockP4Client {
         sort_changelists_newest_first(&mut changes);
         changes.truncate(limit);
         Ok(changes)
+    }
+
+    async fn list_monitor(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<MonitorProcess>, P4Error> {
+        // Mirror the CLI provider: monitor show is read-only across every
+        // commit server, merged newest-first, with an optional commit server
+        // filter accepting either the ServerID or the p4 server name.
+        let monitors = mock_monitor_processes()
+            .into_iter()
+            .filter(|process| mock_commit_server_matches(&process.commit_server, commit_servers))
+            .collect();
+        Ok(monitors)
     }
 
     async fn get_topology(&self) -> Result<TopologySnapshot, P4Error> {
@@ -832,5 +946,67 @@ mod tests {
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].change, 48_231);
         assert_eq!(limited[0].commit_server, COMMIT_US_WEST);
+    }
+
+    /// Monitor processes merge newest-first across commit servers and carry
+    /// the same composite `(commitGroup, serverId)` identity as every other
+    /// mock entity.
+    #[tokio::test]
+    async fn monitor_processes_merge_newest_first_and_attribute_servers() {
+        let client = MockP4Client;
+        let monitors = client.list_monitor(None).await.expect("monitors");
+        assert_eq!(monitors.len(), 6);
+        assert!(monitors.windows(2).all(|pair| {
+            pair[0].since.unwrap_or(i64::MIN) >= pair[1].since.unwrap_or(i64::MIN)
+        }));
+        for process in &monitors {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == process.commit_server),
+                "unattributed monitor {}: {}",
+                process.num,
+                process.commit_server
+            );
+            assert_eq!(process.commit_group, process.commit_server);
+            assert_eq!(process.server_id, process.commit_server);
+        }
+
+        let top = &monitors[0];
+        assert_eq!(top.num, 4821);
+        assert_eq!(top.user, "alice");
+        assert_eq!(top.client, "alice_game_ws");
+        assert_eq!(top.cmd, "submit");
+        assert_eq!(top.last_cmd.as_deref(), Some("submit"));
+        assert_eq!(top.progress, Some(62));
+        assert_eq!(top.state, "active");
+    }
+
+    /// `commitServer` filters accept either the ServerID or the `p4` server
+    /// name, several at once; an unknown server matches nothing.
+    #[tokio::test]
+    async fn monitor_processes_filter_by_commit_server() {
+        let client = MockP4Client;
+
+        let us_west = client
+            .list_monitor(filters(Some("p4-commit-01")).as_deref())
+            .await
+            .expect("filtered monitors");
+        assert_eq!(us_west.len(), 3);
+        assert!(us_west
+            .iter()
+            .all(|process| process.commit_server == COMMIT_US_WEST));
+
+        let both = client
+            .list_monitor(filters(Some("commit-us-west,commit-eu-central")).as_deref())
+            .await
+            .expect("both commit servers");
+        assert_eq!(both.len(), 6);
+
+        let unknown = client
+            .list_monitor(filters(Some("commit-ap-south")).as_deref())
+            .await
+            .expect("unknown filter");
+        assert!(unknown.is_empty());
     }
 }

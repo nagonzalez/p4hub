@@ -24,6 +24,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/depots", get(api::depots))
         .route("/api/v1/streams", get(api::streams))
         .route("/api/v1/changes", get(api::changes))
+        .route("/api/v1/monitor", get(api::monitor))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -298,7 +299,7 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 6);
 
         let call_req = Request::builder()
             .method("POST")
@@ -935,6 +936,8 @@ mod tests {
                 "p4_list_changes",
                 json!({ "limit": 5, "commitGroup": true }),
             ),
+            ("p4_list_monitor", json!({ "commitServer": 123 })),
+            ("p4_list_monitor", json!({ "commitGroup": ["commit-a"] })),
         ] {
             let req = Request::builder()
                 .method("POST")
@@ -1030,7 +1033,12 @@ mod tests {
         let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
         let body_json: Value = serde_json::from_slice(&body).unwrap();
         let tools = body_json["result"]["tools"].as_array().unwrap();
-        for name in ["p4_list_depots", "p4_list_streams", "p4_list_changes"] {
+        for name in [
+            "p4_list_depots",
+            "p4_list_streams",
+            "p4_list_changes",
+            "p4_list_monitor",
+        ] {
             let tool = tools
                 .iter()
                 .find(|tool| tool["name"] == name)
@@ -1044,5 +1052,143 @@ mod tests {
                 "{name} must advertise the commitGroup filter"
             );
         }
+    }
+
+    /// `GET /api/v1/monitor` exposes the read-only `p4 monitor show` view:
+    /// every mock commit server is represented, processes are merged
+    /// newest-first, and each carries full commit server attribution.
+    #[tokio::test]
+    async fn monitor_endpoint_returns_mock_monitor_processes() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/monitor")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let monitors = json.as_array().unwrap();
+        assert_eq!(monitors.len(), 6);
+
+        // Merged newest start time first across commit servers.
+        let top = &monitors[0];
+        assert_eq!(top["num"], 4821);
+        assert_eq!(top["user"], "alice");
+        assert_eq!(top["client"], "alice_game_ws");
+        assert_eq!(top["cmd"], "submit");
+        assert_eq!(top["lastCmd"], "submit");
+        assert_eq!(top["progress"], 62);
+        assert_eq!(top["state"], "active");
+        assert_eq!(top["since"], 1_740_086_500);
+        // Multi-commit-server first: full attribution on every entity.
+        for process in monitors {
+            assert_eq!(process["commitGroup"], process["commitServer"]);
+            assert_eq!(process["serverId"], process["commitServer"]);
+        }
+        // Optional fields serialize as null when the server omits them.
+        let sync = monitors
+            .iter()
+            .find(|process| process["cmd"] == "sync")
+            .expect("sync process");
+        assert!(sync["lastCmd"].is_null());
+        assert!(sync["progress"].is_null());
+    }
+
+    #[tokio::test]
+    async fn monitor_endpoint_supports_commit_server_filter() {
+        let filtered = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/monitor?commitServer=commit-eu-central")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered.status(), StatusCode::OK);
+        let body = to_bytes(filtered.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let monitors = json.as_array().unwrap();
+        assert_eq!(monitors.len(), 3);
+        assert!(monitors
+            .iter()
+            .all(|process| { process["commitServer"] == "commit-eu-central" }));
+
+        // `commitGroup` filters exactly like `commitServer`.
+        let by_group = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/monitor?commitGroup=p4-commit-01")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_group.status(), StatusCode::OK);
+        let body = to_bytes(by_group.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let monitors = json.as_array().unwrap();
+        assert_eq!(monitors.len(), 3);
+        assert!(monitors
+            .iter()
+            .all(|process| process["commitServer"] == "commit-us-west"));
+
+        let unknown = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/monitor?commitServer=commit-nowhere")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::OK);
+        let body = to_bytes(unknown.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 0);
+    }
+
+    /// The `p4_list_monitor` MCP tool returns the read-only monitor view and
+    /// forwards its commit server filter.
+    #[tokio::test]
+    async fn mcp_p4_list_monitor_tool_works() {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_list_monitor",
+                        "arguments": { "commitServer": "commit-eu-central" }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
+        let monitors: Value = serde_json::from_str(text).unwrap();
+        let nums: Vec<u64> = monitors
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|process| process["num"].as_u64().unwrap())
+            .collect();
+        // EU monitor requests, merged newest-first.
+        assert_eq!(nums, vec![1_177, 1_176, 1_175]);
+        assert!(text.contains("franz"));
+        assert!(text.contains("commit-eu-central"));
     }
 }
