@@ -1199,6 +1199,10 @@ def parse_review_json(text: str) -> dict | None:
     try:
         envelope = json.loads(stripped)
         if isinstance(envelope, dict):
+            if isinstance(envelope.get("structured_output"), dict):
+                so = envelope["structured_output"]
+                if str(so.get("verdict", "")).upper() in ("APPROVE", "REQUEST_CHANGES"):
+                    return so
             if str(envelope.get("verdict", "")).upper() in ("APPROVE", "REQUEST_CHANGES"):
                 return envelope
             if isinstance(envelope.get("response"), dict):
@@ -1245,18 +1249,25 @@ def format_review_findings(verdict: dict) -> str:
 
 
 def run_gemini_pr_review(prompt: str) -> tuple[int, str, bool]:
-    """Run the isolated read-only reviewer via `agy --mode plan --sandbox`.
+    """Run the isolated read-only reviewer via `agy --mode auto --sandbox --json-schema`.
 
     Returns (returncode, combined_output, quota_exhausted). On quota errors the
     Gemini cooldown is recorded so later bursts/reviews pause cleanly.
     """
+    no_tools_prompt = (
+        "IMPORTANT: Do NOT call any tools, do NOT read files, and do NOT run commands. "
+        "Everything you need is provided in the prompt below. "
+        "Return ONLY the required structured JSON verdict immediately.\n\n"
+        + prompt
+    )
     try:
         res = run(
             [
                 AGY_BIN,
                 "--mode",
-                "plan",
+                "auto",
                 "--sandbox",
+                "--disable-slash-commands",
                 "--model",
                 REVIEW_MODEL,
                 "--output-format",
@@ -1264,7 +1275,7 @@ def run_gemini_pr_review(prompt: str) -> tuple[int, str, bool]:
                 "--json-schema",
                 REVIEW_JSON_SCHEMA,
                 "-p",
-                prompt,
+                no_tools_prompt,
             ],
             cwd=REPO_ROOT,
             check=False,
