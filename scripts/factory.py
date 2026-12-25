@@ -23,6 +23,15 @@ final fix round is escalated to the cloud (FACTORY_REVIEW_ESCALATE_MODEL)
 before labeling needs-human. Set FACTORY_REVIEW_ENABLED=false to keep the old
 immediate auto-merge behavior.
 
+Every dispatch tick also runs a dynamic issue dependency DAG scheduler: an
+issue may be labeled `ready` immediately even when it declares upstream
+directives (`Depends-On: #98`, `Blocked-By: #97, #98`) in its body. The
+orchestrator builds a DAG over the open `ready` issues, holds (blocks)
+every issue whose upstream dependencies are still open, dispatches the
+unblocked frontier, verifies acyclicity (cycle members are labeled
+`needs-human` with an explanatory comment), and can render the active DAG
+as ASCII + Mermaid via `--dag`. Set FACTORY_DAG_ENABLED=false to disable.
+
 Resilience: every tick probes BASALT_OPENAI_BASE_URL/models
 (check_basalt_available(), timeout via FACTORY_BASALT_HEALTH_TIMEOUT). When
 Basalt is offline the orchestrator switches to burst-only mode — all queued
@@ -39,6 +48,7 @@ Usage:
   varlock run -- python3 scripts/factory.py --dry-run
   varlock run -- python3 scripts/factory.py --issue 3
   varlock run -- python3 scripts/factory.py
+  python3 scripts/factory.py --dag   # render the issue dependency DAG
 """
 
 from __future__ import annotations
@@ -97,6 +107,20 @@ BURST_ENABLED = os.environ.get("FACTORY_BURST_ENABLED", "true").strip().lower() 
 # quota pools (Gemini + Claude fallback), so larger overflow waves can drain
 # faster. Override via FACTORY_BURST_CONCURRENCY.
 BURST_CONCURRENCY = int(os.environ.get("FACTORY_BURST_CONCURRENCY", "4"))
+
+# Dynamic issue dependency DAG scheduler: `ready` issues may declare upstream
+# dependencies (`Depends-On: #98` / `Blocked-By: #97, #98`) and are held
+# automatically until those upstreams are closed/merged. FACTORY_DAG_ENABLED=false
+# restores the previous dispatch-all-ready-issues behavior.
+DAG_ENABLED = os.environ.get("FACTORY_DAG_ENABLED", "true").strip().lower() not in (
+    "false",
+    "0",
+)
+# Safety cap on upstream issue fetches per tick (each open dependency's own
+# directives are resolved recursively for cycle detection).
+DEP_MAX_RESOLVE = max(0, int(os.environ.get("FACTORY_DEP_MAX_RESOLVE", "100")))
+# Upstream issue state fetches run concurrently (parallelize-first factory).
+DEP_FETCH_CONCURRENCY = max(1, int(os.environ.get("FACTORY_DEP_FETCH_CONCURRENCY", "8")))
 # Basalt health probe timeout for burst-only failover when the local
 # inference server (BASALT_OPENAI_BASE_URL) is offline.
 BASALT_HEALTH_TIMEOUT_SECONDS = float(
@@ -297,6 +321,354 @@ def fetch_ready_issues(issue_number: int | None = None) -> list[dict]:
         eligible.append(issue)
 
     return eligible
+
+
+# ---------------------------------------------------------------------------
+# Dynamic issue dependency DAG scheduler
+# ---------------------------------------------------------------------------
+
+# Explicit dependency directives in an issue body, e.g.:
+#   Depends-On: #98
+#   Blocked-By: #97, #98
+# (case-insensitive, tolerating markdown blockquote prefixes like "> ").
+DEP_DIRECTIVE_RE = re.compile(
+    r"^[ \t>]*(?:Depends[ \t-]?On|Blocked[ \t-]?By)[ \t]*:[ \t]*(.+?)[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+# `#123` / `org/repo#123`-style issue references inside a directive line.
+ISSUE_REF_RE = re.compile(r"#(\d+)")
+
+# Node statuses used by the --dag visualization and their Mermaid colors.
+DAG_STATUS_COLORS = {
+    "ready": "#2da44e",
+    "blocked": "#d1242f",
+    "in-progress": "#bf8700",
+    "in-review": "#0969da",
+    "merged": "#8250df",
+    "cycle": "#6e40c9",
+    "open": "#57606a",
+}
+
+
+def parse_issue_dependencies(body: str | None, self_number: int | None = None) -> list[int]:
+    """Parse explicit dependency directives (`Depends-On:` / `Blocked-By:`)
+    from an issue body.
+
+    Only issue references on directive lines count (a stray `#123` mention in
+    prose is not a dependency). Self-references are ignored and duplicates are
+    collapsed, preserving declaration order.
+    """
+    deps: list[int] = []
+    for match in DEP_DIRECTIVE_RE.finditer(body or ""):
+        for ref in ISSUE_REF_RE.findall(match.group(1)):
+            num = int(ref)
+            if num != self_number and num not in deps:
+                deps.append(num)
+    return deps
+
+
+def fetch_issue_meta(num: int) -> dict | None:
+    """Fetch {number, state, title, body, labels} for a single issue.
+
+    Returns None when the issue could not be fetched (network error, 404, or
+    unparseable output); callers treat None as "unknown/upstream still open"
+    so an unresolvable dependency holds the issue instead of racing ahead.
+    """
+    res = run(
+        [
+            "gh",
+            "issue",
+            "view",
+            str(num),
+            "--repo",
+            REPO,
+            "--json",
+            "number,state,title,body,labels",
+        ],
+        check=False,
+    )
+    if res.returncode != 0:
+        return None
+    try:
+        issue = json.loads(res.stdout)
+    except ValueError:
+        return None
+    issue["labels"] = {lbl["name"] for lbl in issue.get("labels", [])}
+    return issue
+
+
+def _is_open_issue(meta: dict | None) -> bool:
+    """True when an upstream is still open (or unknown -> safe hold)."""
+    if meta is None:
+        return True
+    return (meta.get("state") or "").upper() == "OPEN"
+
+
+def build_issue_dependency_graph(
+    issues: list[dict],
+) -> tuple[dict[int, dict], dict[int, list[int]], bool]:
+    """Resolve the dependency DAG over the given `ready` issues.
+
+    Every declared dependency is fetched concurrently; each OPEN upstream's own
+    directives are resolved recursively (bounded by DEP_MAX_RESOLVE fetches)
+    so transitive chains and cycles can be detected.
+
+    Returns (meta, deps_map, truncated):
+    - meta:      {issue_number: {state, title, body, labels}} for fetched deps
+    - deps_map:  {issue_number: [declared dependency numbers]}
+    - truncated: True when the fetch budget cut off resolution (unresolved
+                 dependencies are then treated as open -> safe hold)
+    """
+    meta: dict[int, dict] = {}
+    deps_map: dict[int, list[int]] = {
+        issue["number"]: parse_issue_dependencies(issue.get("body"), issue["number"])
+        for issue in issues
+    }
+
+    truncated = False
+    frontier = sorted({dep for deps in deps_map.values() for dep in deps})
+    fetched = 0
+    while frontier and fetched < DEP_MAX_RESOLVE:
+        batch = [n for n in frontier if n not in meta][: DEP_MAX_RESOLVE - fetched]
+        if not batch:
+            truncated = bool(frontier)
+            break
+        fetched += len(batch)
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(DEP_FETCH_CONCURRENCY, len(batch))
+        ) as pool:
+            for num, result in zip(batch, pool.map(fetch_issue_meta, batch)):
+                if result is not None:
+                    meta[num] = result
+        # Expand the directives of every OPEN upstream for transitive resolution.
+        expanded: list[int] = []
+        for num in batch:
+            m = meta.get(num)
+            if m is None or not _is_open_issue(m):
+                continue
+            deps_map[num] = parse_issue_dependencies(m.get("body"), num)
+            expanded.extend(d for d in deps_map[num] if d not in meta)
+        frontier = list(dict.fromkeys(expanded))
+    if frontier:
+        truncated = True
+    return meta, deps_map, truncated
+
+
+def detect_dependency_cycles(
+    meta: dict[int, dict], deps_map: dict[int, list[int]]
+) -> list[list[int]]:
+    """Find dependency cycles over the resolved DAG (depth-first, 3-color).
+
+    Only OPEN issues carry outgoing edges (a closed/merged upstream is a leaf),
+    so a cycle means every issue on it is blocked forever. Each cycle is
+    returned as the node path from the first back-edge target around to that
+    target (inclusive on both ends), e.g. [98, 99, 98].
+    """
+    WHITE, GREY, BLACK = 0, 1, 2
+    color: dict[int, int] = {}
+    stack: list[int] = []
+    cycles: list[list[int]] = []
+
+    def visit(node: int) -> None:
+        color[node] = GREY
+        stack.append(node)
+        for dep in deps_map.get(node, []):
+            m = meta.get(dep)
+            if m is None or not _is_open_issue(m):
+                continue
+            state = color.get(dep, WHITE)
+            if state == GREY:
+                cycles.append(stack[stack.index(dep):])
+            elif state == WHITE:
+                visit(dep)
+        stack.pop()
+        color[node] = BLACK
+
+    for node in list(deps_map):
+        if color.get(node, WHITE) == WHITE:
+            visit(node)
+    return cycles
+
+
+def flag_dependency_cycles(cycles: list[list[int]], meta: dict[int, dict]) -> None:
+    """Escalate cycle members to a human: one explanatory comment + the
+    `needs-human` label on every issue participating in a dependency cycle.
+
+    The `needs-human` label also keeps the issue out of future ready-queue
+    fetches, so a flagged cycle is never re-examined until a human fixes the
+    dependency declarations and removes the label.
+    """
+    flagged: set[int] = set()
+    for cycle in cycles:
+        path = list(dict.fromkeys(cycle))
+        arrow = " -> ".join(f"#{n}" for n in path + [path[0]])
+        body = (
+            "Factory dependency cycle detected: this issue cannot be scheduled "
+            "automatically.\n\n"
+            f"Cycle: {arrow}\n\n"
+            "Each issue in the cycle depends (directly or transitively) on another, "
+            "so none of them can ever become unblocked. Fix the `Depends-On:` / "
+            "`Blocked-By:` declarations (or close/merge one of the issues), then "
+            "remove the `needs-human` label to re-queue."
+        )
+        for num in path:
+            if num in flagged:
+                continue
+            flagged.add(num)
+            title = (meta.get(num) or {}).get("title")
+            log(
+                f"[#{num}] Dependency cycle flagged ({arrow}"
+                + (f": {title})" if title else ")")
+            )
+            run(
+                [
+                    "gh",
+                    "issue",
+                    "comment",
+                    str(num),
+                    "--repo",
+                    REPO,
+                    "--body",
+                    body,
+                ],
+                check=False,
+            )
+            set_labels(num, add=["needs-human"])
+
+
+def plan_ready_issue_dispatch(
+    issues: list[dict],
+) -> tuple[list[dict], list[dict], list[list[int]], dict[int, dict]]:
+    """Compute the unblocked dispatch frontier over the `ready` issues.
+
+    Read-only (gh reads only — no labels/comments are written). Returns
+    (dispatchable, blocked, cycles, meta):
+    - dispatchable: issues with no open (or unknown) upstream dependencies;
+    - blocked:      issues held until their open dependencies merge (they keep
+                    the `ready` label and are re-evaluated on every tick);
+    - cycles:       dependency cycles detected (flagged via needs-human by
+                    the caller when applying, never dispatched).
+    """
+    meta, deps_map, truncated = build_issue_dependency_graph(issues)
+    if truncated:
+        log(
+            f"DAG scheduler: stopped resolving dependencies after {DEP_MAX_RESOLVE} "
+            "fetch(es); unresolved dependencies are treated as open (safe hold)."
+        )
+    cycles = detect_dependency_cycles(meta, deps_map)
+    cycle_nums = {n for cyc in cycles for n in cyc}
+    dispatchable: list[dict] = []
+    blocked: list[dict] = []
+    for issue in issues:
+        num = issue["number"]
+        if num in cycle_nums:
+            continue
+        open_deps = [
+            d for d in deps_map.get(num, []) if _is_open_issue(meta.get(d))
+        ]
+        issue["open_dependencies"] = open_deps
+        (blocked if open_deps else dispatchable).append(issue)
+    return dispatchable, blocked, cycles, meta
+
+
+def render_dependency_dag() -> str:
+    """Render the active issue dependency DAG as ASCII + a Mermaid snippet.
+
+    Nodes are the open `ready` issues plus every upstream referenced by their
+    `Depends-On:` / `Blocked-By:` directives. Each node is annotated with its
+    factory state: ready, blocked (waiting on which upstreams), in-progress,
+    in-review (open factory PR), merged (closed upstream), cycle, or open.
+    """
+    ready = fetch_ready_issues()
+    meta, deps_map, _truncated = build_issue_dependency_graph(ready)
+    cycles = detect_dependency_cycles(meta, deps_map)
+    cycle_nums = {n for cyc in cycles for n in cyc}
+    ready_nums = {i["number"] for i in ready}
+    labels_by_num = {
+        i["number"]: {lbl["name"] for lbl in i.get("labels", [])} for i in ready
+    }
+    in_review: set[int] = set()
+    try:
+        for pr in fetch_open_factory_prs():
+            linked = linked_issue_number(pr)
+            if linked is not None:
+                in_review.add(linked)
+    except subprocess.CalledProcessError:
+        pass
+
+    dep_nums = {d for deps in deps_map.values() for d in deps}
+    nodes = sorted(ready_nums | dep_nums | set(deps_map))
+
+    def status_of(num: int) -> tuple[str, list[int]]:
+        if num in cycle_nums:
+            return "cycle", []
+        labels = labels_by_num.get(num)
+        if labels is None:
+            labels = (meta.get(num) or {}).get("labels") or set()
+        if "in-progress" in labels:
+            return "in-progress", []
+        if num in in_review:
+            return "in-review", []
+        deps = deps_map.get(num)
+        if deps:
+            open_deps = [d for d in deps if _is_open_issue(meta.get(d))]
+            if open_deps:
+                return "blocked", open_deps
+        if num not in ready_nums:
+            m = meta.get(num)
+            if m is None:
+                return "open", []
+            if not _is_open_issue(m):
+                return "merged", []
+            return "open", []
+        return "ready", []
+
+    statuses = {n: status_of(n) for n in nodes}
+
+    lines = [
+        "p4hub factory dependency DAG",
+        f"  repo: {REPO}",
+        f"  open ready issues: {len(ready)}",
+        f"  nodes: {len(nodes)} (ready issues + referenced upstreams)",
+        "",
+    ]
+    for n in nodes:
+        st, open_deps = statuses[n]
+        note = ""
+        if st == "blocked":
+            note = "  (waiting on " + ", ".join(f"#{d}" for d in open_deps) + ")"
+        elif n in in_review:
+            note = "  (open factory PR)"
+        lines.append(f"  #{n:<6} [{st}]{note}")
+
+    edges = [
+        (n, d)
+        for n in sorted(deps_map)
+        for d in sorted(deps_map[n])
+    ]
+    if edges:
+        lines.append("")
+        lines.append("Edges (issue --> upstream dependency):")
+        for n, d in edges:
+            lines.append(f"  #{n} --> #{d}")
+
+    lines.append("")
+    lines.append("Mermaid:")
+    lines.append("```mermaid")
+    lines.append("graph TD")
+    for n in nodes:
+        st = statuses[n][0]
+        css = st.replace("-", "_")
+        lines.append(f'  i{n}["#{n} {st}"]:::{css}')
+    for n, d in edges:
+        lines.append(f"  i{n} --> i{d}")
+    used = sorted({statuses[n][0] for n in nodes})
+    for st in used:
+        lines.append(
+            f"  classDef {st.replace('-', '_')} fill:{DAG_STATUS_COLORS.get(st, '#57606a')},color:#fff"
+        )
+    lines.append("```")
+    return "\n".join(lines)
 
 
 def build_prompt(issue: dict, retry_error: str | None = None) -> str:
@@ -2293,10 +2665,44 @@ def dispatch_ready_issues(args: argparse.Namespace) -> bool:
         log("No eligible ready issues found.")
         return True
 
+    # Dynamic dependency DAG scheduler: hold issues whose upstream
+    # `Depends-On:` / `Blocked-By:` dependencies are still open, dispatch only
+    # the unblocked frontier, and flag dependency cycles needs-human. This lets
+    # issues be labeled `ready` at creation time without humans manually
+    # holding back the label.
+    blocked: list[dict] = []
+    if DAG_ENABLED:
+        dispatchable, blocked, cycles, meta = plan_ready_issue_dispatch(issues)
+        for issue in blocked:
+            deps = ", ".join(f"#{d}" for d in issue.get("open_dependencies", []))
+            log(
+                f"[#{issue['number']}] Held by dependency DAG: waiting on {deps} "
+                "(keeping 'ready'; re-evaluated next tick)."
+            )
+        if cycles:
+            if args.dry_run:
+                for cyc in cycles:
+                    path = list(dict.fromkeys(cyc))
+                    log(
+                        "Dependency cycle detected: "
+                        + " -> ".join(f"#{n}" for n in path + [path[0]])
+                    )
+            else:
+                flag_dependency_cycles(cycles, meta)
+        issues = dispatchable
+    else:
+        log("Dependency DAG scheduler disabled (FACTORY_DAG_ENABLED=false).")
+
     if args.dry_run:
-        log(f"Eligible issues ({len(issues)}):")
+        log(f"Unblocked issues ready for dispatch ({len(issues)}):")
         for i in issues:
             print(f"  - #{i['number']}: {i['title']} (author: @{i['author']['login']})")
+        for i in blocked:
+            deps = ", ".join(f"#{d}" for d in i.get("open_dependencies", []))
+            print(
+                f"  - #{i['number']}: {i['title']} "
+                f"(author: @{i['author']['login']}) [BLOCKED, waiting on {deps}]"
+            )
         return True
 
     # Basalt health probe: when the local inference server is offline,
@@ -2363,7 +2769,17 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="p4hub lightweight software factory orchestrator")
     parser.add_argument("--dry-run", action="store_true", help="List eligible issues without running workers")
     parser.add_argument("--issue", type=int, default=None, help="Process a single specific issue number")
+    parser.add_argument(
+        "--dag",
+        action="store_true",
+        help="Render the active issue dependency DAG (ASCII + Mermaid) and exit",
+    )
     args = parser.parse_args()
+
+    if args.dag:
+        # Read-only observability command: no dispatch, no lock, no API key.
+        print(render_dependency_dag())
+        return 0
 
     if not args.dry_run and not os.environ.get("BASALT_API_KEY"):
         print("ERROR: BASALT_API_KEY is not set. Run via: varlock run -- python3 scripts/factory.py", file=sys.stderr)
