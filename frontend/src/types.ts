@@ -168,3 +168,30 @@ export interface P4User {
   /** Authentication method (`perforce`, `ldap`, `winid`, `sso`, `none`, ...); `null` when not reported. */
   authMethod: string | null;
 }
+
+export interface ClientWorkspace {
+  /** Identifier of the commit server that reported this workspace (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this workspace's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server that reported this workspace. */
+  serverId: string;
+  /** Client workspace name reported by `p4 -ztag clients`. */
+  client: string;
+  /** Workspace owner reported by `p4 -ztag clients`. */
+  owner: string;
+  /** Client host; `null` when the server omits it (common for CI/service clients). */
+  host: string | null;
+  /** Client root path; `null` when the server omits it. */
+  root: string | null;
+  /** Spec-feed stream for stream clients; `null` for View-based clients. */
+  stream: string | null;
+  /** Multiline-safe workspace description. */
+  description: string;
+  /** Last update time (unix epoch seconds) reported by `p4 -ztag clients`. */
+  update: number | null;
+  /** Last access time (unix epoch seconds) reported by `p4 -ztag clients`. */
+  access: number | null;
+  /** Number of times the workspace has been used. */
+  accessCount: number | null;
+}

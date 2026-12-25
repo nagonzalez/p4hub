@@ -182,6 +182,18 @@ pub async fn handle_mcp(
                             },
                             "additionalProperties": false
                         }
+                    },
+                    {
+                        "name": "p4_list_clients",
+                        "description": "List Perforce client workspaces across every configured commit server (strictly read-only p4 clients query), each attributed to the commit server that reported it, with workspace name, owner, host, root, spec-feed stream, last update/access timestamps, access count, and (multiline-safe) description.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
                     }
                 ]
             }),
@@ -358,6 +370,29 @@ pub async fn handle_mcp(
                     match state.p4.list_users(commit_servers.as_deref()).await {
                         Ok(users) => {
                             let text = serde_json::to_string_pretty(&users).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
+                "p4_list_clients" => {
+                    let commit_servers =
+                        match commit_server_argument(req.params.get("arguments")) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state.p4.list_clients(commit_servers.as_deref()).await {
+                        Ok(clients) => {
+                            let text = serde_json::to_string_pretty(&clients).unwrap_or_default();
                             Json(JsonRpcResponse::ok(
                                 id,
                                 json!({

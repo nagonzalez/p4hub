@@ -2,8 +2,8 @@ use async_trait::async_trait;
 
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
-    summarize_servers, validate_depot_name, Changelist, Depot, HealthStatus, P4Client, P4Error,
-    P4User, ServerNode, ServerRole, Stream, TopologySnapshot,
+    summarize_servers, validate_depot_name, Changelist, ClientWorkspace, Depot, HealthStatus,
+    P4Client, P4Error, P4User, ServerNode, ServerRole, Stream, TopologySnapshot,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -537,6 +537,145 @@ fn mock_users() -> Vec<P4User> {
     ]
 }
 
+/// Realistic Perforce client workspaces spanning both mock commit servers,
+/// mirroring the complete `p4 -ztag clients` field set. Workspace names match
+/// the `client` values on the changelists above; stream-fed workspaces carry
+/// the `Stream` of the stream they spec-feed, and CI/service workspaces omit
+/// the optional `Host`, `Root`, `Stream`, and `Description` fields the way
+/// real servers do.
+fn mock_clients() -> Vec<ClientWorkspace> {
+    vec![
+        ClientWorkspace {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            client: "alice_game_ws".into(),
+            owner: "alice".into(),
+            host: Some("alice-workstation".into()),
+            root: Some("/Users/alice/depot/game".into()),
+            stream: Some("//game/main".into()),
+            description: "Alice's main game workspace.".into(),
+            update: Some(1_738_150_000),
+            access: Some(1_740_086_400),
+            access_count: Some(4_521),
+        },
+        ClientWorkspace {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            client: "bob_engine_ws".into(),
+            owner: "bob".into(),
+            host: Some("bob-dev-box".into()),
+            root: Some("/home/bob/engine".into()),
+            stream: Some("//engine/main".into()),
+            description: "Bob's engine development workspace.".into(),
+            update: Some(1_737_200_000),
+            access: Some(1_740_000_000),
+            access_count: Some(3_987),
+        },
+        ClientWorkspace {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            client: "dave_engine_ws".into(),
+            owner: "dave".into(),
+            host: Some("dave-workstation".into()),
+            root: Some("C:\\Users\\dave\\engine".into()),
+            stream: Some("//engine/dev".into()),
+            description: "Dave's engine integration workspace.".into(),
+            update: Some(1_739_000_000),
+            access: Some(1_739_900_000),
+            access_count: Some(2_154),
+        },
+        ClientWorkspace {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            client: "erin_game_ws".into(),
+            owner: "erin".into(),
+            host: Some("erin-workstation".into()),
+            root: Some("/Users/erin/depot/game".into()),
+            stream: Some("//game/dev".into()),
+            description: "Erin's gameplay development workspace.".into(),
+            update: Some(1_738_900_000),
+            access: Some(1_739_654_400),
+            access_count: Some(1_876),
+        },
+        ClientWorkspace {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            client: "build-service".into(),
+            owner: "build-service".into(),
+            host: None,
+            root: None,
+            stream: None,
+            description: String::new(),
+            update: Some(1_736_480_000),
+            access: Some(1_740_172_800),
+            access_count: Some(128_402),
+        },
+        ClientWorkspace {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            client: "franz_tools_ws".into(),
+            owner: "franz".into(),
+            host: Some("franz-workstation".into()),
+            root: Some("/Users/franz/depot/tools".into()),
+            stream: Some("//tools/main".into()),
+            description: "Franz's tools workspace.".into(),
+            update: Some(1_737_900_000),
+            access: Some(1_740_172_800),
+            access_count: Some(2_905),
+        },
+        ClientWorkspace {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            client: "carol_tools_ws".into(),
+            owner: "carol".into(),
+            host: Some("carol-workstation".into()),
+            root: Some("/home/carol/tools".into()),
+            stream: Some("//tools/integration".into()),
+            description: "Carol's tools integration workspace.".into(),
+            update: Some(1_738_300_000),
+            access: Some(1_739_913_600),
+            access_count: Some(3_412),
+        },
+        ClientWorkspace {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            client: "lena_spec_ws".into(),
+            owner: "lena".into(),
+            host: Some("lena-workstation".into()),
+            root: Some("/home/lena/spec".into()),
+            // View-based (non-stream) client: real `p4 -ztag clients` omits
+            // `Stream` for clients without a stream spec-feed.
+            stream: None,
+            description: "Lena's spec forms workspace.".into(),
+            update: Some(1_739_200_000),
+            access: Some(1_739_568_000),
+            access_count: Some(1_243),
+        },
+        ClientWorkspace {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            client: "ci-runner".into(),
+            owner: "ci-runner".into(),
+            host: None,
+            root: Some("/var/tmp/ci-runner".into()),
+            stream: None,
+            description: String::new(),
+            update: Some(1_736_480_000),
+            access: Some(1_740_172_800),
+            access_count: Some(96_755),
+        },
+    ]
+}
+
 #[async_trait]
 impl P4Client for MockP4Client {
     fn provider_name(&self) -> &'static str {
@@ -605,6 +744,18 @@ impl P4Client for MockP4Client {
         Ok(mock_users()
             .into_iter()
             .filter(|user| mock_commit_server_matches(&user.commit_server, commit_servers))
+            .collect())
+    }
+
+    async fn list_clients(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ClientWorkspace>, P4Error> {
+        Ok(mock_clients()
+            .into_iter()
+            .filter(|workspace| {
+                mock_commit_server_matches(&workspace.commit_server, commit_servers)
+            })
             .collect())
     }
 
@@ -920,6 +1071,93 @@ mod tests {
         assert!(client.list_users(Some(&[])).await.unwrap().is_empty());
         assert!(client
             .list_users(filters(Some("commit-ap-south")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// Every mock client workspace is attributed to one of the two mock
+    /// commit servers, carries the full `p4 -ztag clients` field set
+    /// (including the optional fields CI/service clients omit), and answers
+    /// to `commitServer` filters spelled either as the `ServerID` or the `p4`
+    /// server name.
+    #[tokio::test]
+    async fn mock_clients_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client;
+        let clients = client.list_clients(None).await.expect("clients");
+        assert_eq!(clients.len(), 9);
+        for workspace in &clients {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == workspace.commit_server),
+                "unattributed workspace {}",
+                workspace.client
+            );
+            assert_eq!(workspace.commit_group, workspace.commit_server);
+            assert_eq!(workspace.server_id, workspace.commit_server);
+        }
+        let us_west: Vec<&str> = clients
+            .iter()
+            .filter(|workspace| workspace.commit_server == COMMIT_US_WEST)
+            .map(|workspace| workspace.client.as_str())
+            .collect();
+        assert_eq!(
+            us_west,
+            vec![
+                "alice_game_ws",
+                "bob_engine_ws",
+                "dave_engine_ws",
+                "erin_game_ws",
+                "build-service"
+            ]
+        );
+
+        // Stream-fed workspaces mirror the `client` names on mock
+        // changelists and carry their spec-feed stream.
+        let alice = clients
+            .iter()
+            .find(|workspace| workspace.client == "alice_game_ws")
+            .expect("alice_game_ws");
+        assert_eq!(alice.owner, "alice");
+        assert_eq!(alice.host.as_deref(), Some("alice-workstation"));
+        assert_eq!(alice.stream.as_deref(), Some("//game/main"));
+        assert!(alice.access_count.is_some());
+
+        // CI/service clients omit the optional host/root/stream/description
+        // fields the way real servers do.
+        let ci = clients
+            .iter()
+            .find(|workspace| workspace.client == "build-service")
+            .expect("build-service");
+        assert_eq!(ci.host, None);
+        assert_eq!(ci.root, None);
+        assert_eq!(ci.stream, None);
+        assert_eq!(ci.description, "");
+        assert!(ci.access_count.is_some());
+
+        // `commitServer` filters accept the ServerID or the p4 server name.
+        let eu = client
+            .list_clients(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("filtered clients");
+        let names: Vec<&str> = eu
+            .iter()
+            .map(|workspace| workspace.client.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "franz_tools_ws",
+                "carol_tools_ws",
+                "lena_spec_ws",
+                "ci-runner"
+            ]
+        );
+
+        assert!(client.list_clients(Some(&[])).await.unwrap().is_empty());
+        assert!(client
+            .list_clients(filters(Some("commit-ap-south")).as_deref())
             .await
             .unwrap()
             .is_empty());

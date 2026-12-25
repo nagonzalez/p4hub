@@ -263,6 +263,44 @@ pub struct P4User {
     pub auth_method: Option<String>,
 }
 
+/// A Perforce client workspace as reported by `p4 -ztag clients`, tagged with
+/// the commit server that reported it.
+///
+/// Mirrors the field set real `p4 -ztag clients` output can report. `Option`
+/// fields are those real servers omit for some clients (CI/service workspaces
+/// commonly have no `Stream`, `Description`, or `Root`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientWorkspace {
+    /// Commit server that reported this workspace (`ServerID` / commit root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this workspace's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this workspace.
+    pub server_id: String,
+    /// Client workspace name reported by `p4 -ztag clients` (`name`).
+    pub client: String,
+    /// Owner reported by `p4 -ztag clients` (`Owner`).
+    pub owner: String,
+    /// Client host reported by `p4 -ztag clients` (`Host`); optional.
+    pub host: Option<String>,
+    /// Client root path reported by `p4 -ztag clients` (`Root`); optional.
+    pub root: Option<String>,
+    /// Stream spec-feeding path for stream clients (`Stream`); `null` for
+    /// non-stream (View-based) clients.
+    pub stream: Option<String>,
+    /// Workspace description, mapped from the multiline `desc` field and made
+    /// multiline-safe by [`parse_ztag`](crate::p4::cli::parse_ztag).
+    pub description: String,
+    /// Epoch seconds when the workspace spec was last updated (`Update`).
+    pub update: Option<i64>,
+    /// Epoch seconds of the workspace's last access (`Access`).
+    pub access: Option<i64>,
+    /// Number of times the workspace has been used (`AccessCount`).
+    pub access_count: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -518,6 +556,16 @@ pub trait P4Client: Send + Sync {
     /// `commit_servers` optionally limits the fan-out to the given commit
     /// server identifiers; `None` queries every configured server.
     async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error>;
+    /// Lists Perforce client workspaces across every configured commit server,
+    /// each attributed to the commit server that reported it.
+    ///
+    /// Strictly read-only (`p4 -ztag clients`): never invokes interactive or
+    /// mutating flags. `commit_servers` optionally limits the fan-out to the
+    /// given commit server identifiers; `None` queries every configured server.
+    async fn list_clients(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ClientWorkspace>, P4Error>;
 }
 
 /// Normalizes and de-duplicates an optional commit server filter.
