@@ -12,12 +12,16 @@ use async_trait::async_trait;
 ///
 /// `port` is the `-p` value used for this connection (`None` for the implicit
 /// default `P4PORT`), and `id` is the `ServerID` reported by `p4 -ztag info`
-/// for that connection (falling back to the port string). Every entity read
-/// through this connection is tagged with `id` as its `commitServer`.
+/// for that connection (falling back to the port string when `info` succeeds
+/// without a `serverID`). `server_name` is the optional server name reported
+/// by the same `info` call; `commitServer` filters accept either identifier.
+/// Every entity read through this connection is tagged with `id` as its
+/// `commitServer`.
 #[derive(Debug, Clone)]
 struct CommitServerTarget {
     port: Option<String>,
     id: String,
+    server_name: Option<String>,
 }
 
 /// Official `p4` CLI adapter using `-ztag` structured output.
@@ -159,10 +163,13 @@ impl CliP4Client {
     /// Resolves every configured `P4PORT` to the commit server it connects to.
     ///
     /// Each port is probed with `p4 -ztag info` to learn its `ServerID`, which
-    /// becomes the `commitServer` attribution for that server's entities. When
-    /// `info` is unavailable (or reports no ID) the port string is used as the
-    /// identifier so attribution stays stable and queryable. Ports reporting
-    /// the same `ServerID` are queried once.
+    /// becomes the `commitServer` attribution for that server's entities. A
+    /// probe failure propagates to the caller instead of being swallowed: a
+    /// silently failed probe would turn `?commitServer=`-filtered queries into
+    /// empty results. Only when `info` succeeds *without* reporting a
+    /// `serverID` is the port string (then `"primary"` for the implicit
+    /// default) used as the identifier, so attribution stays stable and
+    /// queryable. Ports reporting the same `ServerID` are queried once.
     async fn commit_server_targets(&self) -> Result<Vec<CommitServerTarget>, P4Error> {
         let ports: Vec<Option<String>> = if self.p4_ports.is_empty() {
             vec![None]
@@ -173,40 +180,47 @@ impl CliP4Client {
         let mut targets = Vec::new();
         let mut seen = HashSet::new();
         for port in ports {
-            let id = self.commit_server_id(port.as_deref()).await;
-            if seen.insert(id.clone()) {
-                targets.push(CommitServerTarget { port, id });
+            let target = self.commit_server_target(port.as_deref()).await?;
+            if seen.insert(target.id.clone()) {
+                targets.push(target);
             }
         }
         Ok(targets)
     }
 
-    /// Resolves the `ServerID` of one connection via `p4 -ztag info`, falling
-    /// back to the port string (then `"primary"` for the implicit default).
-    async fn commit_server_id(&self, port: Option<&str>) -> String {
-        let info = match self.run_ztag(port, &["info"]).await {
-            Ok(records) => records,
-            Err(err) => {
-                tracing::warn!(
-                    port = port.unwrap_or("<default>"),
-                    %err,
-                    "p4 -ztag info failed; attributing entities to the configured port"
-                );
-                Vec::new()
-            }
-        };
-        let server_id = info
-            .first()
+    /// Resolves one connection to a [`CommitServerTarget`] via `p4 -ztag info`.
+    ///
+    /// Propagates `info` failures (unreachable server, auth/trust failure, or a
+    /// non-runnable `p4` binary) so callers never degrade into silently empty
+    /// results. Falls back to the port string (then `"primary"` for the
+    /// implicit default connection) only when `info` succeeds without a
+    /// `serverID` field.
+    async fn commit_server_target(
+        &self,
+        port: Option<&str>,
+    ) -> Result<CommitServerTarget, P4Error> {
+        let records = self.run_ztag(port, &["info"]).await?;
+        let info = records.first();
+        let id = info
             .and_then(|record| ztag_field(record, &["serverID", "ServerID"]))
             .filter(|server_id| !server_id.is_empty())
             .map(String::from);
-        server_id.unwrap_or_else(|| port.unwrap_or("primary").to_string())
+        let server_name = info
+            .and_then(|record| ztag_field(record, &["serverName", "ServerName"]))
+            .filter(|server_name| !server_name.is_empty())
+            .map(String::from);
+        Ok(CommitServerTarget {
+            port: port.map(String::from),
+            id: id.unwrap_or_else(|| port.unwrap_or("primary").to_string()),
+            server_name,
+        })
     }
 
     /// Selects the commit servers to query for a list call.
     ///
     /// `None` selects every configured commit server; a filter list selects the
-    /// servers whose `ServerID` matches one of the requested identifiers.
+    /// servers whose accepted identifiers — the `ServerID` and, when reported,
+    /// the `p4 -ztag info` server name — match one of the requested identifiers.
     fn selected_targets<'a>(
         targets: &'a [CommitServerTarget],
         commit_servers: Option<&[String]>,
@@ -215,9 +229,31 @@ impl CliP4Client {
             None => targets.iter().collect(),
             Some(filters) => targets
                 .iter()
-                .filter(|target| commit_server_matches(&[target.id.as_str()], Some(filters)))
+                .filter(|target| {
+                    let identifiers: Vec<&str> = std::iter::once(target.id.as_str())
+                        .chain(target.server_name.as_deref())
+                        .collect();
+                    commit_server_matches(&identifiers, Some(filters))
+                })
                 .collect(),
         }
+    }
+
+    /// Checks whether one commit server hosts a depot before `p4 changes` is
+    /// run against it with a `//<depot>/...` file spec.
+    ///
+    /// Commit servers in a multi-commit deployment host distinct depots, and
+    /// `p4 changes //<depot>/...` fails outright on a server that does not
+    /// have the depot (for example `//tools/... - must refer to client
+    /// '...'`). Probing `p4 -ztag depots` first lets the fan-out skip such
+    /// servers instead of failing the whole request.
+    async fn hosts_depot(&self, target: &CommitServerTarget, depot: &str) -> Result<bool, P4Error> {
+        let records = self.run_ztag(target.port.as_deref(), &["depots"]).await?;
+        let wanted = format!("//{depot}");
+        Ok(records.iter().any(|record| {
+            let name = canonical_path(ztag_field(record, &["name", "Depot"]).unwrap_or(""));
+            name == wanted || name.starts_with(&format!("{wanted}/"))
+        }))
     }
 }
 
@@ -692,11 +728,18 @@ impl P4Client for CliP4Client {
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
 
         // Validate and build the spec before touching the network, then fan the
-        // same query out to every selected commit server.
+        // same query out to every selected commit server. When a depot file
+        // spec is requested, only servers that actually host the depot are
+        // queried: `p4 changes //<depot>/...` errors out on a commit server
+        // without that depot, which would otherwise fail the whole request.
+        let depot_filter = depot.map(normalize_depot_filter).unwrap_or_default();
         let targets = self.commit_server_targets().await?;
         let mut changes = Vec::new();
         let mut seen = HashSet::new();
         for target in Self::selected_targets(&targets, commit_servers) {
+            if !depot_filter.is_empty() && !self.hosts_depot(target, &depot_filter).await? {
+                continue;
+            }
             let records = self.run_ztag(target.port.as_deref(), &arg_refs).await?;
             for record in &records {
                 let Some(mut change) = changelist_from_record(record) else {
@@ -1784,6 +1827,8 @@ esac"#,
         /// Verifies `list_changes` shells out to `p4 -ztag changes -l -m <limit>
         /// [//<depot>/...]` and parses the changelist records it emits, including
         /// the unfiltered path, empty-depot skipping, and input validation.
+        /// The `depots` probe answers the depot-host check that guards
+        /// depot-filtered queries.
         #[tokio::test]
         async fn list_changes_runs_ztag_changes_with_limit_and_depot_filter() {
             let _guard = fake_p4_script_lock().lock().await;
@@ -1795,16 +1840,17 @@ esac"#,
                 "changes-args",
                 &format!(
                     r#"case "$*" in
-*changes*) printf '%s\n' "$*" >> '{args_path}' ;;
+*changes*) printf '%s\n' "$*" >> '{args_path}'
+  printf '%s\n' \
+    '... change 48231' \
+    '... time 1740086400' \
+    '... user alice' \
+    '... client game_ws' \
+    '... status submitted' \
+    '... desc Added terrain.' ;;
 *info*) printf '%s\n' '... serverID commit-primary' ;;
-esac
-printf '%s\n' \
-  '... change 48231' \
-  '... time 1740086400' \
-  '... user alice' \
-  '... client game_ws' \
-  '... status submitted' \
-  '... desc Added terrain.'"#
+*depots*) printf '%s\n' '... name game' '... type stream' '... map game/...' ;;
+esac"#
                 ),
             );
             let client = client_with(binary);
@@ -1983,8 +2029,8 @@ esac"#,
             assert_eq!(changes[0].change, 48100);
             assert_eq!(changes[0].commit_server, "commit-a");
 
-            // An empty filter list means "no filter", and an unknown commit
-            // server matches nothing.
+            // `None` means "no filter"; an empty filter list matches nothing,
+            // and an unknown commit server matches nothing either.
             assert_eq!(client.list_depots(None).await.unwrap().len(), 2);
             assert!(client
                 .list_depots(Some(&[]))
@@ -2027,6 +2073,203 @@ esac"#,
                 .expect("limited changes");
             let numbers: Vec<u64> = limited.iter().map(|change| change.change).collect();
             assert_eq!(numbers, vec![48100, 48200]);
+        }
+
+        /// A failing `p4 -ztag info` probe (unreachable server, auth/trust
+        /// failure, or non-runnable binary) must propagate to the caller
+        /// instead of turning `?commitServer=`-filtered list calls into
+        /// silently empty `200 OK []` results.
+        #[tokio::test]
+        async fn list_calls_propagate_info_probe_failures() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "info-fails",
+                r#"case "$*" in
+*"-ztag info"*)
+  echo 'P4PASSWD: invalid or unset' >&2
+  exit 1
+  ;;
+esac
+exit 0"#,
+            );
+            let client = multi_commit_client(binary.clone());
+
+            assert!(matches!(
+                client.list_depots(None).await,
+                Err(P4Error::CommandFailed(_))
+            ));
+            assert!(matches!(
+                client.list_depots(Some(&filters("commit-a"))).await,
+                Err(P4Error::CommandFailed(_))
+            ));
+            assert!(matches!(
+                client.list_streams(None, None).await,
+                Err(P4Error::CommandFailed(_))
+            ));
+            assert!(matches!(
+                client.list_changes(50, None, None).await,
+                Err(P4Error::CommandFailed(_))
+            ));
+
+            // A single (implicit default) connection propagates the same way.
+            let client = client_with(binary);
+            assert!(matches!(
+                client.list_depots(None).await,
+                Err(P4Error::CommandFailed(_))
+            ));
+        }
+
+        /// When `p4 -ztag info` succeeds but reports no `serverID`, attribution
+        /// falls back to the configured port string (or `"primary"` for the
+        /// implicit default connection), and filters match that fallback.
+        #[tokio::test]
+        async fn missing_server_id_falls_back_to_port_string() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "info-no-server-id",
+                r#"case "$*" in
+*"-ztag info"*)
+  printf '%s\n' '... serverVersion P4D/LINUX26X86_64/2026.2' '... serverAddress ssl:p4.example.com:1666' ;;
+*depots*)
+  printf '%s\n' '... name game' '... type stream' '... map game/...' ;;
+esac"#,
+            );
+
+            // Explicit ports: the port strings are the stable identifiers.
+            let client = multi_commit_client(binary.clone());
+            let depots = client.list_depots(None).await.expect("depots");
+            let attributed: Vec<(&str, &str)> = depots
+                .iter()
+                .map(|depot| (depot.name.as_str(), depot.commit_server.as_str()))
+                .collect();
+            assert_eq!(
+                attributed,
+                vec![("//game", "ssl:p4a:1666"), ("//game", "ssl:p4b:1666"),]
+            );
+            let filtered = client
+                .list_depots(Some(&filters("ssl:p4a:1666")))
+                .await
+                .expect("port-string filter");
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].commit_server, "ssl:p4a:1666");
+
+            // Implicit default connection with no reported serverID.
+            let client = client_with(binary);
+            let depots = client.list_depots(None).await.expect("depots");
+            assert_eq!(depots.len(), 1);
+            assert_eq!(depots[0].commit_server, "primary");
+        }
+
+        /// Two `P4PORT` entries that resolve to the same `ServerID` describe
+        /// one commit server and are queried exactly once.
+        #[tokio::test]
+        async fn duplicate_server_ids_are_queried_once() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let args_file = std::env::temp_dir().join("p4hub-fake-p4-dup-id-args.txt");
+            let _ = std::fs::remove_file(&args_file);
+            let args_path = args_file.to_string_lossy();
+            let binary = write_fake_p4(
+                "dup-server-id",
+                &format!(
+                    r#"printf '%s\n' "$*" >> '{args_path}'
+case "$*" in
+*"-ztag info"*) printf '%s\n' '... serverID commit-a' ;;
+*depots*) printf '%s\n' '... name game' '... type stream' '... map game/...' ;;
+esac"#
+                ),
+            );
+            let client = multi_commit_client(binary);
+
+            let depots = client.list_depots(None).await.expect("depots");
+            assert_eq!(depot_names(&depots), vec!["//game"]);
+            assert_eq!(depots[0].commit_server, "commit-a");
+
+            // Both ports are probed, but `depots` runs only for the single
+            // resolved target.
+            let args = std::fs::read_to_string(&args_file).expect("read captured args");
+            let depots_calls = args.lines().filter(|line| line.contains("depots")).count();
+            assert_eq!(
+                depots_calls, 1,
+                "duplicate ServerIDs must be queried once: {args}"
+            );
+
+            let _ = std::fs::remove_file(&args_file);
+        }
+
+        /// Two commit servers may legitimately report the same depot name or
+        /// the same changelist number (their counters are independent); both
+        /// entries must survive the merge, and `commitServer` filters accept
+        /// the `p4 -ztag info` server name as well as the `ServerID`.
+        #[tokio::test]
+        async fn overlapping_depots_and_colliding_change_numbers_are_preserved() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "overlapping-commit-servers",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' '... serverName p4-commit-01' ;;
+  *) printf '%s\n' '... serverID commit-b' '... serverName p4-commit-02' ;;
+  esac ;;
+*depots*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... name game' '... type stream' '... map game/...' ;;
+  *) printf '%s\n' '... name game' '... type stream' '... map game/...' '... name tools' '... type spec' '... map tools/...' ;;
+  esac ;;
+*changes*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... change 48100' '... time 1740000000' '... user alice' '... status submitted' ;;
+  *) printf '%s\n' '... change 48100' '... time 1739000000' '... user franz' '... status submitted' ;;
+  esac ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            // Both servers report a depot named `game`; both entries survive.
+            let depots = client.list_depots(None).await.expect("depots");
+            let attributed: Vec<(&str, &str)> = depots
+                .iter()
+                .map(|depot| (depot.name.as_str(), depot.commit_server.as_str()))
+                .collect();
+            assert_eq!(
+                attributed,
+                vec![
+                    ("//game", "commit-a"),
+                    ("//game", "commit-b"),
+                    ("//tools", "commit-b"),
+                ]
+            );
+
+            // Both servers report changelist 48100; both entries survive and
+            // stay sorted newest-first by time.
+            let changes = client.list_changes(50, None, None).await.expect("changes");
+            let merged: Vec<(u64, &str)> = changes
+                .iter()
+                .map(|change| (change.change, change.commit_server.as_str()))
+                .collect();
+            assert_eq!(merged, vec![(48100, "commit-a"), (48100, "commit-b")]);
+
+            // The depot-host guard skips servers without the depot: only
+            // commit-b hosts `tools`, so only it is queried for changes.
+            let changes = client
+                .list_changes(50, Some("//tools"), None)
+                .await
+                .expect("tools changes");
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].commit_server, "commit-b");
+
+            // Filters match the `p4 -ztag info` server name, not just the
+            // ServerID.
+            let depots = client
+                .list_depots(Some(&filters("p4-commit-02")))
+                .await
+                .expect("server name filter");
+            assert_eq!(depot_names(&depots), vec!["//game", "//tools"]);
+            let depots = client
+                .list_depots(Some(&filters("p4-commit-01")))
+                .await
+                .expect("server name filter");
+            assert_eq!(depot_names(&depots), vec!["//game"]);
         }
     }
 }

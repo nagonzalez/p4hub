@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 
 use super::{
-    normalize_depot_filter, sort_changelists_newest_first, summarize_servers, validate_depot_name,
-    Changelist, Depot, HealthStatus, P4Client, P4Error, ServerNode, ServerRole, Stream,
-    TopologySnapshot,
+    commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
+    summarize_servers, validate_depot_name, Changelist, Depot, HealthStatus, P4Client, P4Error,
+    ServerNode, ServerRole, Stream, TopologySnapshot,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -21,16 +21,18 @@ const COMMIT_EU_CENTRAL: &str = "commit-eu-central";
 /// True when `entity_server` (a mock commit server `ServerID`) answers to any
 /// requested identifier, which may be spelled as its `ServerID`
 /// (`commit-eu-central`) or its `p4` server name (`p4-commit-02`).
+///
+/// Delegates to the shared [`commit_server_matches`] so the mock and CLI
+/// providers accept exactly the same identifier spellings and trimming rules.
 fn mock_commit_server_matches(entity_server: &str, filters: Option<&[String]>) -> bool {
-    let Some(filters) = filters else {
-        return true;
-    };
-    filters.iter().any(|filter| {
-        MOCK_COMMIT_SERVERS.iter().any(|(id, name)| {
-            entity_server == *id
-                && (filter.eq_ignore_ascii_case(id) || filter.eq_ignore_ascii_case(name))
-        })
-    })
+    let server_name = MOCK_COMMIT_SERVERS
+        .iter()
+        .find(|(id, _)| *id == entity_server)
+        .map(|(_, name)| *name);
+    match server_name {
+        Some(server_name) => commit_server_matches(&[entity_server, server_name], filters),
+        None => commit_server_matches(&[entity_server], filters),
+    }
 }
 
 /// Realistic multi-site enterprise Helix Core mock dataset with multiple commit
@@ -662,7 +664,8 @@ mod tests {
             .iter()
             .all(|depot| depot.commit_server == COMMIT_EU_CENTRAL));
 
-        // An empty filter list means "no filter"; an unknown server matches none.
+        // `None` means "no filter"; an empty filter list matches nothing,
+        // and an unknown server matches nothing either.
         assert_eq!(client.list_depots(None).await.unwrap().len(), 5);
         assert_eq!(client.list_depots(Some(&[])).await.unwrap().len(), 0);
         assert!(client

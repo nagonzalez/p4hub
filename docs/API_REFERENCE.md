@@ -428,4 +428,4 @@ curl "http://localhost:8080/api/v1/changes?commitServer=commit-eu-central"
 | GET    | `/api/v1/topology`   | Server topology snapshot with summary and commit-server groups. |
 | GET    | `/api/v1/depots`     | Depots across all commit servers, with `?commitServer=` filter. |
 | GET    | `/api/v1/streams`    | Streams, with `?depot=` and `?commitServer=` filters. |
-| GET    | `/api/v1/changes`    | Recent changelists, with `?limit=` and `?depot=` filters. |
+| GET    | `/api/v1/changes`    | Recent changelists, with `?limit=`, `?depot=`, and `?commitServer=` filters. |
