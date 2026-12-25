@@ -6,6 +6,7 @@ import {
   changeMatchesQuery,
   commitServerMatches,
   formatTimestamp,
+  primaryCommitServerId,
   uniqueCommitServers,
 } from './utils';
 
@@ -111,11 +112,14 @@ export default function ChangesView() {
   const topologyRequestIdRef = useRef(0);
   const topologyControllerRef = useRef<AbortController | null>(null);
 
-  // Filter on the server before the `limit` is applied so each selected
+  // Filter on the commit group before the `limit` is applied so each selected
   // commit server contributes up to `limit` rows, not a shared slice of All.
+  // Pills are unified commit-group identifiers (the commit root `ServerID`);
+  // the backend also accepts the same values via `commitServer`, which matches
+  // `commitGroup`, `serverId`, or the commit server name.
   const isFiltered = selectedServers.length > 0;
   const serverParam = isFiltered
-    ? `&commitServer=${encodeURIComponent(selectedServers.join(','))}`
+    ? `&commitGroup=${encodeURIComponent(selectedServers.join(','))}`
     : '';
 
   const load = useCallback(async () => {
@@ -134,9 +138,7 @@ export default function ChangesView() {
       if (requestId !== requestIdRef.current) return;
       setChanges(data);
       if (!isFiltered) {
-        setKnownChangeServers(
-          uniqueCommitServers(data.map((change) => ({ commitServer: change.commitServer }))),
-        );
+        setKnownChangeServers(uniqueCommitServers(data));
       }
     } catch (err) {
       if (requestId !== requestIdRef.current) return;
@@ -160,7 +162,15 @@ export default function ChangesView() {
       if (!res.ok) return;
       const topology = (await res.json()) as TopologySnapshot;
       if (requestId !== topologyRequestIdRef.current) return;
-      setTopologyServers(topology.groups.map((group) => group.commitServer.id));
+      setTopologyServers(
+        topology.groups.map((group) =>
+          primaryCommitServerId({
+            commitServer: group.commitServer.id,
+            commitGroup: group.commitGroup,
+            serverId: group.serverId,
+          }),
+        ),
+      );
     } catch {
       // Keep any previously discovered commit servers.
     }
@@ -192,7 +202,7 @@ export default function ChangesView() {
   const commitServerOptions = useMemo(
     () =>
       uniqueCommitServers([
-        ...changes.map((change) => ({ commitServer: change.commitServer })),
+        ...changes,
         ...knownChangeServers.map((commitServer) => ({ commitServer })),
         ...topologyServers.map((commitServer) => ({ commitServer })),
       ]),
@@ -213,8 +223,7 @@ export default function ChangesView() {
     () =>
       changes.filter(
         (change) =>
-          commitServerMatches(change.commitServer, selectedServers) &&
-          changeMatchesQuery(change, query),
+          commitServerMatches(change, selectedServers) && changeMatchesQuery(change, query),
       ),
     [changes, selectedServers, query],
   );

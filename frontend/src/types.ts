@@ -21,6 +21,16 @@ export type HealthStatus = 'healthy' | 'degraded' | 'offline';
 export interface ServerNode {
   id: string;
   name: string;
+  /**
+   * Commit group this server belongs to: the commit root's `ServerID`
+   * (e.g. `p4-commit-01`). For a commit root itself this equals its own
+   * `serverId`. Together with `serverId` it forms the composite
+   * `(commitGroup, serverId)` identity so identical `serverId`s in different
+   * commit groups never collide.
+   */
+  commitGroup: string;
+  /** The server's own `ServerID` reported by `p4 -ztag info` / `p4 -ztag servers`. */
+  serverId: string;
   role: ServerRole;
   region: string;
   address: string;
@@ -47,6 +57,10 @@ export interface TopologySummary {
 }
 
 export interface CommitServerGroup {
+  /** Commit group identifier (the commit root's `ServerID`). */
+  commitGroup: string;
+  /** The commit root's own `ServerID`. */
+  serverId: string;
   commitServer: ServerNode;
   members: ServerNode[];
   memberCount: number;
@@ -62,6 +76,10 @@ export interface TopologySnapshot {
 export interface Depot {
   /** Identifier of the commit server this depot lives on (`ServerID`). */
   commitServer: string;
+  /** Commit group (commit root `ServerID`) this depot's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server this depot lives on. */
+  serverId: string;
   name: string;
   /** Last modification time (unix epoch seconds) reported by `p4 -ztag depots`. */
   time: number | null;
@@ -78,6 +96,10 @@ export interface Depot {
 export interface Stream {
   /** Identifier of the commit server this stream lives on (`ServerID`). */
   commitServer: string;
+  /** Commit group (commit root `ServerID`) this stream's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server this stream lives on. */
+  serverId: string;
   stream: string;
   /** Last update time (unix epoch seconds) reported by `p4 -ztag streams`. */
   update: number | null;
@@ -102,6 +124,10 @@ export interface Stream {
 export interface Changelist {
   /** Identifier of the commit server this changelist was submitted to (`ServerID`). */
   commitServer: string;
+  /** Commit group (commit root `ServerID`) this changelist's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server this changelist was submitted to. */
+  serverId: string;
   /** Changelist number reported by `p4 -ztag changes`. */
   change: number;
   /** Create time (unix epoch seconds); numbered pending changelists report their creation time here (`null` only when `p4` omits it). */

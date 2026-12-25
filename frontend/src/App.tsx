@@ -26,14 +26,22 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import ChangesView from './ChangesView';
+import CommitServerFilter from './CommitServerFilter';
 import DepotsStreamsView from './DepotsStreamsView';
 import { useTheme, type ThemeMode } from './theme';
 import type { HealthStatus, ServerNode, ServerRole, TopologySnapshot } from './types';
-import { formatLag, formatRole, formatUptime } from './utils';
 import {
+  formatLag,
+  formatRole,
+  formatUptime,
+  uniqueCommitServers,
+} from './utils';
+import {
+  commitGroupOf,
   countDescendants,
   filterTopologyForest,
   getParentChain,
+  serverKey,
   uniqueRegions,
   uniqueRoles,
   effectiveRoleFilter,
@@ -153,18 +161,19 @@ function TreeConnector({ children }: { children: React.ReactNode }) {
 
 function TreeNodeView({
   treeNode,
-  selectedId,
+  selectedKey,
   onSelect,
   isChild = false,
 }: {
   treeNode: TopologyTreeNode;
-  selectedId: string | null;
+  /** Composite `(commitGroup, serverId)` key of the selected node, if any. */
+  selectedKey: string | null;
   onSelect: (node: ServerNode) => void;
   isChild?: boolean;
 }) {
   const { node, children } = treeNode;
   const Icon = ROLE_ICON[node.role];
-  const isSelected = selectedId === node.id;
+  const isSelected = selectedKey === serverKey(node);
 
   const button = (
     <button
@@ -187,7 +196,10 @@ function TreeNodeView({
           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${STATUS_DOT[node.status]}`} />
         </span>
         <span className="mt-0.5 block truncate text-xs text-slate-500 dark:text-slate-400">
-          {formatRole(node.role)} · <span className="font-mono">{node.region}</span>
+          {formatRole(node.role)} · <span className="font-mono">{node.region}</span> ·{' '}
+          <span className="font-mono" title="Server ID">
+            {node.serverId || node.id}
+          </span>
         </span>
       </span>
       <span className="shrink-0 font-mono text-[11px] text-slate-500">
@@ -205,9 +217,9 @@ function TreeNodeView({
         <ul className="ml-4 space-y-2 border-l border-slate-200 pl-5 dark:border-slate-700/60">
           {children.map((child) => (
             <TreeNodeView
-              key={child.node.id}
+              key={serverKey(child.node)}
               treeNode={child}
-              selectedId={selectedId}
+              selectedKey={selectedKey}
               onSelect={onSelect}
               isChild
             />
@@ -220,26 +232,38 @@ function TreeNodeView({
 
 function CommitGroupTree({
   root,
-  selectedId,
+  selectedKey,
   onSelect,
 }: {
   root: TopologyTreeNode;
-  selectedId: string | null;
+  selectedKey: string | null;
   onSelect: (node: ServerNode) => void;
 }) {
   const descendantCount = countDescendants(root);
   return (
     <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900/40 dark:shadow-none">
-      <div className="mb-4 flex flex-wrap items-center gap-3">
+      <div className="mb-4 flex flex-wrap items-center gap-2">
         <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
           Commit Group · {root.node.name}
         </h2>
+        <span
+          className="rounded-full bg-violet-500/10 px-2.5 py-0.5 font-mono text-[11px] font-medium text-violet-700 ring-1 ring-violet-500/30 dark:bg-violet-500/15 dark:text-violet-300"
+          title="Commit group (commit root ServerID)"
+        >
+          group: {commitGroupOf(root.node)}
+        </span>
+        <span
+          className="rounded-full bg-slate-100 px-2.5 py-0.5 font-mono text-[11px] text-slate-600 ring-1 ring-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:ring-slate-700/60"
+          title="Server ID (p4 -ztag info)"
+        >
+          id: {root.node.serverId || root.node.id}
+        </span>
         <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-400">
           {descendantCount} downstream {descendantCount === 1 ? 'server' : 'servers'}
         </span>
       </div>
       <ul className="space-y-2">
-        <TreeNodeView treeNode={root} selectedId={selectedId} onSelect={onSelect} />
+        <TreeNodeView treeNode={root} selectedKey={selectedKey} onSelect={onSelect} />
       </ul>
     </section>
   );
@@ -355,6 +379,16 @@ function NodeDetailDrawer({
               <span className="font-mono">{node.region}</span>
             </span>
           </DetailRow>
+          <DetailRow label="Commit group">
+            <span className="font-mono text-xs" title="Commit group (commit root ServerID)">
+              {commitGroupOf(node)}
+            </span>
+          </DetailRow>
+          <DetailRow label="Server ID">
+            <span className="font-mono text-xs" title="Server ID (p4 -ztag info)">
+              {node.serverId || node.id}
+            </span>
+          </DetailRow>
           <DetailRow label="Address">
             <span className="break-all font-mono text-xs">{node.address}</span>
           </DetailRow>
@@ -367,7 +401,7 @@ function NodeDetailDrawer({
             ) : (
               <span className="flex flex-wrap justify-end gap-1">
                 {chain.map((parent, index) => (
-                  <span key={parent.id} className="inline-flex items-center gap-1">
+                  <span key={serverKey(parent)} className="inline-flex items-center gap-1">
                     {index > 0 && <span className="text-slate-400 dark:text-slate-600">→</span>}
                     <button
                       type="button"
@@ -427,6 +461,8 @@ function TopologyView() {
   const [loading, setLoading] = useState(true);
   const [regionFilter, setRegionFilter] = useState('all');
   const [roleFilter, setRoleFilter] = useState<ServerRole | 'all'>('all');
+  // Selected commit groups (commit root `ServerID`s); empty = All groups.
+  const [selectedGroups, setSelectedGroups] = useState<string[]>([]);
   const [selectedNode, setSelectedNode] = useState<ServerNode | null>(null);
 
   const loadTopology = useCallback(async () => {
@@ -457,18 +493,46 @@ function TopologyView() {
     () => (snapshot ? uniqueRoles(snapshot.servers) : []),
     [snapshot],
   );
+  // Commit group pills (commit root `ServerID`s) discovered from the topology,
+  // unified with the identifiers used by the Depots & Streams and Changelists
+  // filter pills.
+  const commitGroups = useMemo(
+    () => (snapshot ? uniqueCommitServers(snapshot.servers) : []),
+    [snapshot],
+  );
+  // Prune stale selections (a commit group that dropped out after a refresh)
+  // from state so a stale choice cannot silently reactivate when it reappears.
+  useEffect(() => {
+    setSelectedGroups((current) => {
+      const pruned = current.filter((group) => commitGroups.includes(group));
+      return pruned.length === current.length ? current : pruned;
+    });
+  }, [commitGroups]);
   // A selected role that no longer exists after a refresh falls back to 'all'
   // so the topology never renders empty with no active pill visible.
   const activeRoleFilter = effectiveRoleFilter(roleFilter, roles);
-  const forest = useMemo(
+  // Focus the forest on the selected commit groups before applying the
+  // region/role filters, so identical server IDs in different groups never
+  // bleed into each other's trees. Matching is strictly by the node's commit
+  // group: a downstream server whose `serverId` happens to equal another
+  // group's name must never pull that group's node into the view.
+  const visibleServers = useMemo(
     () =>
       snapshot
-        ? filterTopologyForest(snapshot.servers, {
-            region: regionFilter,
-            role: activeRoleFilter,
-          })
+        ? snapshot.servers.filter(
+            (server) =>
+              selectedGroups.length === 0 || selectedGroups.includes(commitGroupOf(server)),
+          )
         : [],
-    [snapshot, regionFilter, activeRoleFilter],
+    [snapshot, selectedGroups],
+  );
+  const forest = useMemo(
+    () =>
+      filterTopologyForest(visibleServers, {
+        region: regionFilter,
+        role: activeRoleFilter,
+      }),
+    [visibleServers, regionFilter, activeRoleFilter],
   );
 
   return (
@@ -551,14 +615,19 @@ function TopologyView() {
               value={activeRoleFilter}
               onChange={(value) => setRoleFilter(value as ServerRole | 'all')}
             />
+            <CommitServerFilter
+              servers={commitGroups}
+              selected={selectedGroups}
+              onChange={setSelectedGroups}
+            />
           </div>
 
           {forest.length > 0 ? (
             forest.map((root) => (
               <CommitGroupTree
-                key={root.node.id}
+                key={serverKey(root.node)}
                 root={root}
-                selectedId={selectedNode?.id ?? null}
+                selectedKey={selectedNode ? serverKey(selectedNode) : null}
                 onSelect={setSelectedNode}
               />
             ))
