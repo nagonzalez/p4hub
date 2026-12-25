@@ -1,5 +1,5 @@
 import { GitPullRequestArrow, RefreshCw, Search } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Changelist } from './types';
 import { changeMatchesQuery, formatTimestamp } from './utils';
 
@@ -56,10 +56,10 @@ function ChangeRow({ change }: { change: Changelist }) {
         {change.time !== null ? (
           formatTimestamp(change.time)
         ) : (
-          <span className="text-slate-400 dark:text-slate-500">pending</span>
+          <span className="text-slate-400 dark:text-slate-500">—</span>
         )}
       </td>
-      <td className="max-w-0 px-4 py-3">
+      <td className="w-full max-w-0 px-4 py-3">
         {change.path && (
           <p
             className="mb-0.5 truncate font-mono text-[11px] text-slate-400 dark:text-slate-500"
@@ -85,23 +85,42 @@ export default function ChangesView() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [limit, setLimit] = useState(25);
+  // Guards against out-of-order responses when `limit` changes or Refresh is
+  // clicked while a slower request is still in flight.
+  const requestIdRef = useRef(0);
+  const controllerRef = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    const requestId = ++requestIdRef.current;
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/v1/changes?limit=${limit}`);
+      const res = await fetch(`/api/v1/changes?limit=${limit}`, {
+        signal: controller.signal,
+      });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      setChanges((await res.json()) as Changelist[]);
+      const data = (await res.json()) as Changelist[];
+      if (requestId !== requestIdRef.current) return;
+      setChanges(data);
     } catch (err) {
+      if (requestId !== requestIdRef.current) return;
       setError(err instanceof Error ? err.message : 'Failed to load changelists');
     } finally {
-      setLoading(false);
+      if (requestId === requestIdRef.current) setLoading(false);
     }
   }, [limit]);
 
   useEffect(() => {
     void load();
+    return () => {
+      // Abort in-flight requests and invalidate their results when `limit`
+      // changes or on unmount so a stale response can never overwrite state.
+      controllerRef.current?.abort();
+      requestIdRef.current += 1;
+    };
   }, [load]);
 
   const query = search.trim().toLowerCase();
@@ -183,7 +202,7 @@ export default function ChangesView() {
                     <th scope="col" className="px-4 py-3 font-medium">User</th>
                     <th scope="col" className="px-4 py-3 font-medium">Client</th>
                     <th scope="col" className="px-4 py-3 font-medium">Timestamp</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Description</th>
+                    <th scope="col" className="w-full px-4 py-3 font-medium">Description</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -194,7 +213,11 @@ export default function ChangesView() {
               </table>
             </div>
           ) : (
-            <p className="text-sm text-slate-500">No changelists match the current search.</p>
+            <p className="text-sm text-slate-500 dark:text-slate-400">
+              {changes.length === 0
+                ? 'No recent changelists found.'
+                : 'No changelists match the current search.'}
+            </p>
           )}
         </section>
       )}

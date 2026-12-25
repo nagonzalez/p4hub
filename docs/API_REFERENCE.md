@@ -340,8 +340,10 @@ optionally limited and filtered by depot.
 
 | Parameter | Type   | Required | Description                                                              |
 |-----------|--------|----------|--------------------------------------------------------------------------|
-| `limit`   | int    | no       | Maximum changelists to return. Default `25`, capped at `200`.             |
+| `limit`   | int    | no       | Maximum changelists to return. Default `25`, capped at `200`. `limit=0` returns `400 Bad Request`. |
 | `depot`   | string | no       | Depot filter. Accepts `game`, `//game`, or `//game/`; limits results to changelists in that depot. Omit to list all. |
+
+Invalid input returns `400 Bad Request`: `limit=0` (or a non-integer limit), and a `depot` filter containing path/revision/wildcard specifiers (including `.` and `..`).
 
 **Example request**
 
@@ -366,11 +368,11 @@ curl "http://localhost:8080/api/v1/changes?depot=game"
   },
   {
     "change": 48228,
-    "time": null,
+    "time": 1739900000,
     "user": "alice",
     "client": "alice_game_ws",
-    "status": "new",
-    "changeType": null,
+    "status": "pending",
+    "changeType": "public",
     "path": "//game/dev/...",
     "description": "WIP: streaming landscape grass culling."
   }
@@ -382,10 +384,10 @@ curl "http://localhost:8080/api/v1/changes?depot=game"
 | Field         | Type            | Description                                                        |
 |---------------|-----------------|--------------------------------------------------------------------|
 | `change`      | integer         | Changelist number.                                                 |
-| `time`        | integer \| null | Submit/create time (unix epoch seconds); `null` for pending changelists. |
+| `time`        | integer \| null | Create time (unix epoch seconds); numbered pending changelists report their creation time, `null` only when `p4` omits the field. |
 | `user`        | string          | Author user.                                                       |
 | `client`      | string          | Client workspace the change was submitted from.                    |
-| `status`      | string          | Raw p4 status (`submitted`, `new`, ...).                           |
+| `status`      | string          | Raw p4 status (`submitted`, `pending`, `suspended`, `deleted`).    |
 | `changeType`  | string \| null  | Change type (`public`, `restricted`, ...); `null` when not reported. |
 | `path`        | string \| null  | Depot path associated with the changelist, when reported.           |
 | `description` | string          | Changelist description; multiline-safe (embedded blank lines preserved). |

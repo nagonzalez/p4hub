@@ -105,7 +105,7 @@ List recent submitted and pending Perforce changelists with author, client, stat
   | `limit` | integer | no | Maximum number of changelists to return (default `25`, capped at `200`). |
   | `depot` | string | no | Optional depot name (e.g. `"game"` or `"//game"`) to limit changelists to that depot. |
 
-- **Output:** JSON array of changelists, each with `change`, `time` (`null` for pending changelists), `user`, `client`, `status`, `changeType` (`null` when not reported), `path` (`null` when not reported), and `description` (multiline-safe).
+- **Output:** JSON array of changelists, each with `change`, `time` (unix epoch seconds; `null` only when `p4` omits the field), `user`, `client`, `status`, `changeType` (`null` when not reported), `path` (`null` when not reported), and `description` (multiline-safe).
 
 ## Example `curl` requests
 

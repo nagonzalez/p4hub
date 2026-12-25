@@ -42,6 +42,7 @@ export function changeMatchesQuery(change: Changelist, query: string): boolean {
   if (!needle) return true;
   return (
     String(change.change).includes(needle) ||
+    change.status.toLowerCase().includes(needle) ||
     change.user.toLowerCase().includes(needle) ||
     change.client.toLowerCase().includes(needle) ||
     (change.path?.toLowerCase().includes(needle) ?? false) ||

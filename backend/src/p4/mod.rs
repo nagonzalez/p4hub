@@ -211,10 +211,13 @@ pub fn normalize_depot_filter(raw: &str) -> String {
 /// normalizes to an empty string, which callers treat as "no filter". Non-empty
 /// names containing Perforce metacharacters or path/revision/wildcard
 /// specifiers (`/`, `@`, `#`, `*`, `%`, `...`, whitespace, ...) are rejected
-/// with [`P4Error::InvalidInput`] so they never reach the `p4` CLI.
+/// with [`P4Error::InvalidInput`] so they never reach the `p4` CLI. The
+/// relative-path segments `.` and `..` are also rejected: they are valid
+/// names for no depot and would produce invalid specs like `//./...`.
 pub fn validate_depot_name(raw: &str) -> Result<String, P4Error> {
     let normalized = normalize_depot_filter(raw);
     let safe = !normalized.contains("...")
+        && !matches!(normalized.as_str(), "." | "..")
         && normalized
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
@@ -395,6 +398,8 @@ mod tests {
             "game dev",
             "game/...",
             "...",
+            ".",
+            "..",
         ] {
             assert!(
                 matches!(validate_depot_name(invalid), Err(P4Error::InvalidInput(_))),

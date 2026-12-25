@@ -86,7 +86,7 @@ export interface Stream {
 export interface Changelist {
   /** Changelist number reported by `p4 -ztag changes`. */
   change: number;
-  /** Submit/create time (unix epoch seconds); pending changelists report none. */
+  /** Create time (unix epoch seconds); numbered pending changelists report their creation time here (`null` only when `p4` omits it). */
   time: number | null;
   user: string;
   client: string;
