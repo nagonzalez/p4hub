@@ -224,7 +224,8 @@ mod tests {
         let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
         let json: Value = serde_json::from_slice(&body).unwrap();
         let depots = json.as_array().unwrap();
-        assert_eq!(depots.len(), 4);
+        // 2 depots on `commit-us-west` and 3 on `commit-eu-central`.
+        assert_eq!(depots.len(), 5);
 
         let game = depots
             .iter()
@@ -233,12 +234,68 @@ mod tests {
         assert_eq!(game["depotType"], "stream");
         assert_eq!(game["map"], "//game/...");
         assert_eq!(game["streamDepth"], 2);
+        // Every depot carries the commit server it lives on.
+        assert_eq!(game["commitServer"], "commit-us-west");
         let spec = depots
             .iter()
             .find(|d| d["name"] == "//spec")
             .expect("spec depot");
         assert_eq!(spec["depotType"], "spec");
         assert!(spec["streamDepth"].is_null());
+        assert_eq!(spec["commitServer"], "commit-eu-central");
+    }
+
+    #[tokio::test]
+    async fn depots_endpoint_supports_commit_server_filter() {
+        let single = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/depots?commitServer=commit-eu-central")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(single.status(), StatusCode::OK);
+        let body = to_bytes(single.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let depots = json.as_array().unwrap();
+        let names: Vec<&str> = depots.iter().map(|d| d["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["//tools", "//spec", "//partner"]);
+        assert!(depots
+            .iter()
+            .all(|depot| depot["commitServer"] == "commit-eu-central"));
+
+        // Comma-separated ids combine several commit servers; the mock also
+        // accepts each server's `p4` name.
+        let multiple = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/depots?commitServer=p4-commit-01,commit-eu-central")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(multiple.status(), StatusCode::OK);
+        let body = to_bytes(multiple.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 5);
+
+        // An unknown commit server simply matches nothing.
+        let unknown = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/depots?commitServer=commit-nowhere")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::OK);
+        let body = to_bytes(unknown.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 0);
     }
 
     #[tokio::test]
@@ -255,7 +312,13 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
         let json: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json.as_array().unwrap().len(), 6);
+        // 5 streams in us-west and 2 in eu-central.
+        assert_eq!(json.as_array().unwrap().len(), 7);
+        assert!(json
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|stream| stream["commitServer"].is_string()));
 
         let filtered = test_app()
             .oneshot(
@@ -272,6 +335,56 @@ mod tests {
         let streams = json.as_array().unwrap();
         assert_eq!(streams.len(), 2);
         assert!(streams.iter().all(|s| s["depot"] == "engine"));
+    }
+
+    #[tokio::test]
+    async fn streams_endpoint_supports_commit_server_filter() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/streams?commitServer=commit-eu-central")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let streams = json.as_array().unwrap();
+        let names: Vec<&str> = streams
+            .iter()
+            .map(|stream| stream["stream"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["//tools/main", "//tools/integration"]);
+
+        // The depot and commit server filters combine: `//tools` lives only in
+        // eu-central, so asking for it on us-west yields nothing.
+        let combined = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/streams?depot=tools&commitServer=commit-us-west")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = to_bytes(combined.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 0);
+
+        let combined = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/streams?depot=tools&commitServer=commit-eu-central")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = to_bytes(combined.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -337,18 +450,23 @@ mod tests {
         let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
         let json: Value = serde_json::from_slice(&body).unwrap();
         let changes = json.as_array().unwrap();
-        // Default limit is 25; the mock dataset has 8 changelists.
-        assert_eq!(changes.len(), 8);
+        // Default limit is 25; the mock dataset has 10 changelists across both
+        // commit servers.
+        assert_eq!(changes.len(), 10);
 
         let newest = &changes[0];
-        assert_eq!(newest["change"], 48_231);
-        assert_eq!(newest["time"], 1_740_086_400);
-        assert_eq!(newest["user"], "alice");
-        assert_eq!(newest["client"], "alice_game_ws");
+        assert_eq!(newest["change"], 48_232);
+        assert_eq!(newest["time"], 1_740_172_800);
+        assert_eq!(newest["user"], "franz");
+        assert_eq!(newest["client"], "franz_tools_ws");
         assert_eq!(newest["status"], "submitted");
         assert_eq!(newest["changeType"], "public");
-        assert_eq!(newest["path"], "//game/main/...");
-        assert!(newest["description"].as_str().unwrap().contains('\n'));
+        assert_eq!(newest["path"], "//tools/integration/...");
+        // Merged cross-server ordering: the newest us-west changelist follows.
+        assert_eq!(changes[1]["change"], 48_231);
+        assert_eq!(changes[1]["commitServer"], "commit-us-west");
+        // Multiline descriptions survive the merge untouched.
+        assert!(changes[1]["description"].as_str().unwrap().contains('\n'));
 
         // Numbered pending changelists surface with real `status: pending`
         // plus a creation time and change type, matching `p4 -ztag changes -l`.
@@ -385,8 +503,8 @@ mod tests {
         assert_eq!(capped.status(), StatusCode::OK);
         let body = to_bytes(capped.into_body(), usize::MAX).await.unwrap();
         let json: Value = serde_json::from_slice(&body).unwrap();
-        // limit is capped at MAX_CHANGES_LIMIT (200); the mock has 8 entries.
-        assert_eq!(json.as_array().unwrap().len(), 8);
+        // limit is capped at MAX_CHANGES_LIMIT (200); the mock has 10 entries.
+        assert_eq!(json.as_array().unwrap().len(), 10);
     }
 
     #[tokio::test]
@@ -536,6 +654,245 @@ mod tests {
             let body_json: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body_json["error"]["code"], -32602, "depot {depot:?}");
             assert!(body_json["result"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn changes_endpoint_supports_commit_server_filter() {
+        let us_west = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/changes?commitServer=p4-commit-01")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(us_west.status(), StatusCode::OK);
+        let body = to_bytes(us_west.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let changes = json.as_array().unwrap();
+        // 6 changelists were submitted to the us-west commit server.
+        assert_eq!(changes.len(), 6);
+        assert!(changes
+            .iter()
+            .all(|change| change["commitServer"] == "commit-us-west"));
+        // Merged newest-first ordering still holds within one server.
+        assert_eq!(changes[0]["change"], 48_231);
+
+        // Several commit servers at once, combined with the depot filter.
+        let combined = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri(
+                        "/api/v1/changes?depot=tools&commitServer=commit-us-west,commit-eu-central",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = to_bytes(combined.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let changes = json.as_array().unwrap();
+        // //tools changelists exist only on the eu-central commit server.
+        assert_eq!(changes.len(), 2);
+        assert!(changes
+            .iter()
+            .all(|change| change["path"].as_str().unwrap().starts_with("//tools/")));
+
+        // A limit applies after the cross-server merge.
+        let limited = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/changes?limit=3&commitServer=commit-eu-central")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = to_bytes(limited.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let numbers: Vec<u64> = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|change| change["change"].as_u64().unwrap())
+            .collect();
+        assert_eq!(numbers, vec![48_232, 48_229, 48_226]);
+    }
+
+    #[tokio::test]
+    async fn mcp_list_tools_support_commit_server_filter() {
+        async fn call(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_list_depots", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let filtered = call(json!({ "commitServer": "commit-eu-central" })).await;
+        assert!(filtered["error"].is_null(), "{filtered:?}");
+        let text = filtered["result"]["content"][0]["text"].as_str().unwrap();
+        let depots: Value = serde_json::from_str(text).unwrap();
+        let names: Vec<&str> = depots
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|depot| depot["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["//tools", "//spec", "//partner"]);
+
+        // A comma-separated list of commit servers aggregates both.
+        let combined = call(json!({ "commitServer": " commit-us-west , p4-commit-02 " })).await;
+        let text = combined["result"]["content"][0]["text"].as_str().unwrap();
+        let depots: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(depots.as_array().unwrap().len(), 5);
+
+        let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
+        let text = unknown["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_list_tools_validate_commit_server_and_depot_arguments() {
+        for (tool, arguments) in [
+            ("p4_list_depots", json!({ "commitServer": 123 })),
+            ("p4_list_depots", json!({ "commitServer": ["commit-a"] })),
+            ("p4_list_depots", json!({ "commitServer": null })),
+            (
+                "p4_list_streams",
+                json!({ "depot": "game", "commitServer": true }),
+            ),
+            ("p4_list_changes", json!({ "limit": 5, "commitServer": 42 })),
+            (
+                "p4_list_changes",
+                json!({ "depot": "game", "commitServer": null }),
+            ),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": tool, "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            let body_json: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body_json["error"]["code"], -32602, "{tool} {arguments:?}");
+            assert!(body_json["result"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_stream_and_change_tools_forward_commit_server_filter() {
+        let streams_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_list_streams",
+                        "arguments": { "depot": "tools", "commitServer": "commit-eu-central" }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(streams_req).await.unwrap();
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
+        let streams: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(streams.as_array().unwrap().len(), 2);
+
+        let changes_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_list_changes",
+                        "arguments": { "limit": 2, "commitServer": "p4-commit-02" }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(changes_req).await.unwrap();
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
+        let changes: Value = serde_json::from_str(text).unwrap();
+        let numbers: Vec<u64> = changes
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|change| change["change"].as_u64().unwrap())
+            .collect();
+        assert_eq!(numbers, vec![48_232, 48_229]);
+        assert!(text.contains("franz"));
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_list_advertises_commit_server_filter() {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(req).await.unwrap();
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        let tools = body_json["result"]["tools"].as_array().unwrap();
+        for name in ["p4_list_depots", "p4_list_streams", "p4_list_changes"] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"));
+            assert!(
+                tool["inputSchema"]["properties"]["commitServer"].is_object(),
+                "{name} must advertise the commitServer filter"
+            );
         }
     }
 }

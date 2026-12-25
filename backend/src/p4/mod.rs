@@ -1,6 +1,8 @@
 pub mod cli;
 pub mod mock;
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -122,6 +124,11 @@ pub struct CommitServerGroup {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Depot {
+    /// Identifier of the commit server this depot lives on (`ServerID`).
+    ///
+    /// p4hub is multi-commit-server first: every Perforce entity carries the
+    /// originating commit server so list views can show and filter by it.
+    pub commit_server: String,
     pub name: String,
     /// Last modification time reported by `p4 -ztag depots` (`time`).
     pub time: Option<i64>,
@@ -139,6 +146,8 @@ pub struct Depot {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Stream {
+    /// Identifier of the commit server this stream lives on (`ServerID`).
+    pub commit_server: String,
     pub stream: String,
     /// Last update time reported by `p4 -ztag streams` (`update`).
     pub update: Option<i64>,
@@ -163,6 +172,9 @@ pub struct Stream {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Changelist {
+    /// Identifier of the commit server this changelist was submitted to
+    /// (`ServerID`).
+    pub commit_server: String,
     /// Changelist number reported by `p4 -ztag changes` (`change`).
     pub change: u64,
     /// Submit/create time reported by `p4 -ztag changes` (`time`); numbered
@@ -295,13 +307,88 @@ pub fn validate_depot_name(raw: &str) -> Result<String, P4Error> {
 pub trait P4Client: Send + Sync {
     fn provider_name(&self) -> &'static str;
     async fn get_topology(&self) -> Result<TopologySnapshot, P4Error>;
-    async fn list_depots(&self) -> Result<Vec<Depot>, P4Error>;
-    async fn list_streams(&self, depot: Option<&str>) -> Result<Vec<Stream>, P4Error>;
+    /// Lists depots across every configured commit server.
+    ///
+    /// `commit_servers` optionally limits the fan-out to the given commit
+    /// server identifiers; `None` queries every configured server.
+    async fn list_depots(&self, commit_servers: Option<&[String]>) -> Result<Vec<Depot>, P4Error>;
+    /// Lists streams across every configured commit server, optionally filtered
+    /// to one depot and/or a set of commit servers.
+    async fn list_streams(
+        &self,
+        depot: Option<&str>,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Stream>, P4Error>;
+    /// Lists recent changelists across every configured commit server, merged
+    /// newest-first, optionally filtered by depot and/or commit server.
     async fn list_changes(
         &self,
         limit: usize,
         depot: Option<&str>,
+        commit_servers: Option<&[String]>,
     ) -> Result<Vec<Changelist>, P4Error>;
+}
+
+/// Normalizes and de-duplicates an optional commit server filter.
+///
+/// Accepts a single identifier or several comma-separated identifiers (e.g.
+/// `commit-a, commit-b`), trims surrounding whitespace, drops empty entries,
+/// and preserves the caller's order while de-duplicating case-insensitively.
+/// Returns `None` when nothing usable remains, meaning "no filter".
+pub fn normalize_commit_server_filter(raw: Option<&str>) -> Option<Vec<String>> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let filters: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|filter| !filter.is_empty())
+        .filter(|filter| seen.insert(filter.to_ascii_lowercase()))
+        .map(String::from)
+        .collect();
+    if filters.is_empty() {
+        None
+    } else {
+        Some(filters)
+    }
+}
+
+/// True when no commit server filter is set, or when one of the requested
+/// identifiers matches any of the entity's accepted `commitServer`
+/// identifiers (case-insensitive).
+///
+/// Callers pass every identifier an entity may be addressed by (for example a
+/// commit server's `ServerID` *and* its `p4 -ztag info` server name), so the
+/// filter keeps working for either spelling.
+pub fn commit_server_matches(identifiers: &[&str], filters: Option<&[String]>) -> bool {
+    match filters {
+        None => true,
+        Some(filters) => filters.iter().any(|filter| {
+            let filter = filter.trim();
+            !filter.is_empty()
+                && identifiers
+                    .iter()
+                    .any(|identifier| identifier.eq_ignore_ascii_case(filter))
+        }),
+    }
+}
+
+/// Sorts merged changelists newest-first by submission time, breaking ties by
+/// changelist number.
+///
+/// Changelists from different commit servers are merged before this runs, so
+/// the sort is what makes a cross-server `p4 changes` view stable: newest
+/// first, and changelists without a reported `time` last.
+pub fn sort_changelists_newest_first(changes: &mut [Changelist]) {
+    changes.sort_by(|left, right| {
+        right
+            .time
+            .unwrap_or(i64::MIN)
+            .cmp(&left.time.unwrap_or(i64::MIN))
+            .then_with(|| right.change.cmp(&left.change))
+    });
 }
 
 pub fn summarize_servers(provider: &str, servers: Vec<ServerNode>) -> TopologySnapshot {
@@ -532,6 +619,98 @@ mod tests {
         let snapshot = summarize_servers("mock", servers);
         assert_eq!(snapshot.summary.commit_server_count, 2);
         assert_eq!(snapshot.groups.len(), 2);
+    }
+
+    #[test]
+    fn normalizes_commit_server_filter_lists() {
+        assert_eq!(normalize_commit_server_filter(None), None);
+        assert_eq!(normalize_commit_server_filter(Some("   ")), None);
+        assert_eq!(normalize_commit_server_filter(Some(", ,")), None);
+        assert_eq!(
+            normalize_commit_server_filter(Some("commit-a")),
+            Some(vec!["commit-a".to_string()])
+        );
+        // Comma-separated, whitespace-tolerant, order preserving, and
+        // case-insensitively de-duplicated.
+        assert_eq!(
+            normalize_commit_server_filter(Some(" commit-b , commit-a ,,commit-B ")),
+            Some(vec!["commit-b".to_string(), "commit-a".to_string(),])
+        );
+    }
+
+    #[test]
+    fn commit_server_filter_matches_identifiers_case_insensitively() {
+        let filters = normalize_commit_server_filter(Some("commit-eu-central"));
+        assert!(commit_server_matches(
+            &["commit-eu-central"],
+            filters.as_deref()
+        ));
+        assert!(commit_server_matches(
+            &["Commit-EU-Central", "p4-commit-02"],
+            filters.as_deref()
+        ));
+        assert!(!commit_server_matches(
+            &["commit-us-west"],
+            filters.as_deref()
+        ));
+
+        // Unset filters match every server; several identifiers can be requested.
+        assert!(commit_server_matches(&["commit-us-west"], None));
+        let multiple = normalize_commit_server_filter(Some("commit-us-west,p4-commit-02"));
+        assert!(commit_server_matches(
+            &["commit-us-west"],
+            multiple.as_deref()
+        ));
+        assert!(commit_server_matches(
+            &["commit-eu-central", "p4-commit-02"],
+            multiple.as_deref()
+        ));
+        assert!(!commit_server_matches(
+            &["commit-ap-south"],
+            multiple.as_deref()
+        ));
+    }
+
+    #[test]
+    fn sorts_merged_changelists_newest_first_with_stable_ties() {
+        let change = |server: &str, number: u64, time: Option<i64>| Changelist {
+            commit_server: server.to_string(),
+            change: number,
+            time,
+            user: "alice".into(),
+            client: "alice_ws".into(),
+            status: "submitted".into(),
+            change_type: None,
+            path: None,
+            description: String::new(),
+        };
+
+        // Two servers report overlapping numbers; merge order is arbitrary.
+        let mut changes = vec![
+            change("commit-b", 100, Some(1_740_000_000)),
+            change("commit-a", 200, Some(1_740_086_400)),
+            change("commit-b", 300, None),
+            change("commit-a", 150, Some(1_739_000_000)),
+            change("commit-b", 150, Some(1_740_086_400)),
+        ];
+        sort_changelists_newest_first(&mut changes);
+
+        let order: Vec<(u64, &str)> = changes
+            .iter()
+            .map(|change| (change.change, change.commit_server.as_str()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                // Same time: the higher changelist number wins.
+                (200, "commit-a"),
+                (150, "commit-b"),
+                (100, "commit-b"),
+                (150, "commit-a"),
+                // Changelists without a reported time sort last.
+                (300, "commit-b"),
+            ]
+        );
     }
 
     #[test]

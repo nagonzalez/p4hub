@@ -209,14 +209,20 @@ curl http://localhost:8080/api/v1/topology
 
 ## `GET /api/v1/depots`
 
-Lists all depots visible to the configured `P4Client`.
+Lists all depots across every configured commit server. Each depot is
+attributed to the commit server it lives on.
 
-**Query parameters:** none
+**Query parameters**
+
+| Parameter      | Type   | Required | Description                                                             |
+|----------------|--------|----------|-------------------------------------------------------------------------|
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
 
 **Example request**
 
 ```bash
 curl http://localhost:8080/api/v1/depots
+curl "http://localhost:8080/api/v1/depots?commitServer=commit-eu-central"
 ```
 
 **Example response** — `200 OK`
@@ -224,6 +230,7 @@ curl http://localhost:8080/api/v1/depots
 ```json
 [
   {
+    "commitServer": "commit-us-west",
     "name": "//game",
     "depotType": "stream",
     "map": "//game/...",
@@ -231,6 +238,7 @@ curl http://localhost:8080/api/v1/depots
     "streamDepth": 2
   },
   {
+    "commitServer": "commit-us-west",
     "name": "//engine",
     "depotType": "stream",
     "map": "//engine/...",
@@ -238,6 +246,7 @@ curl http://localhost:8080/api/v1/depots
     "streamDepth": 1
   },
   {
+    "commitServer": "commit-eu-central",
     "name": "//spec",
     "depotType": "spec",
     "map": "//spec/...",
@@ -251,6 +260,7 @@ curl http://localhost:8080/api/v1/depots
 
 | Field         | Type            | Description                                          |
 |---------------|-----------------|------------------------------------------------------|
+| `commitServer`| string          | Identifier of the commit server this depot lives on. |
 | `name`        | string          | Depot name (e.g. `"//game"`).                        |
 | `depotType`   | string          | Depot type, e.g. `"stream"`, `"spec"`, `"local"`, `"union"`. |
 | `map`         | string          | Depot mapping.                                       |
@@ -261,18 +271,21 @@ curl http://localhost:8080/api/v1/depots
 
 ## `GET /api/v1/streams`
 
-Lists streams, optionally filtered by depot.
+Lists streams across every configured commit server, optionally filtered by
+depot and/or commit server.
 
 **Query parameters**
 
-| Parameter | Type   | Required | Description                                                                 |
-|-----------|--------|----------|-----------------------------------------------------------------------------|
-| `depot`   | string | no       | Depot filter. Accepts `game`, `//game`, or `//game/`; all forms are normalized to the bare depot name (`game`). Omit to list all streams. |
+| Parameter      | Type   | Required | Description                                                                 |
+|----------------|--------|----------|-----------------------------------------------------------------------------|
+| `depot`        | string | no       | Depot filter. Accepts `game`, `//game`, or `//game/`; all forms are normalized to the bare depot name (`game`). Omit to list all streams. |
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
 
 **Example request** — all streams
 
 ```bash
 curl http://localhost:8080/api/v1/streams
+curl "http://localhost:8080/api/v1/streams?depot=game&commitServer=commit-us-west"
 ```
 
 **Example request** — filtered to the `game` depot
@@ -286,6 +299,7 @@ curl "http://localhost:8080/api/v1/streams?depot=game"
 ```json
 [
   {
+    "commitServer": "commit-us-west",
     "stream": "//game/main",
     "name": "main",
     "depot": "game",
@@ -295,6 +309,7 @@ curl "http://localhost:8080/api/v1/streams?depot=game"
     "description": "Mainline game stream; always shippable."
   },
   {
+    "commitServer": "commit-us-west",
     "stream": "//game/dev",
     "name": "dev",
     "depot": "game",
@@ -304,6 +319,7 @@ curl "http://localhost:8080/api/v1/streams?depot=game"
     "description": "Integration stream for day-to-day game development."
   },
   {
+    "commitServer": "commit-us-west",
     "stream": "//game/rel/r2025.2",
     "name": "rel/r2025.2",
     "depot": "game",
@@ -319,6 +335,7 @@ curl "http://localhost:8080/api/v1/streams?depot=game"
 
 | Field         | Type            | Description                                              |
 |---------------|-----------------|----------------------------------------------------------|
+| `commitServer`| string          | Identifier of the commit server this stream lives on.    |
 | `stream`      | string          | Full stream spec path (e.g. `"//game/dev"`).              |
 | `name`        | string          | Stream name relative to the depot.                        |
 | `depot`       | string          | Bare depot name (e.g. `"game"`).                          |
@@ -327,21 +344,26 @@ curl "http://localhost:8080/api/v1/streams?depot=game"
 | `owner`       | string          | Stream owner user or group.                               |
 | `description` | string          | Stream description (may be empty).                        |
 
-An unknown `depot` filter returns an empty array (`200 OK`, `[]`), not an error.
+An unknown `depot` or `commitServer` filter returns an empty array (`200 OK`,
+`[]`), not an error.
 
 ---
 
 ## `GET /api/v1/changes`
 
-Lists recent submitted and pending changelists (backed by `p4 -ztag changes -l`),
-optionally limited and filtered by depot.
+Lists recent submitted and pending changelists (backed by `p4 -ztag changes -l`)
+across every configured commit server, optionally limited and filtered by depot
+and/or commit server. Changelist numbers are independent per commit server, so
+the merged result is always sorted newest-first (by time, then by change
+number) and only then truncated to `limit`.
 
 **Query parameters**
 
-| Parameter | Type   | Required | Description                                                              |
-|-----------|--------|----------|--------------------------------------------------------------------------|
-| `limit`   | int    | no       | Maximum changelists to return. Default `25`, capped at `200`. `limit=0` returns `400 Bad Request`. |
-| `depot`   | string | no       | Depot filter. Accepts `game`, `//game`, or `//game/`; limits results to changelists in that depot. Omit to list all. |
+| Parameter      | Type   | Required | Description                                                              |
+|----------------|--------|----------|--------------------------------------------------------------------------|
+| `limit`        | int    | no       | Maximum changelists to return. Default `25`, capped at `200`. `limit=0` returns `400 Bad Request`. |
+| `depot`        | string | no       | Depot filter. Accepts `game`, `//game`, or `//game/`; limits results to changelists in that depot. Omit to list all. |
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
 
 Invalid input returns `400 Bad Request`: `limit=0` (or a non-integer limit), and a `depot` filter containing path/revision/wildcard specifiers (including `.` and `..`).
 
@@ -350,6 +372,7 @@ Invalid input returns `400 Bad Request`: `limit=0` (or a non-integer limit), and
 ```bash
 curl "http://localhost:8080/api/v1/changes?limit=10"
 curl "http://localhost:8080/api/v1/changes?depot=game"
+curl "http://localhost:8080/api/v1/changes?commitServer=commit-eu-central"
 ```
 
 **Example response** — `200 OK`
@@ -357,6 +380,7 @@ curl "http://localhost:8080/api/v1/changes?depot=game"
 ```json
 [
   {
+    "commitServer": "commit-us-west",
     "change": 48231,
     "time": 1740086400,
     "user": "alice",
@@ -367,6 +391,7 @@ curl "http://localhost:8080/api/v1/changes?depot=game"
     "description": "Added coastal biome terrain tiles and LOD definitions.\n\nReviewed-by: QA."
   },
   {
+    "commitServer": "commit-us-west",
     "change": 48228,
     "time": 1739900000,
     "user": "alice",
@@ -383,6 +408,7 @@ curl "http://localhost:8080/api/v1/changes?depot=game"
 
 | Field         | Type            | Description                                                        |
 |---------------|-----------------|--------------------------------------------------------------------|
+| `commitServer`| string          | Identifier of the commit server the changelist was submitted to.    |
 | `change`      | integer         | Changelist number.                                                 |
 | `time`        | integer \| null | Create time (unix epoch seconds); numbered pending changelists report their creation time, `null` only when `p4` omits the field. |
 | `user`        | string          | Author user.                                                       |
@@ -400,6 +426,6 @@ curl "http://localhost:8080/api/v1/changes?depot=game"
 |--------|----------------------|----------------------------------------------|
 | GET    | `/api/v1/health`     | Service health, version, and active provider. |
 | GET    | `/api/v1/topology`   | Server topology snapshot with summary and commit-server groups. |
-| GET    | `/api/v1/depots`     | All depots.                                  |
-| GET    | `/api/v1/streams`    | Streams, optionally filtered by `?depot=`.   |
-| GET    | `/api/v1/changes`    | Recent changelists, with `?limit=` and `?depot=` filters. |
+| GET    | `/api/v1/depots`     | Depots across all commit servers, with `?commitServer=` filter. |
+| GET    | `/api/v1/streams`    | Streams, with `?depot=` and `?commitServer=` filters. |
+| GET    | `/api/v1/changes`    | Recent changelists, with `?limit=`, `?depot=`, and `?commitServer=` filters. |

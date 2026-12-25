@@ -7,7 +7,9 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::p4::{Changelist, Depot, P4Client, P4Error, Stream, TopologySnapshot};
+use crate::p4::{
+    normalize_commit_server_filter, Changelist, Depot, P4Client, P4Error, Stream, TopologySnapshot,
+};
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
 pub const DEFAULT_CHANGES_LIMIT: usize = 25;
@@ -47,17 +49,31 @@ pub async fn topology(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct CommitServerQuery {
+    /// Optional commit server filter, e.g. `?commitServer=commit-a` or the
+    /// comma-separated `?commitServer=commit-a,commit-b`.
+    #[serde(rename = "commitServer")]
+    pub commit_server: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct StreamQuery {
     /// Optional depot filter, e.g. `?depot=game` or `?depot=//game`.
     pub depot: Option<String>,
+    /// Optional commit server filter, e.g. `?commitServer=commit-a` or the
+    /// comma-separated `?commitServer=commit-a,commit-b`.
+    #[serde(rename = "commitServer")]
+    pub commit_server: Option<String>,
 }
 
 pub async fn depots(
     State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
 ) -> Result<Json<Vec<Depot>>, (StatusCode, String)> {
+    let commit_servers = normalize_commit_server_filter(query.commit_server.as_deref());
     state
         .p4
-        .list_depots()
+        .list_depots(commit_servers.as_deref())
         .await
         .map(Json)
         .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))
@@ -67,9 +83,10 @@ pub async fn streams(
     State(state): State<AppState>,
     Query(query): Query<StreamQuery>,
 ) -> Result<Json<Vec<Stream>>, (StatusCode, String)> {
+    let commit_servers = normalize_commit_server_filter(query.commit_server.as_deref());
     state
         .p4
-        .list_streams(query.depot.as_deref())
+        .list_streams(query.depot.as_deref(), commit_servers.as_deref())
         .await
         .map(Json)
         .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))
@@ -81,6 +98,10 @@ pub struct ChangesQuery {
     pub limit: Option<usize>,
     /// Optional depot filter, e.g. `?depot=game` or `?depot=//game`.
     pub depot: Option<String>,
+    /// Optional commit server filter, e.g. `?commitServer=commit-a` or the
+    /// comma-separated `?commitServer=commit-a,commit-b`.
+    #[serde(rename = "commitServer")]
+    pub commit_server: Option<String>,
 }
 
 pub async fn changes(
@@ -101,7 +122,11 @@ pub async fn changes(
     };
     state
         .p4
-        .list_changes(limit, query.depot.as_deref())
+        .list_changes(
+            limit,
+            query.depot.as_deref(),
+            normalize_commit_server_filter(query.commit_server.as_deref()).as_deref(),
+        )
         .await
         .map(Json)
         .map_err(|err| match err {
