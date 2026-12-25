@@ -470,9 +470,11 @@ export default function App() {
       <header className="border-b border-slate-800/80 bg-slate-900/50 backdrop-blur">
         <div className="mx-auto max-w-7xl px-6 pt-4">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-500/20 text-indigo-400 ring-1 ring-indigo-500/30">
-              <Database className="h-5 w-5" />
-            </div>
+            <img
+              src="/logo.svg"
+              alt="p4hub logo"
+              className="h-9 w-9 rounded-[14%] shadow-[0_0_16px_rgba(99,102,241,0.35)] ring-1 ring-indigo-500/30"
+            />
             <div>
               <h1 className="text-lg font-bold tracking-tight">p4hub</h1>
               <p className="text-xs text-slate-400">Perforce Topology & Health Control Plane</p>
