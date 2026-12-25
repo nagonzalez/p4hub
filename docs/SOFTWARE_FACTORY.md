@@ -155,7 +155,7 @@ An autonomous coding agent triggered by GitHub Issues is a high-value target for
 | **Architect, Planner & Reviewer** | Antigravity (App / `agy` CLI) | **Gemini Neon** | System design, decomposing epics into small issues, hard debugging, PR reviews (automated for factory PRs via the [isolated PR review loop](#isolated-gemini-neon-xhigh-pr-review-loop)) |
 | **Default Execution Workers** (max 2 parallel) | `pi` + `varlock run` | **Basalt `qwen4`** | Well-scoped features, tests, refactors, docs, and test-fix retry loops |
 | **Escalation** | Antigravity (`agy` CLI / App) | **Gemini Neon** | Issues labeled `tier:cloud`, or local workers that fail verification after max retries — wired via the `FACTORY_ESCALATE_CMD` hook (see below) |
-| **Optional Burst** | Antigravity (`agy` CLI / App) | **Gemini Helium** | Issues labeled `burst-ok` when both Basalt slots (`2/2`) are busy and Google AI Pro quota has headroom |
+| **Optional Burst** | Antigravity (`agy` CLI / App) | **Gemini Helium** | Issues labeled `burst-ok` when both Basalt slots (`2/2`) are busy and Google AI Pro quota has headroom — and **automatically in burst-only mode whenever Basalt is offline** (see below) |
 
 ---
 
@@ -174,6 +174,29 @@ Behavior:
 3. **Same gate after escalation:** whatever the escalation command produces in the worktree must still pass the full verification gate before a PR is opened; failures fall back to the `needs-human` path.
 
 Example: `FACTORY_ESCALATE_CMD='agy --prompt-file "$FACTORY_PROMPT_FILE" --worktree "$FACTORY_WORKTREE"'`.
+
+---
+
+## Automatic Basalt-Offline Burst-Only Failover
+
+The orchestrator is resilient to local Basalt downtime. On every factory tick, `main()` probes the local inference server before dispatching ready issues:
+
+- **Health probe:** `check_basalt_available()` in `scripts/factory.py` issues an HTTP `GET` to `{BASALT_OPENAI_BASE_URL.rstrip('/')}/models` using Python stdlib `urllib.request`, with an `Authorization: Bearer <BASALT_API_KEY>` header (when the key is set) and a short timeout controlled by `FACTORY_BASALT_HEALTH_TIMEOUT` (default `5` seconds). HTTP 200 means healthy; connection errors, DNS failures, timeouts, and non-200 statuses are all treated as "Basalt unavailable" with a human-readable reason.
+- **Basalt healthy:** normal Basalt-first routing — up to `BASALT_MAX_CONCURRENCY` local `pi` (`qwen4`) slots, plus up to `FACTORY_BURST_CONCURRENCY` overflow issues burst to Gemini Helium when quota is available.
+- **Basalt unavailable:** the orchestrator logs a clear timestamped line (`Basalt unavailable (...); entering burst-only mode.`), sets effective local capacity to `0`, and treats every queued ready issue as overflow for that tick. If `check_gemini_quota_available()` passes (quota above the floor, not in cooldown), up to `FACTORY_BURST_CONCURRENCY` issues are dispatched directly to Gemini burst (`worker_mode = "gemini_burst"`). If quota is below the floor or in cooldown, issues stay `ready` and the factory waits cleanly until either Basalt recovers or Gemini quota replenishes.
+- **Automatic recovery:** as soon as a later tick gets HTTP 200 from `{BASALT_OPENAI_BASE_URL}/models`, the orchestrator returns to normal Basalt-first routing with no manual intervention.
+- **PR fixes follow the same rule:** when a PR needs a fix commit (CI auto-recovery in `recover_failed_prs()` or review-fix commits in `apply_review_fixes()`) and Basalt is unavailable, the fix falls back to `run_gemini_burst()` when Gemini bursting is enabled (`FACTORY_BURST_ENABLED` true and `FACTORY_BURST_CONCURRENCY > 0`) and Gemini quota is available; otherwise the fix is skipped cleanly (without burning recovery attempts or re-running the reviewer) until Basalt or quota is available. A skipped review fix persists its verdict as `pending_fix_verdict` in the PR review state, so a later tick retries only the fix worker — never a duplicate Gemini Neon review of the same head SHA.
+
+### Failover Environment Variables
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `FACTORY_BASALT_HEALTH_TIMEOUT` | `"5"` | Seconds to wait for the `{BASALT_OPENAI_BASE_URL}/models` health probe before declaring Basalt offline. |
+| `FACTORY_BURST_ENABLED` | `"true"` | Set `"false"`/`"0"` to disable Gemini bursting entirely (burst-only mode then waits for Basalt instead of falling back). |
+| `FACTORY_BURST_CONCURRENCY` | `"2"` | Max issues dispatched per tick to Gemini burst (both in overflow and burst-only mode). |
+| `FACTORY_GEMINI_MIN_QUOTA_PCT` | `"10"` | Safety floor: burst-only mode pauses when remaining Gemini quota drops to or below this percentage. |
+
+Related quota/cooldown settings reused by the failover path: `FACTORY_GEMINI_COOLDOWN_SECONDS`, `FACTORY_GEMINI_COOLDOWN_FILE`, `FACTORY_AGY_BIN`, `FACTORY_BURST_MODEL`.
 
 ---
 
