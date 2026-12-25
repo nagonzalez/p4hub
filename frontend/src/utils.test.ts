@@ -58,6 +58,7 @@ describe('formatters', () => {
 
 describe('streamKind', () => {
   const stream = (path: string): Stream => ({
+    commitServer: 'commit-us-west',
     stream: path,
     update: null,
     access: null,
@@ -89,6 +90,7 @@ describe('streamKind', () => {
 
 describe('changeMatchesQuery', () => {
   const change = (overrides: Partial<Changelist> = {}): Changelist => ({
+    commitServer: 'commit-us-west',
     change: 48_231,
     time: 1_740_086_400,
     user: 'alice',

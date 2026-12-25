@@ -1,9 +1,37 @@
 use async_trait::async_trait;
 
 use super::{
-    normalize_depot_filter, summarize_servers, validate_depot_name, Changelist, Depot,
-    HealthStatus, P4Client, P4Error, ServerNode, ServerRole, Stream, TopologySnapshot,
+    normalize_depot_filter, sort_changelists_newest_first, summarize_servers, validate_depot_name,
+    Changelist, Depot, HealthStatus, P4Client, P4Error, ServerNode, ServerRole, Stream,
+    TopologySnapshot,
 };
+
+/// Mock commit server identities as `(topology server ID, p4 server name)`.
+///
+/// Every mock entity is attributed to one of these commit servers, and a
+/// `commitServer` filter accepts either spelling.
+const MOCK_COMMIT_SERVERS: [(&str, &str); 2] = [
+    ("commit-us-west", "p4-commit-01"),
+    ("commit-eu-central", "p4-commit-02"),
+];
+
+const COMMIT_US_WEST: &str = "commit-us-west";
+const COMMIT_EU_CENTRAL: &str = "commit-eu-central";
+
+/// True when `entity_server` (a mock commit server `ServerID`) answers to any
+/// requested identifier, which may be spelled as its `ServerID`
+/// (`commit-eu-central`) or its `p4` server name (`p4-commit-02`).
+fn mock_commit_server_matches(entity_server: &str, filters: Option<&[String]>) -> bool {
+    let Some(filters) = filters else {
+        return true;
+    };
+    filters.iter().any(|filter| {
+        MOCK_COMMIT_SERVERS.iter().any(|(id, name)| {
+            entity_server == *id
+                && (filter.eq_ignore_ascii_case(id) || filter.eq_ignore_ascii_case(name))
+        })
+    })
+}
 
 /// Realistic multi-site enterprise Helix Core mock dataset with multiple commit
 /// environments for local dev and CI.
@@ -13,6 +41,7 @@ pub struct MockP4Client;
 fn mock_depots() -> Vec<Depot> {
     vec![
         Depot {
+            commit_server: COMMIT_US_WEST.into(),
             name: "//game".into(),
             time: Some(1_740_000_000),
             depot_type: "stream".into(),
@@ -23,6 +52,7 @@ fn mock_depots() -> Vec<Depot> {
             spec_map: None,
         },
         Depot {
+            commit_server: COMMIT_US_WEST.into(),
             name: "//engine".into(),
             time: Some(1_736_480_000),
             depot_type: "stream".into(),
@@ -33,6 +63,7 @@ fn mock_depots() -> Vec<Depot> {
             spec_map: None,
         },
         Depot {
+            commit_server: COMMIT_EU_CENTRAL.into(),
             name: "//tools".into(),
             time: Some(1_733_888_000),
             depot_type: "stream".into(),
@@ -43,6 +74,7 @@ fn mock_depots() -> Vec<Depot> {
             spec_map: None,
         },
         Depot {
+            commit_server: COMMIT_EU_CENTRAL.into(),
             name: "//spec".into(),
             time: Some(1_730_000_000),
             depot_type: "spec".into(),
@@ -52,12 +84,24 @@ fn mock_depots() -> Vec<Depot> {
             stream_depth: None,
             spec_map: Some("//spec/forms/...".into()),
         },
+        Depot {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            name: "//partner".into(),
+            time: Some(1_728_777_600),
+            depot_type: "remote".into(),
+            extra: Some("partner.example.com:1666".into()),
+            map: "//partner/...".into(),
+            description: "Remote depot mirroring EU partner art drops.".into(),
+            stream_depth: None,
+            spec_map: None,
+        },
     ]
 }
 
 fn mock_streams() -> Vec<Stream> {
     vec![
         Stream {
+            commit_server: COMMIT_US_WEST.into(),
             stream: "//game/main".into(),
             update: Some(1_740_000_000),
             access: Some(1_740_086_400),
@@ -75,6 +119,7 @@ fn mock_streams() -> Vec<Stream> {
             parent_view: None,
         },
         Stream {
+            commit_server: COMMIT_US_WEST.into(),
             stream: "//game/dev".into(),
             update: Some(1_739_913_600),
             access: Some(1_740_086_400),
@@ -92,6 +137,7 @@ fn mock_streams() -> Vec<Stream> {
             parent_view: Some("inherit".into()),
         },
         Stream {
+            commit_server: COMMIT_US_WEST.into(),
             stream: "//game/rel/r2025.2".into(),
             update: Some(1_737_168_000),
             access: Some(1_739_827_200),
@@ -109,6 +155,7 @@ fn mock_streams() -> Vec<Stream> {
             parent_view: Some("inherit".into()),
         },
         Stream {
+            commit_server: COMMIT_US_WEST.into(),
             stream: "//engine/main".into(),
             update: Some(1_736_480_000),
             access: Some(1_740_000_000),
@@ -126,6 +173,7 @@ fn mock_streams() -> Vec<Stream> {
             parent_view: None,
         },
         Stream {
+            commit_server: COMMIT_US_WEST.into(),
             stream: "//engine/dev".into(),
             update: Some(1_736_393_600),
             access: Some(1_739_913_600),
@@ -143,6 +191,7 @@ fn mock_streams() -> Vec<Stream> {
             parent_view: Some("inherit".into()),
         },
         Stream {
+            commit_server: COMMIT_EU_CENTRAL.into(),
             stream: "//tools/main".into(),
             update: Some(1_733_888_000),
             access: Some(1_739_827_200),
@@ -159,16 +208,49 @@ fn mock_streams() -> Vec<Stream> {
             base_parent: None,
             parent_view: None,
         },
+        Stream {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            stream: "//tools/integration".into(),
+            update: Some(1_740_172_800),
+            access: Some(1_740_259_200),
+            owner: "eu-devops".into(),
+            name: "integration".into(),
+            depot: "tools".into(),
+            parent: Some("//tools/main".into()),
+            stream_type: "development".into(),
+            description: "EU pipeline integration stream for regional releases.".into(),
+            options: Some("allsubmit unlocked toparent fromparent mergedown".into()),
+            firmer_than_parent: Some("false".into()),
+            change_flows_to_parent: Some(true),
+            change_flows_from_parent: Some(true),
+            base_parent: Some("//tools/main".into()),
+            parent_view: Some("inherit".into()),
+        },
     ]
 }
 
-/// Recent changelists (newest first) mixing submitted and pending changes
-/// across every mock depot, mirroring `p4 -ztag changes -l` field semantics:
+/// Recent changelists mixing submitted and pending changes across both mock
+/// commit servers and every mock depot, mirroring `p4 -ztag changes -l` field
+/// semantics. Each changelist carries the `ServerID` of the commit server it
+/// was submitted to; [`list_changes`](MockP4Client::list_changes) merges the
+/// per-server views newest-first.
 /// numbered pending changelists report `status pending` with a creation `time`
 /// and `changeType` (real `p4 changes` never reports `status new`).
 fn mock_changes() -> Vec<Changelist> {
     vec![
         Changelist {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            change: 48_232,
+            time: Some(1_740_172_800),
+            user: "franz".into(),
+            client: "franz_tools_ws".into(),
+            status: "submitted".into(),
+            change_type: Some("public".into()),
+            path: Some("//tools/integration/...".into()),
+            description: "Promoted regional pipeline images to the EU integration stream.".into(),
+        },
+        Changelist {
+            commit_server: COMMIT_US_WEST.into(),
             change: 48_231,
             time: Some(1_740_086_400),
             user: "alice".into(),
@@ -180,6 +262,7 @@ fn mock_changes() -> Vec<Changelist> {
                 "Added coastal biome terrain tiles and LOD definitions.\n\nReviewed-by: QA.".into(),
         },
         Changelist {
+            commit_server: COMMIT_US_WEST.into(),
             change: 48_230,
             time: Some(1_740_000_000),
             user: "bob".into(),
@@ -190,6 +273,7 @@ fn mock_changes() -> Vec<Changelist> {
             description: "Fixed platform crash on renderer shutdown.".into(),
         },
         Changelist {
+            commit_server: COMMIT_EU_CENTRAL.into(),
             change: 48_229,
             time: Some(1_739_913_600),
             user: "carol".into(),
@@ -200,6 +284,7 @@ fn mock_changes() -> Vec<Changelist> {
             description: "Bumped CI image to node:22-slim and pinned pnpm.".into(),
         },
         Changelist {
+            commit_server: COMMIT_US_WEST.into(),
             change: 48_228,
             time: Some(1_739_900_000),
             user: "alice".into(),
@@ -210,6 +295,7 @@ fn mock_changes() -> Vec<Changelist> {
             description: "WIP: streaming landscape grass culling.".into(),
         },
         Changelist {
+            commit_server: COMMIT_US_WEST.into(),
             change: 48_227,
             time: Some(1_739_827_200),
             user: "dave".into(),
@@ -220,6 +306,7 @@ fn mock_changes() -> Vec<Changelist> {
             description: "Security patch: hardened asset decryption key handling.".into(),
         },
         Changelist {
+            commit_server: COMMIT_EU_CENTRAL.into(),
             change: 48_226,
             time: Some(1_739_740_800),
             user: "carol".into(),
@@ -230,6 +317,7 @@ fn mock_changes() -> Vec<Changelist> {
             description: "Added shared forms for the Q3 content review pipeline.".into(),
         },
         Changelist {
+            commit_server: COMMIT_US_WEST.into(),
             change: 48_225,
             time: Some(1_739_800_000),
             user: "bob".into(),
@@ -240,6 +328,7 @@ fn mock_changes() -> Vec<Changelist> {
             description: "Spike: multithreaded texture decompression.".into(),
         },
         Changelist {
+            commit_server: COMMIT_US_WEST.into(),
             change: 48_224,
             time: Some(1_739_654_400),
             user: "erin".into(),
@@ -248,6 +337,17 @@ fn mock_changes() -> Vec<Changelist> {
             change_type: Some("public".into()),
             path: Some("//game/main/...".into()),
             description: "Integrated r2025.2 release branch fixes into mainline.".into(),
+        },
+        Changelist {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            change: 48_223,
+            time: Some(1_739_568_000),
+            user: "lena".into(),
+            client: "lena_spec_ws".into(),
+            status: "submitted".into(),
+            change_type: Some("public".into()),
+            path: Some("//spec/...".into()),
+            description: "Regionalized spec forms for the EU content review workflow.".into(),
         },
     ]
 }
@@ -258,14 +358,22 @@ impl P4Client for MockP4Client {
         "mock"
     }
 
-    async fn list_depots(&self) -> Result<Vec<Depot>, P4Error> {
-        Ok(mock_depots())
+    async fn list_depots(&self, commit_servers: Option<&[String]>) -> Result<Vec<Depot>, P4Error> {
+        Ok(mock_depots()
+            .into_iter()
+            .filter(|depot| mock_commit_server_matches(&depot.commit_server, commit_servers))
+            .collect())
     }
 
-    async fn list_streams(&self, depot: Option<&str>) -> Result<Vec<Stream>, P4Error> {
+    async fn list_streams(
+        &self,
+        depot: Option<&str>,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Stream>, P4Error> {
         let filter = depot.map(normalize_depot_filter);
         Ok(mock_streams()
             .into_iter()
+            .filter(|stream| mock_commit_server_matches(&stream.commit_server, commit_servers))
             .filter(|stream| match &filter {
                 Some(depot) => stream.depot == *depot,
                 None => true,
@@ -277,6 +385,7 @@ impl P4Client for MockP4Client {
         &self,
         limit: usize,
         depot: Option<&str>,
+        commit_servers: Option<&[String]>,
     ) -> Result<Vec<Changelist>, P4Error> {
         if limit == 0 {
             return Err(P4Error::InvalidInput(
@@ -287,8 +396,9 @@ impl P4Client for MockP4Client {
             Some(raw) => validate_depot_name(raw)?,
             None => String::new(),
         };
-        Ok(mock_changes()
+        let mut changes: Vec<Changelist> = mock_changes()
             .into_iter()
+            .filter(|change| mock_commit_server_matches(&change.commit_server, commit_servers))
             .filter(|change| {
                 if filter.is_empty() {
                     return true;
@@ -298,8 +408,12 @@ impl P4Client for MockP4Client {
                     .as_deref()
                     .is_some_and(|path| path.starts_with(&format!("//{filter}/")))
             })
-            .take(limit)
-            .collect())
+            .collect();
+        // Mirror the CLI provider: changelists from every commit server are
+        // merged newest-first before the limit is applied.
+        sort_changelists_newest_first(&mut changes);
+        changes.truncate(limit);
+        Ok(changes)
     }
 
     async fn get_topology(&self) -> Result<TopologySnapshot, P4Error> {
@@ -483,5 +597,112 @@ impl P4Client for MockP4Client {
         ];
 
         Ok(summarize_servers(self.provider_name(), servers))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::p4::normalize_commit_server_filter;
+
+    fn filters(raw: Option<&str>) -> Option<Vec<String>> {
+        normalize_commit_server_filter(raw)
+    }
+
+    /// Every mock depot, stream, and changelist is attributed to one of the two
+    /// mock commit servers, and the two servers carry distinct data.
+    #[tokio::test]
+    async fn mock_entities_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client;
+        let depots = client.list_depots(None).await.expect("depots");
+        assert_eq!(depots.len(), 5);
+        let us_west: Vec<&str> = depots
+            .iter()
+            .filter(|depot| depot.commit_server == COMMIT_US_WEST)
+            .map(|depot| depot.name.as_str())
+            .collect();
+        assert_eq!(us_west, vec!["//game", "//engine"]);
+
+        let streams = client.list_streams(None, None).await.expect("streams");
+        assert_eq!(streams.len(), 7);
+        let eu_streams: Vec<&str> = streams
+            .iter()
+            .filter(|stream| stream.commit_server == COMMIT_EU_CENTRAL)
+            .map(|stream| stream.stream.as_str())
+            .collect();
+        assert_eq!(eu_streams, vec!["//tools/main", "//tools/integration"]);
+
+        let changes = client.list_changes(100, None, None).await.expect("changes");
+        assert_eq!(changes.len(), 10);
+        for change in &changes {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == change.commit_server),
+                "unattributed changelist {}: {}",
+                change.change,
+                change.commit_server
+            );
+        }
+    }
+
+    /// `commitServer` filters accept either the server `ServerID` or its `p4`
+    /// server name, several at once, and combine with the depot filter.
+    #[tokio::test]
+    async fn commit_server_filters_narrow_mock_lists() {
+        let client = MockP4Client;
+
+        let depots = client
+            .list_depots(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("depots");
+        let names: Vec<&str> = depots.iter().map(|depot| depot.name.as_str()).collect();
+        assert_eq!(names, vec!["//tools", "//spec", "//partner"]);
+        assert!(depots
+            .iter()
+            .all(|depot| depot.commit_server == COMMIT_EU_CENTRAL));
+
+        // An empty filter list means "no filter"; an unknown server matches none.
+        assert_eq!(client.list_depots(None).await.unwrap().len(), 5);
+        assert_eq!(client.list_depots(Some(&[])).await.unwrap().len(), 0);
+        assert!(client
+            .list_depots(filters(Some("commit-ap-south")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+
+        let streams = client
+            .list_streams(Some("//tools"), filters(Some("commit-us-west")).as_deref())
+            .await
+            .expect("depot + commit server");
+        assert!(streams.is_empty(), "the tools depot lives in EU only");
+
+        let streams = client
+            .list_streams(
+                None,
+                filters(Some("commit-us-west,commit-eu-central")).as_deref(),
+            )
+            .await
+            .expect("both commit servers");
+        assert_eq!(streams.len(), 7);
+    }
+
+    /// Changelists merge newest-first across commit servers before `limit` is
+    /// applied, so a small limit still returns the globally newest changes.
+    #[tokio::test]
+    async fn changes_merge_newest_first_across_commit_servers() {
+        let client = MockP4Client;
+        let changes = client.list_changes(2, None, None).await.expect("changes");
+        let numbers: Vec<u64> = changes.iter().map(|change| change.change).collect();
+        // 48232 (EU) and 48231 (US west) are the two newest across servers.
+        assert_eq!(numbers, vec![48_232, 48_231]);
+
+        let limited = client
+            .list_changes(1, None, filters(Some("p4-commit-01")).as_deref())
+            .await
+            .expect("commit server filter");
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].change, 48_231);
+        assert_eq!(limited[0].commit_server, COMMIT_US_WEST);
     }
 }

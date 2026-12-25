@@ -75,28 +75,45 @@ Return the Perforce commit/edge/replica topology snapshot with replication lag, 
   - `groups` — one entry per commit server, each with the `commitServer` node, its `members` (edge/forwarding/build replicas), and `memberCount`.
   - Each `ServerNode` includes `id`, `name`, `role` (`commit-server` | `edge-server` | `forwarding-replica` | `build-replica`), `region`, `address`, `version`, `status` (`healthy` | `degraded` | `offline`), `parentId`, `replicationLagMs`, `activeUsers`, `activeCommands`, `uptimeSeconds`, `cpuPercent`, and `memoryPercent`.
 
+The three list tools (`p4_list_depots`, `p4_list_streams`, `p4_list_changes`)
+query **every configured commit server** and attribute each returned entity to
+the commit server it came from via `commitServer`. Each tool also accepts an
+optional `commitServer` argument (one `ServerID` or several comma-separated) to
+narrow the fan-out to specific commit servers.
+
 ### `p4_list_depots`
 
-List all Perforce depots with their type, mapping, description, and stream depth.
+List Perforce depots across every configured commit server, with their commit
+server, type, mapping, description, and stream depth.
 
-- **Input schema:** no properties (`additionalProperties: false`)
-- **Output:** JSON array of depots, each with `name` (e.g. `//game`), `depotType`, `map`, `description`, and `streamDepth` (stream-type depots only; `null` otherwise).
+- **Input schema:**
+
+  | Argument | Type | Required | Description |
+  | --- | --- | --- | --- |
+  | `commitServer` | string | no | Optional commit server identifier(s) (e.g. `"commit-eu-central"` or `"commit-us-west,commit-eu-central"`) to limit depots to those commit servers. |
+
+- **Output:** JSON array of depots, each with `commitServer`, `name` (e.g. `//game`), `depotType`, `map`, `description`, and `streamDepth` (stream-type depots only; `null` otherwise).
 
 ### `p4_list_streams`
 
-List Perforce streams, optionally filtered to a single depot.
+List Perforce streams across every configured commit server, optionally filtered
+to a single depot and/or commit server(s).
 
 - **Input schema:**
 
   | Argument | Type | Required | Description |
   | --- | --- | --- | --- |
   | `depot` | string | no | Optional depot name (e.g. `"game"` or `"//game"`) to limit streams to that depot. |
+  | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit streams to those commit servers. |
 
-- **Output:** JSON array of streams, each with `stream` (e.g. `//game/main`), `name`, `depot`, `streamType`, `parent` (`null` for root streams), `owner`, and `description`.
+- **Output:** JSON array of streams, each with `commitServer`, `stream` (e.g. `//game/main`), `name`, `depot`, `streamType`, `parent` (`null` for root streams), `owner`, and `description`.
 
 ### `p4_list_changes`
 
-List recent submitted and pending Perforce changelists with author, client, status, timestamp, and description.
+List recent submitted and pending Perforce changelists across every configured
+commit server with commit server attribution, author, client, status, timestamp,
+and description. Changelists are merged newest-first (by time, then change
+number) across commit servers before `limit` is applied.
 
 - **Input schema:**
 
@@ -104,8 +121,12 @@ List recent submitted and pending Perforce changelists with author, client, stat
   | --- | --- | --- | --- |
   | `limit` | integer | no | Maximum number of changelists to return (default `25`, capped at `200`). |
   | `depot` | string | no | Optional depot name (e.g. `"game"` or `"//game"`) to limit changelists to that depot. |
+  | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit changelists to those commit servers. |
 
-- **Output:** JSON array of changelists, each with `change`, `time` (unix epoch seconds; `null` only when `p4` omits the field), `user`, `client`, `status`, `changeType` (`null` when not reported), `path` (`null` when not reported), and `description` (multiline-safe).
+- **Output:** JSON array of changelists, each with `commitServer`, `change`, `time` (unix epoch seconds; `null` only when `p4` omits the field), `user`, `client`, `status`, `changeType` (`null` when not reported), `path` (`null` when not reported), and `description` (multiline-safe).
+
+Non-string `depot` or `commitServer` arguments are rejected with JSON-RPC error
+`-32602` (invalid params).
 
 ## Example `curl` requests
 
@@ -189,6 +210,22 @@ curl -s http://localhost:3001/mcp \
   }'
 ```
 
+### Call `p4_list_depots` (filtered by commit server)
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 5,
+    "method": "tools/call",
+    "params": {
+      "name": "p4_list_depots",
+      "arguments": { "commitServer": "commit-eu-central" }
+    }
+  }'
+```
+
 ### Call `p4_list_streams` (filtered by depot)
 
 ```bash
@@ -199,6 +236,22 @@ curl -s http://localhost:3001/mcp \
     "id": 7,
     "method": "tools/call",
     "params": { "name": "p4_list_streams", "arguments": { "depot": "game" } }
+  }'
+```
+
+### Call `p4_list_changes` (filtered by commit server)
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 9,
+    "method": "tools/call",
+    "params": {
+      "name": "p4_list_changes",
+      "arguments": { "limit": 10, "commitServer": "commit-us-west,commit-eu-central" }
+    }
   }'
 ```
 

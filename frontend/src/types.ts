@@ -60,6 +60,8 @@ export interface TopologySnapshot {
 }
 
 export interface Depot {
+  /** Identifier of the commit server this depot lives on (`ServerID`). */
+  commitServer: string;
   name: string;
   /** Last modification time (unix epoch seconds) reported by `p4 -ztag depots`. */
   time: number | null;
@@ -74,6 +76,8 @@ export interface Depot {
 }
 
 export interface Stream {
+  /** Identifier of the commit server this stream lives on (`ServerID`). */
+  commitServer: string;
   stream: string;
   /** Last update time (unix epoch seconds) reported by `p4 -ztag streams`. */
   update: number | null;
@@ -96,6 +100,8 @@ export interface Stream {
 }
 
 export interface Changelist {
+  /** Identifier of the commit server this changelist was submitted to (`ServerID`). */
+  commitServer: string;
   /** Changelist number reported by `p4 -ztag changes`. */
   change: number;
   /** Create time (unix epoch seconds); numbered pending changelists report their creation time here (`null` only when `p4` omits it). */

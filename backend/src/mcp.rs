@@ -3,7 +3,36 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::api::{AppState, DEFAULT_CHANGES_LIMIT, MAX_CHANGES_LIMIT};
-use crate::p4::P4Error;
+use crate::p4::{normalize_commit_server_filter, P4Error};
+
+/// Reads an optional string tool argument.
+///
+/// Enforces the advertised `"type": "string"` schema: a non-string value is
+/// rejected with `Err(())` (mapped to JSON-RPC -32602) instead of being
+/// silently coerced, which would drop the filter entirely.
+fn string_argument<'a>(args: Option<&'a Value>, key: &str) -> Result<Option<&'a str>, ()> {
+    match args.and_then(|args| args.get(key)) {
+        None => Ok(None),
+        Some(value) => value.as_str().map(Some).ok_or(()),
+    }
+}
+
+/// Reads an optional comma-separated `commitServer` tool argument into a
+/// normalized filter list.
+fn commit_server_argument(args: Option<&Value>) -> Result<Option<Vec<String>>, ()> {
+    Ok(normalize_commit_server_filter(
+        string_argument(args, "commitServer")?.map(str::trim),
+    ))
+}
+
+/// The shared `commitServer` input schema property advertised by every
+/// Perforce list tool.
+fn commit_server_schema() -> Value {
+    json!({
+        "type": "string",
+        "description": "Optional commit server identifier(s) (e.g. \"commit-eu-central\" or \"commit-us-west,commit-eu-central\") to limit results to those commit servers. Omit to query every configured commit server."
+    })
+}
 
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcRequest {
@@ -81,26 +110,31 @@ pub async fn handle_mcp(
                     },
                     {
                         "name": "p4_list_depots",
-                        "description": "List all Perforce depots with their type, mapping, description, and stream depth.",
-                        "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+                        "description": "List Perforce depots across every configured commit server, each attributed to the commit server it lives on, with its type, mapping, description, and stream depth.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "commitServer": commit_server_schema() },
+                            "additionalProperties": false
+                        }
                     },
                     {
                         "name": "p4_list_streams",
-                        "description": "List Perforce streams, optionally filtered to a single depot.",
+                        "description": "List Perforce streams across every configured commit server, optionally filtered to a single depot and/or commit server(s).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "depot": {
                                     "type": "string",
                                     "description": "Optional depot name (e.g. \"game\" or \"//game\") to limit streams to that depot."
-                                }
+                                },
+                                "commitServer": commit_server_schema()
                             },
                             "additionalProperties": false
                         }
                     },
                     {
                         "name": "p4_list_changes",
-                        "description": "List recent submitted and pending Perforce changelists with author, client, status, timestamp, and (multiline-safe) description.",
+                        "description": "List recent submitted and pending Perforce changelists across every configured commit server, merged newest-first, with commit server attribution, author, client, status, timestamp, and (multiline-safe) description.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -112,7 +146,8 @@ pub async fn handle_mcp(
                                 "depot": {
                                     "type": "string",
                                     "description": "Optional depot name (e.g. \"game\" or \"//game\") to limit changelists to that depot."
-                                }
+                                },
+                                "commitServer": commit_server_schema()
                             },
                             "additionalProperties": false
                         }
@@ -148,25 +183,57 @@ pub async fn handle_mcp(
                     }
                     Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
                 },
-                "p4_list_depots" => match state.p4.list_depots().await {
-                    Ok(depots) => {
-                        let text = serde_json::to_string_pretty(&depots).unwrap_or_default();
-                        Json(JsonRpcResponse::ok(
-                            id,
-                            json!({
-                                "content": [{ "type": "text", "text": text }]
-                            }),
-                        ))
+                "p4_list_depots" => {
+                    let commit_servers = match commit_server_argument(req.params.get("arguments")) {
+                        Ok(commit_servers) => commit_servers,
+                        Err(()) => {
+                            return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' must be a string",
+                            ))
+                        }
+                    };
+                    match state.p4.list_depots(commit_servers.as_deref()).await {
+                        Ok(depots) => {
+                            let text = serde_json::to_string_pretty(&depots).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
                     }
-                    Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
-                },
+                }
                 "p4_list_streams" => {
-                    let depot = req
-                        .params
-                        .get("arguments")
-                        .and_then(|args| args.get("depot"))
-                        .and_then(Value::as_str);
-                    match state.p4.list_streams(depot).await {
+                    let args = req.params.get("arguments");
+                    let depot = match string_argument(args, "depot") {
+                        Ok(depot) => depot,
+                        Err(()) => {
+                            return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'depot' must be a string",
+                            ))
+                        }
+                    };
+                    let commit_servers = match commit_server_argument(args) {
+                        Ok(commit_servers) => commit_servers,
+                        Err(()) => {
+                            return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' must be a string",
+                            ))
+                        }
+                    };
+                    match state
+                        .p4
+                        .list_streams(depot, commit_servers.as_deref())
+                        .await
+                    {
                         Ok(streams) => {
                             let text = serde_json::to_string_pretty(&streams).unwrap_or_default();
                             Json(JsonRpcResponse::ok(
@@ -181,21 +248,28 @@ pub async fn handle_mcp(
                 }
                 "p4_list_changes" => {
                     let args = req.params.get("arguments");
-                    // Enforce the advertised `"type": "string"` schema: a
-                    // non-string `depot` must be rejected instead of silently
-                    // coerced to `None` (which would skip the depot filter).
-                    let depot = match args.and_then(|args| args.get("depot")) {
-                        None => None,
-                        Some(value) => match value.as_str() {
-                            Some(depot) => Some(depot),
-                            None => {
-                                return Json(JsonRpcResponse::err(
-                                    id,
-                                    -32602,
-                                    "Invalid params: 'depot' must be a string",
-                                ))
-                            }
-                        },
+                    // Enforce the advertised schema: a non-string `depot` or
+                    // `commitServer` must be rejected instead of silently
+                    // coerced to `None` (which would skip the filter).
+                    let depot = match string_argument(args, "depot") {
+                        Ok(depot) => depot,
+                        Err(()) => {
+                            return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'depot' must be a string",
+                            ))
+                        }
+                    };
+                    let commit_servers = match commit_server_argument(args) {
+                        Ok(commit_servers) => commit_servers,
+                        Err(()) => {
+                            return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' must be a string",
+                            ))
+                        }
                     };
                     // Enforce the advertised `minimum: 1` schema and reject
                     // non-integer values instead of silently defaulting: `p4
@@ -217,7 +291,11 @@ pub async fn handle_mcp(
                             }
                         },
                     };
-                    match state.p4.list_changes(limit, depot).await {
+                    match state
+                        .p4
+                        .list_changes(limit, depot, commit_servers.as_deref())
+                        .await
+                    {
                         Ok(changes) => {
                             let text = serde_json::to_string_pretty(&changes).unwrap_or_default();
                             Json(JsonRpcResponse::ok(
