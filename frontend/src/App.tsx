@@ -31,7 +31,9 @@ import ChangesView from './ChangesView';
 import ClientsView from './ClientsView';
 import CommitServerFilter from './CommitServerFilter';
 import DepotsStreamsView from './DepotsStreamsView';
+import GroupsView from './GroupsView';
 import LabelsView from './LabelsView';
+import MonitorView from './MonitorView';
 import UsersView from './UsersView';
 import { useTheme, type ThemeMode } from './theme';
 import type {
@@ -68,15 +70,25 @@ const STATUS_BADGE: Record<HealthStatus, string> = {
     'bg-rose-500/10 text-rose-700 ring-1 ring-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300',
 };
 
-type Tab = 'topology' | 'depots' | 'changes' | 'labels' | 'clients' | 'users';
+type Tab =
+  | 'topology'
+  | 'depots'
+  | 'changes'
+  | 'monitor'
+  | 'labels'
+  | 'clients'
+  | 'users'
+  | 'groups';
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'topology', label: 'Topology' },
   { id: 'depots', label: 'Depots & Streams' },
   { id: 'changes', label: 'Changelists' },
+  { id: 'monitor', label: 'Monitor' },
   { id: 'labels', label: 'Labels' },
   { id: 'clients', label: 'Clients' },
   { id: 'users', label: 'Users' },
+  { id: 'groups', label: 'Groups' },
 ];
 
 const ROLE_ICON: Record<ServerRole, typeof Server> = {
@@ -876,9 +888,11 @@ export default function App() {
         {tab === 'topology' && <TopologyView />}
         {tab === 'depots' && <DepotsStreamsView />}
         {tab === 'changes' && <ChangesView />}
+        {tab === 'monitor' && <MonitorView />}
         {tab === 'labels' && <LabelsView />}
         {tab === 'clients' && <ClientsView />}
         {tab === 'users' && <UsersView />}
+        {tab === 'groups' && <GroupsView />}
       </main>
     </div>
   );

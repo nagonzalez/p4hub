@@ -5,9 +5,10 @@ use async_trait::async_trait;
 
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
-    summarize_servers, validate_commit_group_label, validate_depot_name, Changelist,
-    ClientWorkspace, Depot, HealthStatus, Label, P4Client, P4Error, P4User, ServerNode, ServerRole,
-    SetCommitGroupResult, Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
+    sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
+    validate_depot_name, Changelist, ClientWorkspace, Depot, HealthStatus, Label, MonitorProcess,
+    P4Client, P4Error, P4Group, P4User, ServerNode, ServerRole, SetCommitGroupResult, Stream,
+    TopologySnapshot, COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -336,6 +337,87 @@ fn mock_streams() -> Vec<Stream> {
     ]
 }
 
+/// Realistic `p4 -ztag monitor show -a -l` fixtures mirroring the real Helix
+/// Core monitor field set (`id`, `status`, `user`, `time`, `prog`, `args`).
+/// Every process attributes to a commit server; `-a` reports command
+/// arguments in `args`, and the optional fields (`time`, `args`) are
+/// exercised. The fixture list is kept sorted newest first across both commit
+/// servers.
+fn mock_monitor_processes() -> Vec<MonitorProcess> {
+    let mut processes = vec![
+        MonitorProcess {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            id: 22652,
+            status: "R".into(),
+            user: "alice".into(),
+            time: Some("0:02:41".into()),
+            prog: "p4".into(),
+            args: Some("submit -c 48233 //game/main/...".into()),
+        },
+        MonitorProcess {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            id: 8831,
+            status: "I".into(),
+            user: "franz".into(),
+            time: Some("0:15:30".into()),
+            prog: "p4".into(),
+            args: Some("verify -p //tools/... //tools/depot/...".into()),
+        },
+        MonitorProcess {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            id: 22410,
+            status: "R".into(),
+            user: "bob".into(),
+            time: Some("1:15:03".into()),
+            prog: "p4".into(),
+            args: Some("reconcile -a //engine/...".into()),
+        },
+        // Optional fields stay optional: a process started without arguments
+        // (`args` omitted) that has not reported an elapsed time yet.
+        MonitorProcess {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            id: 22107,
+            status: "R".into(),
+            user: "erin".into(),
+            time: None,
+            prog: "p4".into(),
+            args: None,
+        },
+        MonitorProcess {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            id: 8802,
+            status: "B".into(),
+            user: "carol".into(),
+            time: Some("0:00:48".into()),
+            prog: "p4".into(),
+            args: Some("populate -p //spec/...".into()),
+        },
+        MonitorProcess {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            id: 8755,
+            status: "P".into(),
+            user: "lena".into(),
+            time: Some("0:00:00".into()),
+            prog: "p4".into(),
+            args: Some("copy //tools/legacy/... //tools/...".into()),
+        },
+    ];
+    sort_monitors_newest_first(&mut processes);
+    processes
+}
+
 /// Recent changelists mixing submitted and pending changes across both mock
 /// commit servers and every mock depot, mirroring `p4 -ztag changes -l` field
 /// semantics. Each changelist carries the `ServerID` of the commit server it
@@ -475,6 +557,101 @@ fn mock_changes() -> Vec<Changelist> {
             change_type: Some("public".into()),
             path: Some("//spec/...".into()),
             description: "Regionalized spec forms for the EU content review workflow.".into(),
+        },
+    ]
+}
+
+/// Realistic Perforce groups spanning both mock commit servers, mirroring the
+/// complete `p4 -ztag groups` field set: per-group limits, timeouts, and the
+/// `isSubGroup`/`isOwner`/`isUser` role flags. The `ci-runners` group omits
+/// the optional `maxMemory`/`user` tags the way some server
+/// versions/configurations do.
+fn mock_groups() -> Vec<P4Group> {
+    vec![
+        P4Group {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            group: "gamedevs".into(),
+            max_results: Some(50_000),
+            max_scan_rows: Some(1_000),
+            max_lock_time: Some(120),
+            max_open_files: Some(100),
+            timeout: Some(300),
+            password_timeout: Some(0),
+            is_sub_group: Some(false),
+            is_owner: Some(true),
+            is_user: Some(false),
+            max_memory: Some(0),
+            user: Some("gamedevs-owner".into()),
+        },
+        P4Group {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            group: "release-managers".into(),
+            max_results: Some(50_000),
+            max_scan_rows: Some(1_000),
+            max_lock_time: Some(120),
+            max_open_files: Some(100),
+            timeout: Some(300),
+            password_timeout: Some(0),
+            is_sub_group: Some(false),
+            is_owner: Some(true),
+            is_user: Some(false),
+            max_memory: Some(0),
+            user: None,
+        },
+        P4Group {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            group: "ci-runners".into(),
+            max_results: Some(50_000),
+            max_scan_rows: Some(1_000),
+            max_lock_time: Some(120),
+            max_open_files: Some(100),
+            timeout: Some(300),
+            password_timeout: Some(0),
+            is_sub_group: Some(false),
+            is_owner: Some(false),
+            is_user: Some(false),
+            max_memory: None,
+            user: None,
+        },
+        P4Group {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            group: "eu-devops".into(),
+            max_results: Some(25_000),
+            max_scan_rows: Some(500),
+            max_lock_time: Some(60),
+            max_open_files: Some(50),
+            timeout: Some(120),
+            password_timeout: Some(24),
+            is_sub_group: Some(true),
+            is_owner: Some(false),
+            is_user: Some(false),
+            max_memory: Some(0),
+            user: Some("franz".into()),
+        },
+        P4Group {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            group: "tools-team".into(),
+            max_results: Some(25_000),
+            max_scan_rows: Some(500),
+            max_lock_time: Some(60),
+            max_open_files: Some(50),
+            timeout: Some(120),
+            password_timeout: Some(24),
+            is_sub_group: Some(false),
+            is_owner: Some(true),
+            is_user: Some(false),
+            max_memory: None,
+            user: None,
         },
     ]
 }
@@ -975,6 +1152,24 @@ impl P4Client for MockP4Client {
         Ok(changes)
     }
 
+    async fn list_monitor(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<MonitorProcess>, P4Error> {
+        // Mirror the CLI provider: monitor show is read-only across every
+        // commit server, merged newest-first, with an optional commit server
+        // filter accepting either the ServerID or the p4 server name.
+        let monitors = mock_monitor_processes()
+            .into_iter()
+            .filter(|process| self.matches_filter(&process.commit_server, commit_servers))
+            .map(|mut process| {
+                process.commit_group = self.commit_group_for(&process.commit_server);
+                process
+            })
+            .collect();
+        Ok(monitors)
+    }
+
     async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error> {
         Ok(mock_users()
             .into_iter()
@@ -1006,6 +1201,16 @@ impl P4Client for MockP4Client {
             .filter(|workspace| {
                 mock_commit_server_matches(&workspace.commit_server, commit_servers)
             })
+            .collect())
+    }
+
+    async fn list_groups(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<P4Group>, P4Error> {
+        Ok(mock_groups()
+            .into_iter()
+            .filter(|group| mock_commit_server_matches(&group.commit_server, commit_servers))
             .collect())
     }
 
@@ -1297,6 +1502,93 @@ mod tests {
             assert_eq!(change.commit_group, change.commit_server);
             assert_eq!(change.server_id, change.commit_server);
         }
+    }
+
+    /// Every mock group is attributed to one of the two mock commit servers,
+    /// carries the full `p4 -ztag groups` field set (including the optional
+    /// tags some servers omit), and answers to `commitServer` filters spelled
+    /// either as the `ServerID` or the `p4` server name.
+    #[tokio::test]
+    async fn mock_groups_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client::default();
+        let groups = client.list_groups(None).await.expect("groups");
+        assert_eq!(groups.len(), 5);
+        for group in &groups {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == group.commit_server),
+                "unattributed group {}",
+                group.group
+            );
+            assert_eq!(group.commit_group, group.commit_server);
+            assert_eq!(group.server_id, group.commit_server);
+        }
+
+        // Fully populated groups keep every reported field.
+        let gamedevs = groups
+            .iter()
+            .find(|group| group.group == "gamedevs")
+            .expect("gamedevs group");
+        assert_eq!(gamedevs.max_results, Some(50_000));
+        assert_eq!(gamedevs.max_scan_rows, Some(1_000));
+        assert_eq!(gamedevs.max_lock_time, Some(120));
+        assert_eq!(gamedevs.max_open_files, Some(100));
+        assert_eq!(gamedevs.timeout, Some(300));
+        assert_eq!(gamedevs.password_timeout, Some(0));
+        assert_eq!(gamedevs.is_sub_group, Some(false));
+        assert_eq!(gamedevs.is_owner, Some(true));
+        assert_eq!(gamedevs.is_user, Some(false));
+        assert_eq!(gamedevs.max_memory, Some(0));
+        assert_eq!(gamedevs.user.as_deref(), Some("gamedevs-owner"));
+
+        // Groups without the optional tags serialize them as null.
+        let runners = groups
+            .iter()
+            .find(|group| group.group == "ci-runners")
+            .expect("ci-runners group");
+        assert!(runners.max_memory.is_none());
+        assert!(runners.user.is_none());
+        assert_eq!(runners.is_owner, Some(false));
+    }
+
+    /// `commitServer` filters narrow the mock groups to the matching commit
+    /// servers (filters arrive normalized upstream, like every other endpoint);
+    /// unknown or empty filters match nothing.
+    #[tokio::test]
+    async fn mock_groups_filter_by_commit_server() {
+        let client = MockP4Client::default();
+        let eu = client
+            .list_groups(filters(Some("commit-eu-central")).as_deref())
+            .await
+            .expect("filtered groups");
+        assert_eq!(eu.len(), 2);
+        assert!(eu
+            .iter()
+            .all(|group| group.commit_server == "commit-eu-central"));
+
+        // The p4 server-name spelling matches the same servers.
+        let by_name = client
+            .list_groups(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("filtered groups");
+        assert_eq!(by_name.len(), 2);
+
+        // Comma-joined filters are split into multiple servers.
+        let both = client
+            .list_groups(filters(Some("commit-us-west,commit-eu-central")).as_deref())
+            .await
+            .expect("filtered groups");
+        assert_eq!(both.len(), 5);
+
+        // Unknown identifiers match nothing.
+        assert!(client
+            .list_groups(filters(Some("nowhere")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+        // An empty filter list matches nothing.
+        assert!(client.list_groups(Some(&[])).await.unwrap().is_empty());
     }
 
     /// Every mock user is attributed to one of the two mock commit servers,
@@ -1628,6 +1920,73 @@ mod tests {
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].change, 48_231);
         assert_eq!(limited[0].commit_server, COMMIT_US_WEST);
+    }
+
+    /// Monitor processes merge newest-first across commit servers and carry
+    /// the same composite `(commitGroup, serverId)` identity as every other
+    /// mock entity.
+    #[tokio::test]
+    async fn monitor_processes_merge_newest_first_and_attribute_servers() {
+        let client = MockP4Client::default();
+        let monitors = client.list_monitor(None).await.expect("monitors");
+        assert_eq!(monitors.len(), 6);
+        assert!(monitors.windows(2).all(|pair| pair[0].id >= pair[1].id));
+        for process in &monitors {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == process.commit_server),
+                "unattributed monitor {}: {}",
+                process.id,
+                process.commit_server
+            );
+            assert_eq!(process.commit_group, process.commit_server);
+            assert_eq!(process.server_id, process.commit_server);
+        }
+
+        let top = &monitors[0];
+        assert_eq!(top.id, 22652);
+        assert_eq!(top.status, "R");
+        assert_eq!(top.user, "alice");
+        assert_eq!(top.time.as_deref(), Some("0:02:41"));
+        assert_eq!(top.prog, "p4");
+        assert_eq!(top.args.as_deref(), Some("submit -c 48233 //game/main/..."));
+
+        // Optional fields stay optional when the server omits them.
+        let bare = monitors
+            .iter()
+            .find(|process| process.user == "erin")
+            .expect("bare process");
+        assert!(bare.time.is_none());
+        assert!(bare.args.is_none());
+    }
+
+    /// `commitServer` filters accept either the ServerID or the `p4` server
+    /// name, several at once; an unknown server matches nothing.
+    #[tokio::test]
+    async fn monitor_processes_filter_by_commit_server() {
+        let client = MockP4Client::default();
+
+        let us_west = client
+            .list_monitor(filters(Some("p4-commit-01")).as_deref())
+            .await
+            .expect("filtered monitors");
+        assert_eq!(us_west.len(), 3);
+        assert!(us_west
+            .iter()
+            .all(|process| process.commit_server == COMMIT_US_WEST));
+
+        let both = client
+            .list_monitor(filters(Some("commit-us-west,commit-eu-central")).as_deref())
+            .await
+            .expect("both commit servers");
+        assert_eq!(both.len(), 6);
+
+        let unknown = client
+            .list_monitor(filters(Some("commit-ap-south")).as_deref())
+            .await
+            .expect("unknown filter");
+        assert!(unknown.is_empty());
     }
 
     /// Relabeling a mock commit group updates topology, depots, streams,
