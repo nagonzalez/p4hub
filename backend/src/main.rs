@@ -30,6 +30,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/depots", get(api::depots))
         .route("/api/v1/streams", get(api::streams))
         .route("/api/v1/changes", get(api::changes))
+        .route("/api/v1/triggers", get(api::triggers))
         .route("/api/v1/protect", get(api::protect))
         .route("/api/v1/license", get(api::license))
         .route("/api/v1/monitor", get(api::monitor))
@@ -155,6 +156,7 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["depotsSecs"], 60);
         assert_eq!(json["cache"]["ttls"]["streamsSecs"], 30);
         assert_eq!(json["cache"]["ttls"]["changesSecs"], 10);
+        assert_eq!(json["cache"]["ttls"]["triggersSecs"], 30);
         assert_eq!(json["cache"]["ttls"]["usersSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["labelsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["clientsSecs"], 300);
@@ -195,7 +197,7 @@ mod tests {
         let res = get(app.clone(), "/api/v1/depots").await;
         assert_eq!(res.headers()["x-cache"], "MISS");
 
-        // Streams and changes carry the same cache semantics.
+        // Streams, changes, and triggers carry the same cache semantics.
         let res = get(app.clone(), "/api/v1/streams?depot=game").await;
         assert_eq!(res.headers()["x-cache"], "MISS");
         let res = get(app.clone(), "/api/v1/streams?depot=game&refresh=1").await;
@@ -203,6 +205,12 @@ mod tests {
         let res = get(app.clone(), "/api/v1/changes?limit=5").await;
         assert_eq!(res.headers()["x-cache"], "MISS");
         let res = get(app.clone(), "/api/v1/changes?limit=5").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/triggers").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/triggers?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        let res = get(app.clone(), "/api/v1/triggers").await;
         assert_eq!(res.headers()["x-cache"], "HIT");
 
         // Users carry the same cache semantics, including ?refresh=true.
@@ -426,6 +434,14 @@ mod tests {
             .iter()
             .all(|change| change["commitGroup"] == "commit-us-west"));
 
+        let triggers = get_json("/api/v1/triggers?commitGroup=commit-us-west").await;
+        let triggers = triggers.as_array().unwrap();
+        assert!(!triggers.is_empty());
+        assert!(triggers
+            .iter()
+            .all(|trigger| trigger["commitGroup"] == "commit-us-west"
+                && trigger["serverId"] == "commit-us-west"));
+
         // Combining commitServer and commitGroup keeps the union semantics.
         let combined =
             get_json("/api/v1/depots?commitServer=commit-eu-central&commitGroup=commit-us-west")
@@ -473,7 +489,16 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 14);
+        let tool_names: Vec<String> = list_json["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(tool_names.len(), 15);
+        assert!(tool_names.contains(&"p4_get_triggers".to_string()));
+        assert!(tool_names.contains(&"p4_list_labels".to_string()));
+        assert!(tool_names.contains(&"p4_list_upgrades".to_string()));
 
         let call_req = Request::builder()
             .method("POST")
@@ -495,6 +520,126 @@ mod tests {
         let call_json: Value = serde_json::from_slice(&call_body).unwrap();
         let text = call_json["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("p4-commit-01"));
+    }
+
+    /// `p4_get_triggers` returns the mock triggers table with commit server
+    /// attribution, and its `commitServer` argument narrows the result.
+    #[tokio::test]
+    async fn mcp_p4_get_triggers_tool_works() {
+        async fn call_triggers(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_get_triggers", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        let json = call_triggers(json!({})).await;
+        assert!(json["error"].is_null(), "unexpected error: {json}");
+        let text = json["result"]["content"][0]["text"].as_str().unwrap();
+        let triggers: Value = serde_json::from_str(text).unwrap();
+        let triggers = triggers.as_array().unwrap();
+        assert_eq!(triggers.len(), 6);
+        assert!(triggers.iter().all(|trigger| {
+            trigger["commitServer"]
+                .as_str()
+                .is_some_and(|server| server == "commit-us-west" || server == "commit-eu-central")
+        }));
+        assert!(text.contains("change-submit-notify"));
+
+        // The commitServer argument narrows the table to one commit server.
+        let json = call_triggers(json!({ "commitServer": "p4-commit-02" })).await;
+        let text = json["result"]["content"][0]["text"].as_str().unwrap();
+        let triggers: Value = serde_json::from_str(text).unwrap();
+        let names: Vec<&str> = triggers
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|trigger| trigger["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "change-submit-audit",
+                "change-submit-audit",
+                "spec-form-check"
+            ]
+        );
+
+        // A non-string commitServer argument is rejected with -32602.
+        let json = call_triggers(json!({ "commitServer": 42 })).await;
+        assert_eq!(json["error"]["code"], -32602);
+    }
+
+    /// `GET /api/v1/triggers` returns the mock triggers table with camelCase
+    /// fields, commit server attribution, and `?commitServer=` filtering.
+    #[tokio::test]
+    async fn triggers_endpoint_returns_mock_triggers() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/triggers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let triggers = json.as_array().unwrap();
+        assert_eq!(triggers.len(), 6);
+        let first = &triggers[0];
+        assert_eq!(first["name"], "change-submit-notify");
+        assert_eq!(first["triggerType"], "change-submit");
+        assert_eq!(first["path"], "//game/...");
+        assert_eq!(first["command"], "/usr/local/bin/notify-submit %a %g %p");
+        assert_eq!(first["index"], 0);
+        assert_eq!(first["commitServer"], "commit-us-west");
+        assert_eq!(first["commitGroup"], "commit-us-west");
+        assert_eq!(first["serverId"], "commit-us-west");
+
+        // `?commitServer=` narrows the table and accepts server names.
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/triggers?commitServer=p4-commit-02")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let names: Vec<&str> = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|trigger| trigger["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "change-submit-audit",
+                "change-submit-audit",
+                "spec-form-check"
+            ]
+        );
     }
 
     #[tokio::test]
