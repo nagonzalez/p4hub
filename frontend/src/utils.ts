@@ -1,4 +1,10 @@
-import type { Changelist, MonitorProcess, ServerRole, Stream } from './types';
+import type {
+  Changelist,
+  MonitorProcess,
+  P4User,
+  ServerRole,
+  Stream,
+} from './types';
 
 export function formatUptime(seconds: number): string {
   if (seconds <= 0) return '0m';
@@ -62,6 +68,20 @@ export function monitorMatchesQuery(monitor: MonitorProcess, query: string): boo
     (monitor.time?.toLowerCase().includes(needle) ?? false) ||
     monitor.prog.toLowerCase().includes(needle) ||
     (monitor.args?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/** Case-insensitive user search across name, email, full name, type, and auth method. */
+export function userMatchesQuery(user: P4User, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    user.user.toLowerCase().includes(needle) ||
+    (user.email?.toLowerCase().includes(needle) ?? false) ||
+    (user.fullName?.toLowerCase().includes(needle) ?? false) ||
+    (user.userType?.toLowerCase().includes(needle) ?? false) ||
+    (user.authMethod?.toLowerCase().includes(needle) ?? false)
   );
 }
 

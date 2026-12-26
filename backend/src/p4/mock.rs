@@ -1,10 +1,14 @@
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
 use async_trait::async_trait;
 
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
-    sort_monitors_newest_first, summarize_servers, validate_depot_name, Changelist, Depot,
-    HealthStatus, MonitorProcess, P4Client, P4Error, ServerNode, ServerRole, Stream,
-    TopologySnapshot,
+    sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
+    validate_depot_name, Changelist, Depot, HealthStatus, MonitorProcess, P4Client, P4Error,
+    P4User, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot,
+    COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -38,8 +42,85 @@ fn mock_commit_server_matches(entity_server: &str, filters: Option<&[String]>) -
 
 /// Realistic multi-site enterprise Helix Core mock dataset with multiple commit
 /// environments for local dev and CI.
+///
+/// Stores operator-edited `commitGroup` labels in-memory so relabeling flows
+/// behave identically to `CliP4Client` backed by `p4 property`.
 #[derive(Debug, Default, Clone)]
-pub struct MockP4Client;
+pub struct MockP4Client {
+    commit_group_labels: Arc<RwLock<HashMap<String, String>>>,
+}
+
+impl MockP4Client {
+    fn commit_group_for(&self, server_id: &str) -> String {
+        self.commit_group_labels
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(server_id)
+            .cloned()
+            .unwrap_or_else(|| server_id.to_string())
+    }
+
+    fn matches_filter(&self, entity_server: &str, filters: Option<&[String]>) -> bool {
+        let label = self.commit_group_for(entity_server);
+        if mock_commit_server_matches(entity_server, filters) {
+            return true;
+        }
+        commit_server_matches(&[label.as_str()], filters)
+    }
+
+    /// Resolves a relabel target, mirroring the disambiguation order of
+    /// `CliP4Client::set_commit_group`: when `current_commit_group` is
+    /// provided, a server matching **both** the `server_id` needle and the
+    /// current commit-group label is preferred, so a stale or wrong label can
+    /// never silently relabel a different commit server. The `server_id`
+    /// match is consulted next, falling back to the current commit-group
+    /// label last.
+    fn resolve_server_id(
+        &self,
+        server_id: &str,
+        current_commit_group: Option<&str>,
+    ) -> Option<String> {
+        let needle = server_id.trim();
+        let current = current_commit_group
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let matches_needle = |id: &str, name: &str| {
+            id.eq_ignore_ascii_case(needle)
+                || name.eq_ignore_ascii_case(needle)
+                || self.commit_group_for(id).eq_ignore_ascii_case(needle)
+        };
+        let matches_current = |id: &str, name: &str, current: &str| {
+            id.eq_ignore_ascii_case(current)
+                || name.eq_ignore_ascii_case(current)
+                || self.commit_group_for(id).eq_ignore_ascii_case(current)
+        };
+
+        if let Some(current) = current {
+            // Prefer a server matching both identifiers.
+            if let Some((id, _)) = MOCK_COMMIT_SERVERS
+                .iter()
+                .find(|(id, name)| matches_needle(id, name) && matches_current(id, name, current))
+            {
+                return Some((*id).to_string());
+            }
+        }
+        if let Some((id, _)) = MOCK_COMMIT_SERVERS
+            .iter()
+            .find(|(id, name)| matches_needle(id, name))
+        {
+            return Some((*id).to_string());
+        }
+        if let Some(current) = current {
+            if let Some((id, _)) = MOCK_COMMIT_SERVERS
+                .iter()
+                .find(|(id, name)| matches_current(id, name, current))
+            {
+                return Some((*id).to_string());
+            }
+        }
+        None
+    }
+}
 
 fn mock_depots() -> Vec<Depot> {
     vec![
@@ -480,6 +561,145 @@ fn mock_changes() -> Vec<Changelist> {
     ]
 }
 
+/// Realistic Perforce users spanning both mock commit servers, mirroring the
+/// complete `p4 -ztag users` field set. Human users match the changelist
+/// authors above; service/monitor accounts omit the optional `email` and
+/// `FullName` fields the way real servers do.
+fn mock_users() -> Vec<P4User> {
+    vec![
+        P4User {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            user: "alice".into(),
+            email: Some("alice@example.com".into()),
+            full_name: Some("Alice Anderson".into()),
+            update: Some(1_738_150_000),
+            access: Some(1_740_086_400),
+            access_count: Some(4_521),
+            user_type: Some("regular".into()),
+            auth_method: Some("perforce".into()),
+        },
+        P4User {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            user: "bob".into(),
+            email: Some("bob@example.com".into()),
+            full_name: Some("Bob Martinez".into()),
+            update: Some(1_737_200_000),
+            access: Some(1_740_000_000),
+            access_count: Some(3_987),
+            user_type: Some("regular".into()),
+            auth_method: Some("ldap".into()),
+        },
+        P4User {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            user: "build-service".into(),
+            email: None,
+            full_name: None,
+            update: Some(1_736_480_000),
+            access: Some(1_740_172_800),
+            access_count: Some(128_402),
+            user_type: Some("service".into()),
+            auth_method: Some("none".into()),
+        },
+        P4User {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            user: "dave".into(),
+            email: Some("dave@example.com".into()),
+            full_name: Some("Dave Kim".into()),
+            update: Some(1_739_000_000),
+            access: Some(1_739_900_000),
+            access_count: Some(2_154),
+            user_type: Some("regular".into()),
+            auth_method: Some("perforce".into()),
+        },
+        P4User {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            user: "erin".into(),
+            email: Some("erin@example.com".into()),
+            full_name: Some("Erin O'Neill".into()),
+            update: Some(1_738_900_000),
+            access: Some(1_739_654_400),
+            access_count: Some(1_876),
+            user_type: Some("regular".into()),
+            auth_method: Some("winid".into()),
+        },
+        P4User {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            user: "p4monitor".into(),
+            email: None,
+            full_name: None,
+            update: Some(1_736_480_000),
+            access: Some(1_740_172_800),
+            access_count: Some(52_310),
+            user_type: Some("monitor".into()),
+            auth_method: Some("none".into()),
+        },
+        P4User {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            user: "carol".into(),
+            email: Some("carol@example.com".into()),
+            full_name: Some("Carol Novak".into()),
+            update: Some(1_738_300_000),
+            access: Some(1_739_913_600),
+            access_count: Some(3_412),
+            user_type: Some("regular".into()),
+            auth_method: Some("perforce".into()),
+        },
+        P4User {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            user: "ci-runner".into(),
+            email: None,
+            full_name: None,
+            update: Some(1_736_480_000),
+            access: Some(1_740_172_800),
+            access_count: Some(96_755),
+            user_type: Some("service".into()),
+            auth_method: Some("perforce".into()),
+        },
+        P4User {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            user: "franz".into(),
+            email: Some("franz@example.com".into()),
+            full_name: Some("Franz Huber".into()),
+            update: Some(1_737_900_000),
+            access: Some(1_740_172_800),
+            access_count: Some(2_905),
+            user_type: Some("regular".into()),
+            auth_method: Some("ldap".into()),
+        },
+        P4User {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            user: "lena".into(),
+            email: Some("lena@example.com".into()),
+            full_name: Some("Lena Fischer".into()),
+            update: Some(1_739_200_000),
+            access: Some(1_739_568_000),
+            access_count: Some(1_243),
+            user_type: Some("regular".into()),
+            auth_method: Some("ldap".into()),
+        },
+    ]
+}
+
 #[async_trait]
 impl P4Client for MockP4Client {
     fn provider_name(&self) -> &'static str {
@@ -489,7 +709,11 @@ impl P4Client for MockP4Client {
     async fn list_depots(&self, commit_servers: Option<&[String]>) -> Result<Vec<Depot>, P4Error> {
         Ok(mock_depots()
             .into_iter()
-            .filter(|depot| mock_commit_server_matches(&depot.commit_server, commit_servers))
+            .filter(|depot| self.matches_filter(&depot.commit_server, commit_servers))
+            .map(|mut depot| {
+                depot.commit_group = self.commit_group_for(&depot.commit_server);
+                depot
+            })
             .collect())
     }
 
@@ -501,10 +725,14 @@ impl P4Client for MockP4Client {
         let filter = depot.map(normalize_depot_filter);
         Ok(mock_streams()
             .into_iter()
-            .filter(|stream| mock_commit_server_matches(&stream.commit_server, commit_servers))
+            .filter(|stream| self.matches_filter(&stream.commit_server, commit_servers))
             .filter(|stream| match &filter {
                 Some(depot) => stream.depot == *depot,
                 None => true,
+            })
+            .map(|mut stream| {
+                stream.commit_group = self.commit_group_for(&stream.commit_server);
+                stream
             })
             .collect())
     }
@@ -526,7 +754,7 @@ impl P4Client for MockP4Client {
         };
         let mut changes: Vec<Changelist> = mock_changes()
             .into_iter()
-            .filter(|change| mock_commit_server_matches(&change.commit_server, commit_servers))
+            .filter(|change| self.matches_filter(&change.commit_server, commit_servers))
             .filter(|change| {
                 if filter.is_empty() {
                     return true;
@@ -535,6 +763,10 @@ impl P4Client for MockP4Client {
                     .path
                     .as_deref()
                     .is_some_and(|path| path.starts_with(&format!("//{filter}/")))
+            })
+            .map(|mut change| {
+                change.commit_group = self.commit_group_for(&change.commit_server);
+                change
             })
             .collect();
         // Mirror the CLI provider: changelists from every commit server are
@@ -553,13 +785,53 @@ impl P4Client for MockP4Client {
         // filter accepting either the ServerID or the p4 server name.
         let monitors = mock_monitor_processes()
             .into_iter()
-            .filter(|process| mock_commit_server_matches(&process.commit_server, commit_servers))
+            .filter(|process| self.matches_filter(&process.commit_server, commit_servers))
+            .map(|mut process| {
+                process.commit_group = self.commit_group_for(&process.commit_server);
+                process
+            })
             .collect();
         Ok(monitors)
     }
 
+    async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error> {
+        Ok(mock_users()
+            .into_iter()
+            .filter(|user| self.matches_filter(&user.commit_server, commit_servers))
+            .map(|mut user| {
+                user.commit_group = self.commit_group_for(&user.commit_server);
+                user
+            })
+            .collect())
+    }
+
+    async fn set_commit_group(
+        &self,
+        server_id: &str,
+        current_commit_group: Option<&str>,
+        new_commit_group: &str,
+    ) -> Result<SetCommitGroupResult, P4Error> {
+        let new_label = validate_commit_group_label(new_commit_group)?;
+        let Some(resolved_id) = self.resolve_server_id(server_id, current_commit_group) else {
+            return Err(P4Error::InvalidInput(format!(
+                "unknown commit server {server_id:?}"
+            )));
+        };
+        let previous = self.commit_group_for(&resolved_id);
+        self.commit_group_labels
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(resolved_id.clone(), new_label.clone());
+        Ok(SetCommitGroupResult {
+            server_id: resolved_id,
+            previous_commit_group: previous,
+            commit_group: new_label,
+            property: COMMIT_GROUP_PROPERTY.to_string(),
+        })
+    }
+
     async fn get_topology(&self) -> Result<TopologySnapshot, P4Error> {
-        let servers = vec![
+        let mut servers = vec![
             ServerNode {
                 id: "commit-us-west".into(),
                 commit_group: COMMIT_US_WEST.into(),
@@ -760,6 +1032,10 @@ impl P4Client for MockP4Client {
             },
         ];
 
+        for node in &mut servers {
+            node.commit_group = self.commit_group_for(&node.commit_group);
+        }
+
         Ok(summarize_servers(self.provider_name(), servers))
     }
 }
@@ -777,7 +1053,7 @@ mod tests {
     /// mock commit servers, and the two servers carry distinct data.
     #[tokio::test]
     async fn mock_entities_are_attributed_to_both_commit_servers() {
-        let client = MockP4Client;
+        let client = MockP4Client::default();
         let depots = client.list_depots(None).await.expect("depots");
         assert_eq!(depots.len(), 5);
         let us_west: Vec<&str> = depots
@@ -819,13 +1095,72 @@ mod tests {
         }
     }
 
+    /// Every mock user is attributed to one of the two mock commit servers,
+    /// carries the full `p4 -ztag users` field set (including the optional
+    /// fields service accounts omit), and answers to `commitServer` filters
+    /// spelled either as the `ServerID` or the `p4` server name.
+    #[tokio::test]
+    async fn mock_users_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client::default();
+        let users = client.list_users(None).await.expect("users");
+        assert_eq!(users.len(), 10);
+        for user in &users {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == user.commit_server),
+                "unattributed user {}",
+                user.user
+            );
+            assert_eq!(user.commit_group, user.commit_server);
+            assert_eq!(user.server_id, user.commit_server);
+        }
+        let us_west: Vec<&str> = users
+            .iter()
+            .filter(|user| user.commit_server == COMMIT_US_WEST)
+            .map(|user| user.user.as_str())
+            .collect();
+        assert_eq!(
+            us_west,
+            vec!["alice", "bob", "build-service", "dave", "erin", "p4monitor"]
+        );
+
+        // Service/monitor accounts omit the optional email/full name fields.
+        let service = users
+            .iter()
+            .find(|user| user.user == "build-service")
+            .expect("build-service");
+        assert_eq!(service.email, None);
+        assert_eq!(service.full_name, None);
+        assert_eq!(service.user_type.as_deref(), Some("service"));
+        assert_eq!(service.auth_method.as_deref(), Some("none"));
+
+        // `commitServer` filters accept the ServerID or the p4 server name.
+        let eu = client
+            .list_users(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("filtered users");
+        let names: Vec<&str> = eu.iter().map(|user| user.user.as_str()).collect();
+        assert_eq!(names, vec!["carol", "ci-runner", "franz", "lena"]);
+
+        assert!(client.list_users(Some(&[])).await.unwrap().is_empty());
+        assert!(client
+            .list_users(filters(Some("commit-ap-south")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
     /// The mock topology exposes the composite `(commitGroup, serverId)`
     /// identity: each commit server roots its own group, every downstream
     /// node resolves to the `ServerID` of its group's commit root, and a
     /// multi-hop member still belongs to the root's group.
     #[tokio::test]
     async fn mock_topology_exposes_composite_identity() {
-        let snapshot = MockP4Client.get_topology().await.expect("topology");
+        let snapshot = MockP4Client::default()
+            .get_topology()
+            .await
+            .expect("topology");
 
         assert_eq!(snapshot.groups.len(), 2);
         for group in &snapshot.groups {
@@ -873,7 +1208,7 @@ mod tests {
     /// server name, several at once, and combine with the depot filter.
     #[tokio::test]
     async fn commit_server_filters_narrow_mock_lists() {
-        let client = MockP4Client;
+        let client = MockP4Client::default();
 
         let depots = client
             .list_depots(filters(Some("p4-commit-02")).as_deref())
@@ -915,7 +1250,7 @@ mod tests {
     /// applied, so a small limit still returns the globally newest changes.
     #[tokio::test]
     async fn changes_merge_newest_first_across_commit_servers() {
-        let client = MockP4Client;
+        let client = MockP4Client::default();
         let changes = client.list_changes(2, None, None).await.expect("changes");
         let numbers: Vec<u64> = changes.iter().map(|change| change.change).collect();
         // 48232 (EU) and 48231 (US west) are the two newest across servers.
@@ -935,7 +1270,7 @@ mod tests {
     /// mock entity.
     #[tokio::test]
     async fn monitor_processes_merge_newest_first_and_attribute_servers() {
-        let client = MockP4Client;
+        let client = MockP4Client::default();
         let monitors = client.list_monitor(None).await.expect("monitors");
         assert_eq!(monitors.len(), 6);
         assert!(monitors.windows(2).all(|pair| pair[0].id >= pair[1].id));
@@ -973,7 +1308,7 @@ mod tests {
     /// name, several at once; an unknown server matches nothing.
     #[tokio::test]
     async fn monitor_processes_filter_by_commit_server() {
-        let client = MockP4Client;
+        let client = MockP4Client::default();
 
         let us_west = client
             .list_monitor(filters(Some("p4-commit-01")).as_deref())
@@ -995,5 +1330,89 @@ mod tests {
             .await
             .expect("unknown filter");
         assert!(unknown.is_empty());
+    }
+
+    /// Relabeling a mock commit group updates topology, depots, streams,
+    /// changelists, and users in memory and lets filters match the new label.
+    #[tokio::test]
+    async fn set_commit_group_relabels_mock_entities_in_memory() {
+        let client = MockP4Client::default();
+
+        let result = client
+            .set_commit_group(COMMIT_US_WEST, Some(COMMIT_US_WEST), "studio-us-west")
+            .await
+            .expect("relabel");
+        assert_eq!(result.server_id, COMMIT_US_WEST);
+        assert_eq!(result.previous_commit_group, COMMIT_US_WEST);
+        assert_eq!(result.commit_group, "studio-us-west");
+        assert_eq!(result.property, COMMIT_GROUP_PROPERTY);
+
+        let snapshot = client.get_topology().await.expect("topology");
+        let group = snapshot
+            .groups
+            .iter()
+            .find(|g| g.server_id == COMMIT_US_WEST)
+            .expect("us-west group");
+        assert_eq!(group.commit_group, "studio-us-west");
+        assert!(group
+            .members
+            .iter()
+            .all(|member| member.commit_group == "studio-us-west"));
+
+        let depots = client
+            .list_depots(filters(Some("studio-us-west")).as_deref())
+            .await
+            .expect("depots by new label");
+        assert_eq!(depots.len(), 2);
+        assert!(depots
+            .iter()
+            .all(|depot| depot.commit_group == "studio-us-west"));
+
+        let users = client
+            .list_users(filters(Some("studio-us-west")).as_deref())
+            .await
+            .expect("users by new label");
+        assert_eq!(users.len(), 6);
+        assert!(users
+            .iter()
+            .all(|user| user.commit_group == "studio-us-west"));
+
+        // Invalid labels and unknown servers fail with InvalidInput.
+        assert!(matches!(
+            client
+                .set_commit_group(COMMIT_US_WEST, None, "bad/label")
+                .await,
+            Err(P4Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            client
+                .set_commit_group("unknown-commit", None, "valid-label")
+                .await,
+            Err(P4Error::InvalidInput(_))
+        ));
+    }
+
+    /// `resolve_server_id` follows the same disambiguation order as
+    /// `CliP4Client::set_commit_group`: an explicit `server_id` needle wins
+    /// over `currentCommitGroup`, and the current label is only a fallback.
+    #[tokio::test]
+    async fn set_commit_group_prefers_server_id_over_current_commit_group() {
+        let client = MockP4Client::default();
+
+        // A `currentCommitGroup` describing a different server never
+        // overrides the explicit `server_id` needle.
+        let result = client
+            .set_commit_group(COMMIT_US_WEST, Some(COMMIT_EU_CENTRAL), "studio-us-west")
+            .await
+            .expect("relabel");
+        assert_eq!(result.server_id, COMMIT_US_WEST);
+
+        // A `server_id` matching no commit server falls back to the current
+        // commit-group label.
+        let result = client
+            .set_commit_group("p4-commit-99", Some(COMMIT_EU_CENTRAL), "studio-eu")
+            .await
+            .expect("fallback relabel");
+        assert_eq!(result.server_id, COMMIT_EU_CENTRAL);
     }
 }

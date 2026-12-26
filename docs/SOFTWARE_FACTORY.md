@@ -93,7 +93,7 @@ Zero inbound internet ports are required because `<orchestrator-host>` polls Git
 
 - **Inference server (`<llm-host>:8080`):** Always on, serving `qwen4` (2 concurrent slots). `.env.schema` defaults to `http://localhost:8080/v1`; override `BASALT_OPENAI_BASE_URL` / `BASALT_ANTHROPIC_BASE_URL` in `.env.local` for your own host.
 - **OrbStack / Docker (`<orchestrator-host>`):** Running to execute sandboxed `p4hub-worker` containers.
-- **Poller (`launchd` / `cron` on `<orchestrator-host>`):** Runs `varlock run -- python3 scripts/factory.py` on a 60s interval with a lockfile to prevent overlapping runs.
+- **Poller (`launchd` / `cron` on `<orchestrator-host>`):** Runs `varlock run -- python3 scripts/factory.py` on a 60s interval. There is no global tick lock: overlapping ticks are safe because every stage/item takes its own non-blocking lock (see [Independent Per-Stage Locks](#independent-per-stage-locks-no-batch-barriers)).
 - **Unattended secrets:** Stored in a prompt-free backend (`chmod 600` local file outside git or Google Cloud Secret Manager) so background runs never stall on interactive Keychain prompts.
 - **Power settings:** `<orchestrator-host>` configured not to sleep when the display is off.
 
@@ -139,11 +139,37 @@ Zero inbound internet ports are required because `<orchestrator-host>` polls Git
 
 The factory is built around a **Parallelize-First** principle: every stage of the pipeline is designed to run as much safe work in parallel as possible, within strict capacity and isolation limits:
 
-- **Reviews run concurrently with dispatch.** `review_open_prs()` executes on every factory tick independently of new-issue dispatch — open PR reviews and fresh issue workers make progress in the same cycle, never serialized behind each other.
+- **No batch barriers.** The orchestrator has no global tick lock: a slow 10–15 minute worker never stalls the next 60s tick's auto-deploy, Neon PR reviews, or dispatch into freed Basalt/burst slots. Each stage/item takes its own independent non-blocking lock (see [Independent Per-Stage Locks](#independent-per-stage-locks-no-batch-barriers)).
+- **Reviews run concurrently with dispatch.** `review_open_prs()` executes on every factory tick independently of new-issue dispatch — open PR reviews and fresh issue workers make progress in the same cycle, never serialized behind each other. Multiple open PRs are reviewed **concurrently** (bounded by `FACTORY_REVIEW_CONCURRENCY`, default **3**), and a newly opened, CI-green PR is picked up by the very next tick even while sibling workers are still running.
 - **Multi-server `p4` queries fan out.** Any code path that queries several commit servers (health probes, topology data, `CliP4Client` record fetches) issues the per-server queries concurrently, respecting the repo's Multi-Commit-Server-First convention.
 - **Independent verification steps run in parallel.** The verification gate's hygiene, backend, and frontend checks are independent and can be executed concurrently; only their aggregate result gates the PR.
 - **Issues are sliced for concurrency.** Epics are decomposed into small, non-overlapping slices (disjoint files/areas) so multiple `pi` workers can run simultaneously without worktree or file conflicts.
-- **Throughput is capped, correctness is not.** Concurrency always stays within `BASALT_MAX_CONCURRENCY` (local `qwen4` slots) and `FACTORY_BURST_CONCURRENCY` (cloud overflow, default **4** — backed by both the Gemini and Claude quota pools), and every worker keeps an isolated `git worktree` branch. Parallelism never means shared branches, racing commits, or exceeding hardware/quota limits — when capacity is exhausted, issues simply stay `ready` until a slot frees up.
+- **Throughput is capped, correctness is not.** Concurrency always stays within `BASALT_MAX_CONCURRENCY` (local `qwen4` slots) and `FACTORY_BURST_CONCURRENCY` (cloud overflow, default **4** — backed by both the Gemini and Claude quota pools), and every worker keeps an isolated `git worktree` branch. Parallelism never means shared branches, racing commits, or exceeding hardware/quota limits — when capacity is exhausted, issues simply stay `ready` until a slot frees up. Live per-tier lock counting (below) keeps these caps respected **across overlapping ticks**, not just within one.
+
+---
+
+## Independent Per-Stage Locks (No Batch Barriers)
+
+The orchestrator deliberately has **no global tick lock**. Instead, every stage and item takes its own independent, **non-blocking** `fcntl.flock` under the factory state directory (`FACTORY_STATE_DIR`, default `/tmp/p4hub-factory/`). A contended lock is never waited on: the losing tick skips that stage cleanly and re-evaluates it on the next 60s tick.
+
+| Lock | Scope | Guarantees |
+| :--- | :--- | :--- |
+| `deploy.lock` | Auto-deploy (`sync_and_deploy_if_needed()`) | Fast-forwards local `main` and rebuilds the container without ever waiting on workers or reviews; an overlapping tick skips the deploy cleanly. |
+| `pr-<num>.lock` | One pull request — shared by CI auto-recovery (`recover_failed_prs()`, tagged `recovery`) and the Neon review/fix loop (`review_single_pr()`, `retry_deferred_review_fix()`, tagged `review`) | The same PR is never recovered, reviewed, or fix-looped concurrently by two ticks, while **distinct PRs run fully concurrently**. Review-tagged locks are counted live across overlapping ticks, so the TOTAL number of in-flight Neon reviews never exceeds `FACTORY_REVIEW_CONCURRENCY` (default **3**): each tick caps its review dispatch to `max(0, FACTORY_REVIEW_CONCURRENCY − active review locks)`, excluding PRs whose locks are already held by other ticks *before* applying that cap so unlocked newly opened PRs are never starved behind in-flight locks. A newly opened, CI-green PR is picked up immediately even while other workers are still running. |
+| `issue-<num>.lock` | One issue dispatch (`process_issue()`) | Never double-dispatches the same issue. While held, the lock file records the worker tier (`basalt` or `burst`), enabling **live slot counting**: each tick counts the `issue-*.lock` flocks currently held per tier, subtracts them from `BASALT_MAX_CONCURRENCY` (2) / `FACTORY_BURST_CONCURRENCY` (4), and skips issues whose lock is already live. A slot freed mid-flight is therefore refillable on the very next tick without waiting for sibling workers to finish. |
+
+Safety properties:
+
+- **No double-dispatch / no double-review:** both guards are non-blocking `fcntl.flock` acquisitions — a tick that cannot take `issue-<N>.lock` or `pr-<N>.lock` skips the item this tick (a clean skip, never a failure).
+- **Caps hold across overlapping ticks:** live tier counting keeps total Basalt and cloud-burst usage within `BASALT_MAX_CONCURRENCY` / `FACTORY_BURST_CONCURRENCY` even when several ticks run at once; the in-process `BASALT_WORKER_SEMAPHORE` additionally caps Basalt within a single tick.
+- **Crash-safe cleanup:** `flock` lives on the open file descriptor and is released by the kernel automatically on process exit or crash — no PID files, no stale-lock surgery. Stale `issue-*.lock` metadata files (detected as unheld while probing) are removed safely.
+- **No flock + unlink double-acquire:** after every successful `flock`, acquisition re-verifies that the lock path still resolves to the locked inode (`os.fstat` vs `os.stat`) and retries on a fresh open if a concurrent stale-lock cleanup unlinked it; the cleaner likewise re-verifies the inode before `unlink()`. Mutual exclusion therefore holds even when probing races acquisition.
+- **No lost updates on shared state:** `FACTORY_PR_RECOVERY_STATE_FILE` / `FACTORY_REVIEW_STATE_FILE` are mutated only through short-lived read-modify-write helpers (`update_pr_recovery_state()` / `update_pr_review_state()`) that take a blocking flock on a sidecar lock file, freshly load the JSON from disk, apply the per-PR mutation, and atomically replace the file (temp file + `os.replace`) — overlapping ticks recovering/reviewing distinct PRs can never clobber each other's attempt counts, round counters, approved SHAs, or deferred fix verdicts.
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `FACTORY_STATE_DIR` | `"/tmp/p4hub-factory"` | Directory holding the independent `deploy.lock`, `issue-<N>.lock`, and `pr-<N>.lock` flocks. |
+| `FACTORY_REVIEW_CONCURRENCY` | `"3"` | Max open PRs under review concurrently across ALL overlapping ticks (live `review`-tagged `pr-<N>.lock` counting caps each tick's dispatch; reviews also run in parallel with Basalt issue dispatch). |
 
 ---
 
@@ -217,7 +243,7 @@ Claude and GPT models  Five Hour Limit Remaining  100%
 | Role | Preferred (Gemini pool) | Fallback (Claude and GPT models pool) | Selection env vars |
 | :--- | :--- | :--- | :--- |
 | **Burst** (issue overflow & Basalt-offline fix commits) | `gemini-helium-medium` | **Claude Sonnet** `claude-sonnet-5-5-medium` | `FACTORY_BURST_MODEL` / `FACTORY_CLAUDE_BURST_MODEL` |
-| **Review** (isolated PR review loop) | `gemini-4-neon-xhigh` | **Claude Opus** `claude-opus-5-5-high` | `FACTORY_REVIEW_MODEL` / `FACTORY_CLAUDE_REVIEW_MODEL` |
+| **Review** (isolated PR review loop) | `gemini-4-neon-medium` | **Claude Opus** `claude-opus-5-5-medium` | `FACTORY_REVIEW_MODEL` / `FACTORY_CLAUDE_REVIEW_MODEL` |
 | **Escalate** (final review-fix round before needs-human) | `gemini-4-neon-medium` | **Claude Opus** `claude-opus-5-5-medium` | `FACTORY_REVIEW_ESCALATE_MODEL` / `FACTORY_CLAUDE_ESCALATE_MODEL` |
 
 Every selection is logged with the chosen model & pool (e.g. `Gemini quota low (8% 5h); falling back to claude-sonnet-5-5-medium (100% 5h)`), and PR review/approval comments name the actual reviewer model, including when it is a Claude fallback.
@@ -232,7 +258,7 @@ Every selection is logged with the chosen model & pool (e.g. `Gemini quota low (
 | `FACTORY_GEMINI_MIN_QUOTA_PCT` | `"10"` | Safety floor: the Gemini pool is skipped when remaining 5-hour or weekly quota drops to or below this percentage. |
 | `FACTORY_CLAUDE_MIN_QUOTA_PCT` | `"10"` | Safety floor for the `Claude and GPT models` fallback pool. |
 | `FACTORY_CLAUDE_BURST_MODEL` | `"claude-sonnet-5-5-medium"` | Claude fallback model for issue bursts. |
-| `FACTORY_CLAUDE_REVIEW_MODEL` | `"claude-opus-5-5-high"` | Claude fallback model for the isolated PR reviewer. |
+| `FACTORY_CLAUDE_REVIEW_MODEL` | `"claude-opus-5-5-medium"` | Claude fallback model for the isolated PR reviewer. |
 | `FACTORY_CLAUDE_ESCALATE_MODEL` | `"claude-opus-5-5-medium"` | Claude fallback model for the final cloud escalation round. |
 | `FACTORY_CLAUDE_COOLDOWN_FILE` | `"/tmp/p4hub-claude-cooldown.json"` | Separate cooldown file for the Claude pool (Gemini uses `FACTORY_GEMINI_COOLDOWN_FILE`). |
 
@@ -242,7 +268,7 @@ Related quota/cooldown settings reused by the failover path: `FACTORY_GEMINI_COO
 
 ## Isolated Gemini Neon (XHigh) PR Review Loop
 
-Every factory PR gets an **adversarial second pair of eyes** before it can merge: a fresh, isolated read-only review by the cloud reviewer — **Gemini Neon (XHigh)** (`gemini-4-neon-xhigh` via `agy --mode plan --sandbox`), or **Claude Opus** (`claude-opus-5-5-high`) when the Gemini quota pool is exhausted or in cooldown — followed by an automatic fix loop back to the local `pi` (`qwen4`) worker whenever changes are requested.
+Every factory PR gets an **adversarial second pair of eyes** before it can merge: a fresh, isolated read-only review by the cloud reviewer — **Gemini Neon (Medium)** (`gemini-4-neon-medium`), or **Claude Opus (Medium)** (`claude-opus-5-5-medium`) when the Gemini quota pool is exhausted or in cooldown — followed by an automatic fix loop back to the local `pi` (`qwen4`) worker whenever changes are requested.
 
 Flow (executed by `review_open_prs()` in `scripts/factory.py` on every factory tick, right after CI auto-recovery):
 
@@ -260,12 +286,57 @@ Because the review gates auto-merge, when `FACTORY_REVIEW_ENABLED` is true the o
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `FACTORY_REVIEW_ENABLED` | `"true"` | Set `"false"`/`"0"` to bypass the review loop and merge immediately. |
-| `FACTORY_REVIEW_MODEL` | `"gemini-4-neon-xhigh"` | Antigravity model used for the isolated reviewer (Gemini pool preferred). |
-| `FACTORY_CLAUDE_REVIEW_MODEL` | `"claude-opus-5-5-high"` | Claude fallback reviewer used when the Gemini quota pool is exhausted or in cooldown. |
+| `FACTORY_REVIEW_MODEL` | `"gemini-4-neon-medium"` | Antigravity model used for the isolated reviewer (Gemini pool preferred). |
+| `FACTORY_CLAUDE_REVIEW_MODEL` | `"claude-opus-5-5-medium"` | Claude fallback reviewer used when the Gemini quota pool is exhausted or in cooldown. |
 | `FACTORY_MAX_REVIEW_ROUNDS` | `"2"` | Max REQUEST_CHANGES fix rounds before escalating to `needs-human`. |
+| `FACTORY_REVIEW_CONCURRENCY` | `"3"` | Max open PRs under review concurrently across all overlapping ticks (each guarded by its own `review`-tagged `pr-<N>.lock`; per-tick dispatch is capped by the live count). |
 | `FACTORY_REVIEW_STATE_FILE` | `"/tmp/p4hub-pr-reviews.json"` | Per-PR round counters and approved/reviewed head SHAs. |
 
 Related settings reused by the loop: `FACTORY_AGY_BIN`, `FACTORY_GEMINI_MIN_QUOTA_PCT`, `FACTORY_CLAUDE_MIN_QUOTA_PCT`, `FACTORY_GEMINI_COOLDOWN_SECONDS`, `FACTORY_GEMINI_COOLDOWN_FILE`, `FACTORY_CLAUDE_COOLDOWN_FILE`, `FACTORY_REVIEW_ESCALATE_MODEL`, `FACTORY_CLAUDE_ESCALATE_MODEL`, `FACTORY_AUTO_MERGE`, `BASALT_MODEL`.
+
+---
+
+## DIRTY PR Auto-Update & Conflict Resolution
+
+Parallel factory PRs that touch overlapping files (`backend/src/api.rs`, `backend/src/mcp.rs`, `backend/src/p4/mod.rs`, `frontend/src/App.tsx`, …) routinely turn **`mergeStateStatus: DIRTY`** the moment a sibling PR merges into `main` — even when they were already `APPROVED`. Instead of leaving them stuck until a human rebases, `recover_dirty_prs()` in `scripts/factory.py` auto-updates them on every tick, concurrently with reviews and issue dispatch (parallelize-first: distinct PRs update in parallel, each guarded by its own `pr-<N>.lock`):
+
+1. **Detection:** every open factory PR whose `mergeStateStatus` is `DIRTY` (or `mergeable == CONFLICTING`) is a candidate; the tick first fetches `origin/main` once and records its SHA.
+2. **Bounded tracker:** attempts are tracked **per PR + origin/main SHA** in `FACTORY_CONFLICT_RECOVERY_STATE_FILE`, capped by `FACTORY_MAX_CONFLICT_ATTEMPTS` (default `2`), so a genuinely stuck conflict can never loop forever.
+3. **Clean merge — zero LLM tokens:** the branch is checked out in a detached worktree (`git worktree add --detach`) and a plain `git merge --no-edit origin/main` is attempted first. When it merges cleanly and the full verification gate passes, `HEAD:<branch>` is pushed immediately — no worker, no tokens.
+4. **Conflicted merge — worker resolution:** when git reports conflict markers, the conflicted file list (`git diff --diff-filter=U`) plus the merge diff context is sent to a conflict-resolution worker — local Basalt `pi` (`qwen4`) preferred, cloud burst when Basalt is offline, escalate-role cloud model as the final-attempt fallback — which must integrate BOTH sides (PR feature + latest `main`), pass the full verification gate (`cargo fmt --check` / `clippy` / `test`, `pnpm typecheck/test/build`, Python tests), after which the resolution is committed and pushed.
+5. **Re-arm auto-merge:** once pushed, GitHub auto-merge (squash) is re-armed with the `in clean status` immediate-merge fallback, so approved PRs with green CI merge without human intervention.
+6. **Exhaustion guard:** if conflicts survive `FACTORY_MAX_CONFLICT_ATTEMPTS`, the linked issue is labeled `needs-human` with a concise comment listing the conflicting files (the PR is commented too when there is no linked issue).
+
+### Conflict Recovery Environment Variables
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `FACTORY_CONFLICT_RECOVERY` | `"true"` | Set `"false"`/`"0"` to disable DIRTY-PR auto-update entirely. |
+| `FACTORY_MAX_CONFLICT_ATTEMPTS` | `"2"` | Max conflict-resolution attempts per PR + origin/main SHA before `needs-human`. |
+| `FACTORY_CONFLICT_RECOVERY_STATE_FILE` | `"/tmp/p4hub-pr-conflicts.json"` | Bounded per-PR + main-SHA attempt tracker (cross-process locked read-modify-write). |
+| `FACTORY_CONFLICT_DIFF_MAX_CHARS` | `"120000"` | Truncation cap for the merge diff context injected into the worker prompt. |
+
+---
+
+## Closed-Loop Review Distiller & Budgeted `docs/LESSONS_LEARNED.md`
+
+The factory learns from its own review history so local `qwen4` (and cloud burst) workers stop repeating the same mistakes across PRs:
+
+- **`docs/LESSONS_LEARNED.md`** is the factory's in-repo memory: concise sections (`Rust / Axum`, `React / TypeScript`, `Perforce / p4 -ztag`, `Shell / Docker`, `Factory`) with a **strict budget of <= 80 lines**, enforced both by a hygiene unit test in `scripts/test_factory.py` and by `enforce_lessons_budget()` in `scripts/factory.py`. `AGENTS.md` references it, and `lessons_prompt_block()` injects its contents (or an explicit read instruction when the file is unavailable) into **every** `pi` / `agy` worker prompt: issue dispatch (`build_prompt()`), CI auto-recovery (`build_recovery_prompt()`), and review-fix rounds (`build_review_fix_prompt()`). It is cheap to inject precisely because the budget caps it.
+- **Trigger:** when a factory PR that previously received `REQUEST_CHANGES` reviews is finally `APPROVED` by the isolated reviewer, `review_single_pr()` — strictly *after* GitHub auto-merge has been armed — runs the optional Distiller (`distill_lessons_from_pr()`), guarded per PR by `rounds >= 1` and a `distilled_sha` marker in `FACTORY_REVIEW_STATE_FILE` so a PR is distilled at most once.
+- **Distiller step:** the accumulated REQUEST_CHANGES findings (persisted as `last_findings` in the review state and appended round over round within an 8000-char cap, so an early round's architectural finding is never overwritten by a later minor nit) plus the current `docs/LESSONS_LEARNED.md` — read from a freshly fetched `origin/main:docs/LESSONS_LEARNED.md` (falling back to the local copy) so a stale checkout can never revert recently merged lessons — are sent to an **escalate-role** cloud model (`select_cloud_model("escalate")` — Gemini preferred, Claude fallback) via `agy --json-schema`, which must reply with strict JSON `{ "should_update": bool, "summary": str, "updated_markdown": str }`. One-off typos, PR-specific bugs, and rules already covered yield `should_update: false` (a clean no-op).
+- **On `should_update: true`:** the returned markdown is deduped/compacted to stay strictly <= 80 lines (output that would drop a required section heading after truncation is rejected rather than opened as a CI-breaking PR), committed on a `factory/lessons-pr-<N>` branch, and opened as a small `docs: distill lessons from PR #<N>` PR that goes through normal CI + review + auto-merge like every other factory PR: `fetch_open_factory_prs()` also lists `factory/lessons-pr-<N>` branches, the isolated reviewer reviews them (against the distillation PR description, since they have no linked issue), and immediate auto-merge is armed only when `FACTORY_REVIEW_ENABLED=false` — exactly matching feature PRs. A lessons PR never distills itself.
+- **Never blocks the feature PR:** distillation is best-effort — it runs after auto-merge is armed, quota/model/git/gh failures are logged and swallowed (quota errors still record the pool cooldown), and an exhausted quota or a crashed Distiller can never fail or delay the original feature PR.
+
+### Distiller Environment Variables
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `FACTORY_DISTILL_LESSONS` | `"true"` | Set `"false"`/`"0"` to disable post-approval lesson distillation entirely. |
+| `FACTORY_LESSONS_FILE` | `"<repo>/docs/LESSONS_LEARNED.md"` | Path of the budgeted lessons memory injected into worker prompts and updated by the Distiller. |
+| `FACTORY_LESSONS_MAX_LINES` | `"80"` | Strict line budget for `docs/LESSONS_LEARNED.md` (enforced by the hygiene test and `enforce_lessons_budget()`). |
+
+The Distiller reuses the existing escalate-role quota settings (`FACTORY_REVIEW_ESCALATE_MODEL` / `FACTORY_CLAUDE_ESCALATE_MODEL`, quota floors, cooldown files) — it never consumes a dedicated quota pool.
 
 ---
 
@@ -288,7 +359,25 @@ Consequence for contributors and factory workers: any observability requirement 
 - `tier:local` *(default)* — Route to `pi` + Basalt `qwen4`.
 - `tier:cloud` — Route directly to Antigravity (**Gemini Neon**) via `FACTORY_ESCALATE_CMD` (see [Phase 4 Hybrid Escalation Hook](#phase-4-hybrid-escalation-hook-factory_escalate_cmd)). If the hook is not configured, the orchestrator skips the issue with a log line.
 - `burst-ok` — Allowed to overflow to the cloud burst pool (**Gemini Helium**, falling back to **Claude Sonnet**) if Basalt is saturated.
-- `needs-human` — Applied automatically if a worker exhausts retries or hits an ambiguity.
+- `needs-human` — Applied automatically if a worker exhausts retries or hits an ambiguity, or if the dependency DAG scheduler detects a dependency cycle (see below).
+
+---
+
+## Dynamic Issue Dependency DAG Scheduler
+
+Interdependent issues no longer need humans to manually hold back the `ready` label: an issue may be labeled `ready` immediately at creation time and the factory automatically holds it until its upstream work merges.
+
+- **Dependency directives:** an issue body can declare upstreams with `Depends-On: #98` or `Blocked-By: #97, #98` (case-insensitive, comma-separated). Only references on directive lines count — stray `#123` mentions in prose are ignored, and self-references are dropped.
+- **Frontier gating per tick:** on every dispatch tick the orchestrator builds the DAG over open `ready` issues (upstream states fetched concurrently), dispatches only the **unblocked frontier** (issues whose upstreams are all closed/merged) up to the normal Basalt + burst concurrency caps, and holds blocked issues with a clear log line — they keep `ready` and are re-evaluated on the very next tick, so an issue dispatches automatically once its upstream PR merges.
+- **Cycle detection:** upstreams are resolved recursively (bounded by `FACTORY_DEP_MAX_RESOLVE`) and the DAG is verified acyclic each tick using Tarjan's strongly connected components algorithm, so every cycle member is deterministically reported regardless of traversal order. Issues on a dependency cycle can never unblock, so each cycle member gets an explanatory comment and the `needs-human` label — idempotently (issues already carrying `needs-human` are never re-commented) and only for allowlisted maintainers' issues (public-repo trust boundary: the factory never comments on or labels non-allowlisted issues). A human fixes the declarations (or closes/merges one issue) and removes the label to re-queue; a `ready` issue that merely depends on a cycle member stays held and dispatches automatically once the cycle is resolved.
+- **Safe holds:** unfetchable or unknown upstreams are treated as still open, so an issue is never dispatched ahead of an unverifiable dependency. `FACTORY_DAG_ENABLED=false` disables the scheduler entirely.
+- **Visualization:** `python3 scripts/factory.py --dag` renders the active DAG as ASCII + a Mermaid snippet, annotating each node as `ready`, `blocked` (with the upstreams it waits on), `in-progress`, `in-review` (open factory PR), `merged`, `cycle`, or `open`.
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `FACTORY_DAG_ENABLED` | `"true"` | Enable/disable the dependency DAG scheduler. |
+| `FACTORY_DEP_MAX_RESOLVE` | `"100"` | Max upstream issue fetches per tick for recursive DAG resolution. |
+| `FACTORY_DEP_FETCH_CONCURRENCY` | `"8"` | Concurrent upstream issue state fetches. |
 
 ---
 
