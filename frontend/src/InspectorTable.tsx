@@ -232,6 +232,7 @@ export default function InspectorTable<T>({
       key: COMMIT_SERVER_KEY,
       label: 'Commit Server',
       sortable: true,
+      searchable: false,
       value: (row) => primaryCommitServerId(row as CommitServerIdentity),
       render: (row) => (
         <CommitServerBadge commitServer={primaryCommitServerId(row as CommitServerIdentity)} />

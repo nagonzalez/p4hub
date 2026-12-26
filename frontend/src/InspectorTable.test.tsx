@@ -253,6 +253,21 @@ describe('InspectorTable', () => {
     expect(banner.textContent).not.toMatch(/from\s*:|from\s*$/);
   });
 
+  it('excludes the auto-generated Commit Server column from text search', async () => {
+    const user = userEvent.setup();
+    render(
+      <InspectorTable
+        rows={FIXTURE_ROWS}
+        columns={COUNTER_COLUMNS}
+        title="Server Counters"
+        searchLabel="Search counters"
+      />,
+    );
+
+    await user.type(screen.getByRole('searchbox', { name: /search counters/i }), 'p4-commit-02');
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+  });
+
   it('exports the currently filtered rows as JSON and CSV', async () => {
     const user = userEvent.setup();
     const createObjectURL = vi.fn((_blob: Blob) => 'blob:mock-url');
