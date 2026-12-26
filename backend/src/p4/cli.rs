@@ -5,9 +5,9 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
     validate_commit_group_label, validate_depot_name, validate_sizes_path, Changelist,
-    ClientWorkspace, Depot, HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult,
-    Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
+    ClientWorkspace, Depot, DiskSpace, HealthStatus, License, MonitorProcess, P4Client, P4Error,
+    P4Group, P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole,
+    SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -1335,6 +1335,48 @@ pub fn upgrade_from_record(record: &HashMap<String, String>) -> Option<UpgradeSt
     })
 }
 
+/// Maps one `p4 -ztag diskspace` record onto a typed [`DiskSpace`],
+/// preserving every field reported by real `p4 -ztag diskspace` output:
+/// `type` (the filesystem type, e.g. `external`), `size`, `used`, and
+/// `avail` (byte counts), `usedPct` (the raw used percentage), and
+/// `mountPoint`.
+///
+/// Servers may omit individual fields (and `mountPoint` on some platforms),
+/// so those stay optional and a non-numeric byte count stays `None` instead
+/// of failing the record. Records reporting none of the disk fields are not
+/// diskspace records and are skipped. [`DiskSpace::commit_server`] is stamped
+/// by the multi-commit fan-out in [`P4Client::list_diskspace`](super::P4Client::list_diskspace).
+pub fn diskspace_from_record(record: &HashMap<String, String>) -> Option<DiskSpace> {
+    let filesystem_type = ztag_field(record, &["type", "Type"]).map(str::to_string);
+    let size = ztag_field(record, &["size", "Size"]).and_then(|value| value.parse::<i64>().ok());
+    let used = ztag_field(record, &["used", "Used"]).and_then(|value| value.parse::<i64>().ok());
+    let avail = ztag_field(record, &["avail", "Avail", "free", "Free"])
+        .and_then(|value| value.parse::<i64>().ok());
+    let used_pct = ztag_field(record, &["usedPct", "UsedPct"]).map(str::to_string);
+    let mount_point =
+        ztag_field(record, &["mountPoint", "MountPoint", "mount"]).map(str::to_string);
+    if filesystem_type.is_none()
+        && size.is_none()
+        && used.is_none()
+        && avail.is_none()
+        && used_pct.is_none()
+        && mount_point.is_none()
+    {
+        return None;
+    }
+    Some(DiskSpace {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        filesystem_type: filesystem_type.unwrap_or_default(),
+        size,
+        used,
+        avail,
+        used_pct,
+        mount_point,
+    })
+}
+
 /// Maps one `p4 -ztag users` record onto a typed [`P4User`], preserving
 /// every field reported by real `p4 -ztag users` output.
 ///
@@ -2128,6 +2170,95 @@ impl P4Client for CliP4Client {
         Ok(upgrades)
     }
 
+    /// Runs `p4 -ztag diskspace` concurrently across every configured commit
+    /// server (Parallelize-First) and merges the results in each server's
+    /// reported order, tagging every entry with the `ServerID` and commit
+    /// group of the connection it came from.
+    ///
+    /// A commit server that refuses the command (e.g. the connected user
+    /// lacks `super`/`admin` permission) is logged and skipped so it never
+    /// breaks the other servers' results. Only when **every** configured
+    /// commit server failed does the first failure propagate — a healthy
+    /// server reporting zero filesystems is a valid empty result. Strictly
+    /// read-only: the query never invokes interactive or mutating flags.
+    async fn list_diskspace(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<DiskSpace>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected = Self::selected_targets(&targets, commit_servers);
+
+        // Parallelize-First: fan the read-only diskspace query out to every
+        // selected commit server concurrently instead of awaiting each server
+        // sequentially. Completion order is arbitrary, so results are
+        // re-ordered by target index to keep merged output deterministic.
+        let mut probes = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            let port = target.port.clone();
+            let id = target.id.clone();
+            let commit_group = target.commit_group.clone();
+            probes.spawn(async move {
+                // Strictly read-only: `p4 diskspace` only reports filesystem
+                // disk usage; it never mutates server state.
+                let result = client.run_ztag(port.as_deref(), &["diskspace"]).await;
+                (index, id, commit_group, result)
+            });
+        }
+        let mut ordered: Vec<(
+            usize,
+            String,
+            String,
+            Result<Vec<HashMap<String, String>>, P4Error>,
+        )> = Vec::with_capacity(probes.len());
+        while let Some(probed) = probes.join_next().await {
+            ordered.push(probed.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 diskspace probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _, _, _)| *index);
+
+        let mut entries = Vec::new();
+        let mut first_error: Option<P4Error> = None;
+        let mut succeeded = 0;
+        let mut failed = 0;
+        for (_, id, commit_group, result) in ordered {
+            match result {
+                Ok(records) => {
+                    succeeded += 1;
+                    for record in &records {
+                        let Some(mut entry) = diskspace_from_record(record) else {
+                            continue;
+                        };
+                        entry.commit_server.clone_from(&id);
+                        entry.commit_group.clone_from(&commit_group);
+                        entry.server_id.clone_from(&id);
+                        entries.push(entry);
+                    }
+                }
+                Err(err) => {
+                    failed += 1;
+                    tracing::warn!(
+                        commit_server = %id,
+                        %err,
+                        "p4 -ztag diskspace failed; skipping commit server"
+                    );
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        if succeeded == 0 && failed > 0 {
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+        }
+
+        // Filesystem order is meaningful (each server reports its filesystems
+        // in a stable order), so the merged list keeps the per-server order
+        // with commit servers concatenated in configured order.
+        Ok(entries)
+    }
+
     /// Runs `p4 -ztag users` concurrently across every configured commit
     /// server (Parallelize-First) and merges the results, tagging each user
     /// with the `ServerID` of the connection it came from.
@@ -2482,13 +2613,13 @@ fn resolve_commit_group_target<'a>(
 mod tests {
     use super::{
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
-        depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
-        license_from_record, merge_licenses, monitor_from_record, node_from_info,
-        parse_protect_entry, parse_ztag, path_size_from_record, protect_table_from_record,
-        resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
-        server_role_from_services, server_role_from_type, stream_from_record, trigger_from_entry,
-        triggers_from_record, upgrade_from_record, user_from_record, CommitServerTarget,
-        HealthStatus, ServerRole,
+        depot_from_record, diskspace_from_record, group_from_record, is_permission_error,
+        is_property_permission_error, license_from_record, merge_licenses, monitor_from_record,
+        node_from_info, parse_protect_entry, parse_ztag, path_size_from_record,
+        protect_table_from_record, resolve_commit_group_target, server_node_from_record,
+        server_role_from_service_token, server_role_from_services, server_role_from_type,
+        stream_from_record, trigger_from_entry, triggers_from_record, upgrade_from_record,
+        user_from_record, CommitServerTarget, HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -6432,6 +6563,219 @@ esac"#,
                 Err(P4Error::CommandFailed(_))
             ));
         }
+
+        /// `list_diskspace` shells out to the strictly read-only
+        /// `p4 -ztag diskspace` on every configured commit server, fans the
+        /// queries out concurrently, attributes each filesystem entry to its
+        /// commit server, and preserves each server's reported filesystem
+        /// order. Blank lines between records never split them.
+        #[tokio::test]
+        async fn list_diskspace_fans_out_read_only_and_attributes_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let args_file = std::env::temp_dir().join("p4hub-fake-p4-diskspace-args.txt");
+            let _ = std::fs::remove_file(&args_file);
+            // Quoted so temp paths with spaces cannot break the shell command.
+            let args_path = args_file.to_string_lossy();
+            let binary = write_fake_p4(
+                "diskspace-fan-out",
+                &format!(
+                    r#"printf '%s\n' "$*" >> '{args_path}'
+case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*diskspace*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... type external' \
+    '... size 916109312' \
+    '... used 87539712' \
+    '... avail 828569600' \
+    '... usedPct 9.56' \
+    '... mountPoint /opt/perforce/servers/commit-a' \
+    '' \
+    '... type ext4' \
+    '... size 462755328' \
+    '... used 5242880' \
+    '... avail 457512448' \
+    '... usedPct 1.12' \
+    '... mountPoint /var/opt/perforce/journal' ;;
+  *) printf '%s\n' \
+    '... type external' \
+    '... size 1073741824' \
+    '... used 214748364' \
+    '... avail 858993460' \
+    '... usedPct 20.00' \
+    '... mountPoint /opt/perforce/servers/commit-b' ;;
+  esac ;;
+esac"#
+                ),
+            );
+            let client = multi_commit_client(binary);
+
+            let entries = client.list_diskspace(None).await.expect("diskspace");
+            // Per-server filesystem order is preserved and commit servers
+            // are concatenated in configured order (commit-a's entries first).
+            let attributed: Vec<(&str, &str, Option<&str>)> = entries
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.commit_server.as_str(),
+                        entry.filesystem_type.as_str(),
+                        entry.mount_point.as_deref(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                attributed,
+                vec![
+                    (
+                        "commit-a",
+                        "external",
+                        Some("/opt/perforce/servers/commit-a")
+                    ),
+                    ("commit-a", "ext4", Some("/var/opt/perforce/journal")),
+                    (
+                        "commit-b",
+                        "external",
+                        Some("/opt/perforce/servers/commit-b")
+                    ),
+                ]
+            );
+            for entry in &entries {
+                assert_eq!(entry.commit_group, entry.commit_server);
+                assert_eq!(entry.server_id, entry.commit_server);
+            }
+            // Fully populated records map every field of the real
+            // `p4 -ztag diskspace` schema.
+            assert_eq!(entries[0].size, Some(916_109_312));
+            assert_eq!(entries[0].used, Some(87_539_712));
+            assert_eq!(entries[0].avail, Some(828_569_600));
+            assert_eq!(entries[0].used_pct.as_deref(), Some("9.56"));
+            assert_eq!(entries[1].size, Some(462_755_328));
+            assert_eq!(entries[1].used, Some(5_242_880));
+            assert_eq!(entries[1].used_pct.as_deref(), Some("1.12"));
+            assert_eq!(entries[2].size, Some(1_073_741_824));
+
+            // The query is strictly read-only and identical on every server.
+            let args = std::fs::read_to_string(&args_file).expect("read captured args");
+            let diskspace_calls: Vec<&str> = args
+                .lines()
+                .filter(|line| line.contains("diskspace"))
+                .collect();
+            assert_eq!(diskspace_calls.len(), 2, "captured args: {args}");
+            for call in &diskspace_calls {
+                assert!(
+                    call.ends_with("-ztag diskspace"),
+                    "diskspace call must be read-only: {call}"
+                );
+            }
+
+            // `commitServer` filters narrow the fan-out like every other list.
+            let filtered = client
+                .list_diskspace(Some(&filters(" commit-b ")))
+                .await
+                .expect("filtered diskspace");
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].commit_server, "commit-b");
+
+            let _ = std::fs::remove_file(&args_file);
+        }
+
+        /// `p4 diskspace` may require `super`/`admin` access: a commit server
+        /// refusing the command is skipped with a warning so the other
+        /// servers' results survive; only when every server refuses does the
+        /// failure propagate, and a healthy server reporting zero
+        /// filesystems must return `Ok([])`.
+        #[tokio::test]
+        async fn list_diskspace_tolerates_permission_denied_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "diskspace-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*diskspace*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... type external' \
+    '... size 916109312' \
+    '... used 87539712' \
+    '... avail 828569600' \
+    '... usedPct 9.56' \
+    '... mountPoint /opt/perforce/servers/commit-a' ;;
+  *)
+    echo 'User not authorized to run "p4 diskspace".' >&2
+    exit 1 ;;
+  esac ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            // The refused commit server is skipped; commit-a's entries still
+            // come back cleanly.
+            let entries = client.list_diskspace(None).await.expect("diskspace");
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].commit_server, "commit-a");
+            assert_eq!(entries[0].filesystem_type, "external");
+
+            // A filter selecting only the refusing server has nothing to
+            // return: the single failure propagates instead of an empty 200.
+            assert!(matches!(
+                client.list_diskspace(Some(&filters("commit-b"))).await,
+                Err(P4Error::CommandFailed(_))
+            ));
+
+            // A healthy commit server that legitimately reports zero
+            // filesystems must return `Ok([])`, never the other server's
+            // permission error (regression guard mirroring the monitor
+            // empty-result lesson).
+            let empty_ok = write_fake_p4(
+                "diskspace-empty-ok",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*diskspace*)
+  case "$*" in
+  *p4a*) : ;;
+  *)
+    echo 'User not authorized to run "p4 diskspace".' >&2
+    exit 1 ;;
+  esac ;;
+esac"#,
+            );
+            let client = multi_commit_client(empty_ok);
+            let entries = client.list_diskspace(None).await.expect("healthy empty");
+            assert!(entries.is_empty());
+
+            // When every commit server refuses, the first failure propagates.
+            let binary = write_fake_p4(
+                "diskspace-denied-all",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*diskspace*)
+  echo 'User not authorized to run "p4 diskspace".' >&2
+  exit 1 ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+            assert!(matches!(
+                client.list_diskspace(None).await,
+                Err(P4Error::CommandFailed(_))
+            ));
+        }
     }
 
     #[test]
@@ -6491,5 +6835,83 @@ esac"#,
         assert_eq!(table.sub_protections, None);
         assert_eq!(table.protections.len(), 1);
         assert_eq!(table.protections[0].access, "write");
+    }
+
+    /// Realistic `p4 -ztag diskspace` fixture shaped like verbatim Helix
+    /// Core server output: two filesystem records separated by a blank line,
+    /// which the single holistic parser must tolerate.
+    const DISKSPACE_FIXTURE: &str = "\
+... type external
+... size 916109312
+... used 87539712
+... avail 828569600
+... usedPct 9.56
+... mountPoint /opt/perforce/servers/commit-a
+
+... type ext4
+... size 462755328
+... used 5242880
+... avail 457512448
+... usedPct 1.12
+... mountPoint /var/opt/perforce/journal
+";
+
+    #[test]
+    fn parse_ztag_diskspace_fixture_keeps_full_field_set() {
+        // Realistic multi-record `p4 -ztag diskspace` output must parse into
+        // one typed entry per filesystem with the complete real field set.
+        let records = parse_ztag(DISKSPACE_FIXTURE);
+        assert_eq!(records.len(), 2);
+
+        let root = diskspace_from_record(&records[0]).expect("first diskspace record");
+        assert_eq!(root.filesystem_type, "external");
+        assert_eq!(root.size, Some(916_109_312));
+        assert_eq!(root.used, Some(87_539_712));
+        assert_eq!(root.avail, Some(828_569_600));
+        assert_eq!(root.used_pct.as_deref(), Some("9.56"));
+        assert_eq!(
+            root.mount_point.as_deref(),
+            Some("/opt/perforce/servers/commit-a")
+        );
+
+        let journal = diskspace_from_record(&records[1]).expect("second diskspace record");
+        assert_eq!(journal.filesystem_type, "ext4");
+        assert_eq!(journal.size, Some(462_755_328));
+        assert_eq!(journal.used, Some(5_242_880));
+        assert_eq!(journal.avail, Some(457_512_448));
+        assert_eq!(journal.used_pct.as_deref(), Some("1.12"));
+        assert_eq!(
+            journal.mount_point.as_deref(),
+            Some("/var/opt/perforce/journal")
+        );
+    }
+
+    #[test]
+    fn diskspace_record_maps_partial_and_minimal_fields() {
+        // A record that only reports its filesystem type keeps every
+        // optional field absent instead of failing or fabricating defaults.
+        let minimal = HashMap::from([("type".to_string(), "external".to_string())]);
+        let entry = diskspace_from_record(&minimal).expect("type-only record");
+        assert_eq!(entry.filesystem_type, "external");
+        assert_eq!(entry.size, None);
+        assert_eq!(entry.used, None);
+        assert_eq!(entry.avail, None);
+        assert_eq!(entry.used_pct, None);
+        assert_eq!(entry.mount_point, None);
+
+        // A record whose byte counts are non-numeric keeps those fields
+        // `None` instead of failing the whole record.
+        let non_numeric = HashMap::from([
+            ("type".to_string(), "external".to_string()),
+            ("size".to_string(), "unavailable".to_string()),
+        ]);
+        let entry = diskspace_from_record(&non_numeric).expect("non-numeric record");
+        assert_eq!(entry.filesystem_type, "external");
+        assert_eq!(entry.size, None);
+
+        // A record reporting none of the disk fields is not a diskspace
+        // record and must be skipped.
+        let unrelated = HashMap::from([("User".to_string(), "alice".to_string())]);
+        assert!(diskspace_from_record(&unrelated).is_none());
     }
 }

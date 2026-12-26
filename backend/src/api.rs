@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
-    normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, License, MonitorProcess,
-    P4Client, P4Error, P4Group, P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream,
-    TopologySnapshot, Trigger, UpgradeStep,
+    normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, DiskSpace, License,
+    MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectTable,
+    SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -75,6 +75,7 @@ pub struct CacheTtlResponse {
     pub clients_secs: u64,
     pub groups_secs: u64,
     pub upgrades_secs: u64,
+    pub diskspace_secs: u64,
 }
 
 #[derive(Serialize)]
@@ -101,6 +102,7 @@ fn cache_status(client: &CachedP4Client) -> CacheStatusResponse {
             clients_secs: ttls.clients.as_secs(),
             groups_secs: ttls.groups.as_secs(),
             upgrades_secs: ttls.upgrades.as_secs(),
+            diskspace_secs: ttls.diskspace.as_secs(),
         },
     }
 }
@@ -402,6 +404,42 @@ pub async fn upgrades(
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })?;
     Ok((cache_headers(outcome, backend), Json(upgrades)))
+}
+
+/// Reports read-only Perforce server filesystem disk usage across every
+/// configured commit server.
+///
+/// Backed by the strictly read-only `p4 -ztag diskspace` command: it never
+/// mutates server state, it only reports filesystem disk usage. Each entry
+/// carries its originating `commitServer` / `commitGroup` / `serverId`
+/// identity plus the real `p4 -ztag diskspace` field set (`type`, `size`,
+/// `used`, `avail`, `usedPct`, `mountPoint`).
+///
+/// Supports the shared `?commitServer=` / `?commitGroup=` filters and
+/// `?refresh=true` cache bypass like every other cached GET endpoint. `p4
+/// diskspace` may require `super`/`admin` access: a commit server that
+/// refuses it is logged and skipped by the provider instead of failing the
+/// whole request; only when every configured commit server failed does the
+/// request fail (a healthy server reporting zero filesystems returns
+/// `200 []`).
+pub async fn diskspace(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<DiskSpace>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (diskspace, outcome, backend) = state
+        .p4
+        .list_diskspace_cached(commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(diskspace)))
 }
 
 #[derive(Debug, Deserialize)]

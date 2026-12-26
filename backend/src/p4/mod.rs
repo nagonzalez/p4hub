@@ -509,6 +509,48 @@ pub struct UpgradeStep {
     pub finished: Option<i64>,
 }
 
+/// One read-only Perforce server filesystem disk usage entry, as reported by
+/// the strictly read-only `p4 -ztag diskspace` command.
+///
+/// The fields mirror the real Helix Core `p4 -ztag diskspace` ztag schema:
+/// `type` (the filesystem type, e.g. `external`), `size`/`used`/`avail`
+/// (byte counts), `usedPct` (the raw used percentage as reported by p4), and
+/// `mountPoint`. Servers may omit individual fields (and `mountPoint` on
+/// some platforms), so those stay optional.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskSpace {
+    /// Identifier of the commit server reporting this disk usage entry
+    /// (`ServerID`).
+    ///
+    /// p4hub is multi-commit-server first: every Perforce entity carries the
+    /// originating commit server so list views can show and filter by it.
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this disk usage entry's commit
+    /// server belongs to; `?commitGroup=` / `?commitServer=` filters match
+    /// it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server reporting this disk usage entry.
+    pub server_id: String,
+    /// Filesystem type reported by `p4 -ztag diskspace` (`type`, e.g.
+    /// `external`); empty when the server omits it.
+    pub filesystem_type: String,
+    /// Total filesystem size in bytes (`size`); optional when the server
+    /// omits it or reports a non-numeric value.
+    pub size: Option<i64>,
+    /// Used space in bytes (`used`); optional when the server omits it.
+    pub used: Option<i64>,
+    /// Available space in bytes (`avail`); optional when the server omits
+    /// it.
+    pub avail: Option<i64>,
+    /// Raw `usedPct` used percentage exactly as reported by p4 (e.g.
+    /// `9.56`); optional when the server omits it.
+    pub used_pct: Option<String>,
+    /// Filesystem mount point (`mountPoint`); optional because servers may
+    /// omit it on some platforms.
+    pub mount_point: Option<String>,
+}
+
 /// A Perforce user as reported by `p4 -ztag users`, tagged with the commit
 /// server that reported it.
 ///
@@ -1041,6 +1083,20 @@ pub trait P4Client: Send + Sync {
         &self,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<UpgradeStep>, P4Error>;
+    /// Reports read-only Perforce server filesystem disk usage
+    /// (`p4 -ztag diskspace`) across every configured commit server, each
+    /// entry attributed to the commit server that reported it.
+    ///
+    /// Strictly read-only: implementations must never invoke interactive or
+    /// mutating `p4` flags. Commit servers that refuse the command (e.g.
+    /// insufficient `super`/`admin` permissions) are skipped individually
+    /// and never break the other servers' results. `commit_servers`
+    /// optionally limits the fan-out to the given commit server
+    /// identifiers; `None` queries every configured server.
+    async fn list_diskspace(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<DiskSpace>, P4Error>;
     /// Lists Perforce users across every configured commit server, each
     /// attributed to the commit server that reported it.
     ///

@@ -738,6 +738,75 @@ curl "http://localhost:8080/api/v1/upgrades?refresh=true"
 
 ---
 
+## `GET /api/v1/diskspace`
+
+Reports read-only Perforce server filesystem disk usage (backed by the
+strictly read-only `p4 -ztag diskspace`) across every configured commit
+server. The command never mutates server state; it only reports filesystem
+disk usage. Each entry is attributed to the commit server that reported it,
+and each server's filesystems keep the server's reported order (commit
+servers are concatenated in configured order).
+
+`p4 diskspace` may require `super`/`admin` access. Commit servers that refuse
+the command are logged and skipped individually, so one restricted server
+never hides the results of the others. The endpoint only fails with `502`
+when **every** configured commit server failed — a healthy server reporting
+zero filesystems returns `200 []`.
+
+Like every other cached GET endpoint, responses carry `X-Cache`
+(`HIT`/`MISS`/`BYPASS`) and `X-Cache-Backend` (`valkey`/`moka`) headers, and
+`?refresh=true` bypasses the cache read while refreshing the entry.
+
+**Query parameters**
+
+| Parameter      | Type   | Required | Description                                                              |
+|----------------|--------|----------|--------------------------------------------------------------------------|
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
+| `commitGroup`  | string | no       | Commit group filter matching an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+| `refresh`      | string | no       | `true`/`1`/`yes` bypasses the cache read and refreshes the entry.        |
+
+**Example request**
+
+```bash
+curl http://localhost:8080/api/v1/diskspace
+curl "http://localhost:8080/api/v1/diskspace?commitServer=commit-eu-central"
+curl "http://localhost:8080/api/v1/diskspace?refresh=true"
+```
+
+**Example response** — `200 OK`
+
+```json
+[
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "filesystemType": "external",
+    "size": 916109312,
+    "used": 87539712,
+    "avail": 828569600,
+    "usedPct": "9.56",
+    "mountPoint": "/opt/perforce/servers/commit-us-west"
+  }
+]
+```
+
+`DiskSpace` fields (mirroring the real `p4 -ztag diskspace` field set):
+
+| Field            | Type            | Description                                                        |
+|------------------|-----------------|--------------------------------------------------------------------|
+| `commitServer`   | string          | Identifier of the commit server reporting this disk usage entry.     |
+| `commitGroup`    | string          | Commit group (commit root `ServerID`) the commit server belongs to. |
+| `serverId`       | string          | `ServerID` of the reporting commit server.                          |
+| `filesystemType` | string          | Filesystem type (`type`, e.g. `external`); empty when the server omits it. |
+| `size`           | integer \| null | Total filesystem size in bytes (`size`); `null` when not reported.   |
+| `used`           | integer \| null | Used space in bytes (`used`); `null` when not reported.             |
+| `avail`          | integer \| null | Available space in bytes (`avail`); `null` when not reported.       |
+| `usedPct`        | string \| null  | Raw `usedPct` percentage exactly as reported by p4; `null` when not reported. |
+| `mountPoint`     | string \| null  | Filesystem mount point (`mountPoint`); `null` when not reported.    |
+
+---
+
 ## Endpoint summary
 
 | Method | Path                 | Description                                  |
@@ -751,3 +820,4 @@ curl "http://localhost:8080/api/v1/upgrades?refresh=true"
 | GET    | `/api/v1/license`    | Read-only merged license spec and usage per commit server, with `?commitServer=` filter. |
 | GET    | `/api/v1/monitor`    | Monitored server processes (read-only `p4 monitor show`), with `?commitServer=` filter. |
 | GET    | `/api/v1/upgrades`   | Server upgrade steps (read-only `p4 upgrades`), with `?commitServer=` and `?refresh=` support. |
+| GET    | `/api/v1/diskspace`  | Server filesystem disk usage (read-only `p4 diskspace`), with `?commitServer=` and `?refresh=` support. |

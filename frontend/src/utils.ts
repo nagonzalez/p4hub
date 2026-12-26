@@ -1,6 +1,7 @@
 import type {
   Changelist,
   ClientWorkspace,
+  DiskSpace,
   License,
   MonitorProcess,
   P4Group,
@@ -178,6 +179,19 @@ export function upgradeMatchesQuery(step: UpgradeStep, query: string): boolean {
   return (
     step.upgrade.toLowerCase().includes(needle) ||
     step.state.toLowerCase().includes(needle)
+  );
+}
+
+/** Case-insensitive disk space search across mount point, filesystem type, and commit server. */
+export function diskspaceMatchesQuery(entry: DiskSpace, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    (entry.mountPoint?.toLowerCase().includes(needle) ?? false) ||
+    entry.filesystemType.toLowerCase().includes(needle) ||
+    entry.commitServer.toLowerCase().includes(needle) ||
+    entry.commitGroup.toLowerCase().includes(needle)
   );
 }
 
