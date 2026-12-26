@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
-    normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, License, MonitorProcess,
-    P4Client, P4Error, P4Group, P4User, ProtectTable, SetCommitGroupResult, Stream,
+    normalize_commit_server_filters, Changelist, ClientWorkspace, Counter, Depot, License,
+    MonitorProcess, P4Client, P4Error, P4Group, P4User, ProtectTable, SetCommitGroupResult, Stream,
     TopologySnapshot, Trigger, UpgradeStep,
 };
 
@@ -75,6 +75,7 @@ pub struct CacheTtlResponse {
     pub clients_secs: u64,
     pub groups_secs: u64,
     pub upgrades_secs: u64,
+    pub counters_secs: u64,
 }
 
 #[derive(Serialize)]
@@ -101,6 +102,7 @@ fn cache_status(client: &CachedP4Client) -> CacheStatusResponse {
             clients_secs: ttls.clients.as_secs(),
             groups_secs: ttls.groups.as_secs(),
             upgrades_secs: ttls.upgrades.as_secs(),
+            counters_secs: ttls.counters.as_secs(),
         },
     }
 }
@@ -370,6 +372,39 @@ pub async fn groups(
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })?;
     Ok((cache_headers(outcome, backend), Json(groups)))
+}
+
+/// Lists Perforce server counters across every configured commit server.
+///
+/// Backed by the strictly read-only `p4 -ztag counters` command: it never
+/// mutates server state, it only reports server counter values. Each counter
+/// carries its originating `commitServer` / `commitGroup` / `serverId`
+/// identity.
+///
+/// Supports the shared `?commitServer=` / `?commitGroup=` filters and
+/// `?refresh=true` cache bypass like every other cached GET endpoint. `p4
+/// counters` requires `super`/`admin` access on most servers: a commit server
+/// that refuses it is logged and skipped by the provider instead of failing
+/// the whole request, so one restricted server never hides the counters of
+/// the others.
+pub async fn counters(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<Counter>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (counters, outcome, backend) = state
+        .p4
+        .list_counters_cached(commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(counters)))
 }
 
 /// Lists Perforce server upgrade steps across every configured commit server.

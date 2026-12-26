@@ -6,9 +6,10 @@ use async_trait::async_trait;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
-    validate_depot_name, Changelist, ClientWorkspace, Depot, HealthStatus, License, MonitorProcess,
-    P4Client, P4Error, P4Group, P4User, ProtectEntry, ProtectTable, ServerNode, ServerRole,
-    SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
+    validate_depot_name, Changelist, ClientWorkspace, Counter, Depot, HealthStatus, License,
+    MonitorProcess, P4Client, P4Error, P4Group, P4User, ProtectEntry, ProtectTable, ServerNode,
+    ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep,
+    COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -996,6 +997,97 @@ fn mock_groups() -> Vec<P4Group> {
     ]
 }
 
+/// Realistic Perforce server counters spanning both mock commit servers,
+/// mirroring the `p4 -ztag counters` field set (`name`, `value`, and the
+/// optional `description` only some servers report). Every commit server
+/// reports the same counter names with server-specific values, the way real
+/// Helix Core servers do; the busy US-west site carries larger counts than
+/// the EU-central site.
+fn mock_counters() -> Vec<Counter> {
+    vec![
+        Counter {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            name: "db.stat.commit".into(),
+            value: Some(2_481_930),
+            description: Some("Total changelists committed".into()),
+        },
+        Counter {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            name: "db.stat.reopen".into(),
+            value: Some(18_402),
+            description: None,
+        },
+        Counter {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            name: "counters.commands".into(),
+            value: Some(9_182_774),
+            description: Some("Total p4 commands executed".into()),
+        },
+        Counter {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            name: "counters.users".into(),
+            value: Some(412),
+            description: None,
+        },
+        Counter {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            name: "counters.files.open".into(),
+            value: Some(1_204),
+            description: Some("Files currently open".into()),
+        },
+        Counter {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            name: "db.stat.commit".into(),
+            value: Some(1_042_558),
+            description: Some("Total changelists committed".into()),
+        },
+        Counter {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            name: "db.stat.reopen".into(),
+            value: Some(7_331),
+            description: None,
+        },
+        Counter {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            name: "counters.commands".into(),
+            value: Some(3_908_116),
+            description: Some("Total p4 commands executed".into()),
+        },
+        Counter {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            name: "counters.users".into(),
+            value: Some(214),
+            description: None,
+        },
+        Counter {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            name: "counters.files.open".into(),
+            value: Some(638),
+            description: Some("Files currently open".into()),
+        },
+    ]
+}
+
 /// Realistic Perforce users spanning both mock commit servers, mirroring the
 /// complete `p4 -ztag users` field set. Human users match the changelist
 /// authors above; service/monitor accounts omit the optional `email` and
@@ -1512,6 +1604,16 @@ impl P4Client for MockP4Client {
             .collect())
     }
 
+    async fn list_counters(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Counter>, P4Error> {
+        Ok(mock_counters()
+            .into_iter()
+            .filter(|counter| mock_commit_server_matches(&counter.commit_server, commit_servers))
+            .collect())
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -1966,6 +2068,99 @@ mod tests {
             .is_empty());
         // An empty filter list matches nothing.
         assert!(client.list_groups(Some(&[])).await.unwrap().is_empty());
+    }
+
+    /// Every mock counter is attributed to one of the two mock commit
+    /// servers, carries the full `p4 -ztag counters` field set (including
+    /// the optional `description` some servers omit), and both servers
+    /// report the same counter names with server-specific values.
+    #[tokio::test]
+    async fn mock_counters_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client::default();
+        let counters = client.list_counters(None).await.expect("counters");
+        assert_eq!(counters.len(), 10);
+        for counter in &counters {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == counter.commit_server),
+                "unattributed counter {}",
+                counter.name
+            );
+            assert_eq!(counter.commit_group, counter.commit_server);
+            assert_eq!(counter.server_id, counter.commit_server);
+            assert!(counter.value.is_some(), "{} has no value", counter.name);
+        }
+
+        // Fully populated counters keep every reported field.
+        let commit_counter = counters
+            .iter()
+            .find(|counter| {
+                counter.name == "db.stat.commit" && counter.commit_server == COMMIT_US_WEST
+            })
+            .expect("us-west db.stat.commit counter");
+        assert_eq!(commit_counter.value, Some(2_481_930));
+        assert_eq!(
+            commit_counter.description.as_deref(),
+            Some("Total changelists committed")
+        );
+
+        // The busy US-west site reports larger counts than EU-central for
+        // the same counter names.
+        let eu_commit = counters
+            .iter()
+            .find(|counter| {
+                counter.name == "db.stat.commit" && counter.commit_server == COMMIT_EU_CENTRAL
+            })
+            .expect("eu-central db.stat.commit counter");
+        assert_eq!(eu_commit.value, Some(1_042_558));
+        assert!(commit_counter.value.unwrap() > eu_commit.value.unwrap());
+
+        // Counters without the optional description serialize it as null.
+        let reopen = counters
+            .iter()
+            .find(|counter| counter.name == "db.stat.reopen")
+            .expect("db.stat.reopen counter");
+        assert!(reopen.description.is_none());
+    }
+
+    /// `commitServer` filters narrow the mock counters to the matching commit
+    /// servers (filters arrive normalized upstream, like every other endpoint);
+    /// unknown or empty filters match nothing.
+    #[tokio::test]
+    async fn mock_counters_filter_by_commit_server() {
+        let client = MockP4Client::default();
+        let eu = client
+            .list_counters(filters(Some("commit-eu-central")).as_deref())
+            .await
+            .expect("filtered counters");
+        assert_eq!(eu.len(), 5);
+        assert!(eu
+            .iter()
+            .all(|counter| counter.commit_server == "commit-eu-central"));
+
+        // The p4 server-name spelling matches the same servers.
+        let by_name = client
+            .list_counters(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("filtered counters");
+        assert_eq!(by_name.len(), 5);
+
+        // Comma-joined filters are split into multiple servers.
+        let both = client
+            .list_counters(filters(Some("commit-us-west,commit-eu-central")).as_deref())
+            .await
+            .expect("filtered counters");
+        assert_eq!(both.len(), 10);
+
+        // Unknown identifiers match nothing.
+        assert!(client
+            .list_counters(filters(Some("nowhere")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+        // An empty filter list matches nothing.
+        assert!(client.list_counters(Some(&[])).await.unwrap().is_empty());
     }
 
     /// Every mock user is attributed to one of the two mock commit servers,

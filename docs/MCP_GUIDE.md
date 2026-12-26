@@ -201,6 +201,31 @@ failed (a healthy server reporting zero steps returns an empty list).
 Non-string `commitServer` or `commitGroup` arguments are rejected with JSON-RPC
 error `-32602` (invalid params).
 
+### `p4_list_counters`
+
+List Perforce server counters (strictly read-only `p4 -ztag counters`)
+across every configured commit server with commit server attribution,
+counter name, numeric value, and the optional description. The command
+never mutates server state; it only reports monitoring counters such as
+commit totals, connected users, and open files. Counters are volatile
+monitoring data, so values change with every command and file open. `p4
+counters` requires `super` access: commit servers that refuse it are
+skipped individually so the other servers' counters survive; the tool only
+fails when every configured commit server failed (a healthy server
+reporting zero counters returns an empty list).
+
+- **Input schema:**
+
+  | Argument | Type | Required | Description |
+  | --- | --- | --- | --- |
+  | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit counters to those commit servers. |
+  | `commitGroup` | string | no | Optional commit group identifier(s) (comma-separated for several) matching an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+
+- **Output:** JSON array of counters, each with `commitServer`, `commitGroup` (commit root `ServerID`), `serverId` (the reporting commit server's `ServerID`), `name` (counter name reported by p4, e.g. `db.stat.commit`), `value` (numeric counter value; `null` when the server reports the counter without a value), and `description` (counter description; `null` when not reported).
+
+Non-string `commitServer` or `commitGroup` arguments are rejected with JSON-RPC
+error `-32602` (invalid params).
+
 ### `p4_get_license`
 
 Read Perforce license details across every configured commit server as one
@@ -451,6 +476,35 @@ curl -s http://localhost:3001/mcp \
     "method": "tools/call",
     "params": {
       "name": "p4_list_upgrades",
+      "arguments": { "commitServer": "commit-eu-central" }
+    }
+  }'
+```
+
+### Call `p4_list_counters`
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 15,
+    "method": "tools/call",
+    "params": { "name": "p4_list_counters", "arguments": {} }
+  }'
+```
+
+### Call `p4_list_counters` (filtered by commit server)
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 16,
+    "method": "tools/call",
+    "params": {
+      "name": "p4_list_counters",
       "arguments": { "commitServer": "commit-eu-central" }
     }
   }'

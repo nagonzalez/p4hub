@@ -34,8 +34,9 @@ use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 use super::{
-    Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep,
+    Changelist, ClientWorkspace, Counter, Depot, License, MonitorProcess, P4Client, P4Error,
+    P4Group, P4User, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
+    UpgradeStep,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -75,6 +76,7 @@ pub struct CacheTtls {
     pub clients: Duration,
     pub groups: Duration,
     pub upgrades: Duration,
+    pub counters: Duration,
 }
 
 impl Default for CacheTtls {
@@ -94,6 +96,10 @@ impl Default for CacheTtls {
             // Server upgrade steps change only around server upgrades, so
             // they are slow-moving data like users/clients/groups.
             upgrades: Duration::from_secs(300),
+            // Server counters are volatile monitoring data (they change with
+            // every command and file open), so they get a short TTL like
+            // changelists/streams rather than the slow-moving 300s.
+            counters: Duration::from_secs(30),
         }
     }
 }
@@ -112,6 +118,7 @@ impl CacheTtls {
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
             groups: env_duration("P4HUB_CACHE_TTL_GROUPS_SECS", 300),
             upgrades: env_duration("P4HUB_CACHE_TTL_UPGRADES_SECS", 300),
+            counters: env_duration("P4HUB_CACHE_TTL_COUNTERS_SECS", 30),
         }
     }
 }
@@ -1263,6 +1270,30 @@ impl CachedP4Client {
         .await
     }
 
+    /// Cached `p4 -ztag counters` fan-out across every configured commit
+    /// server. Server counters are volatile monitoring data keyed by the
+    /// optional commit server filter, so they carry a short TTL like
+    /// changelists/streams.
+    pub async fn list_counters_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<Counter>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached(
+            "counters",
+            &params,
+            self.ttls.counters,
+            refresh,
+            move || {
+                let servers = servers.clone();
+                async move { self.inner.list_counters(servers.as_deref()).await }
+            },
+        )
+        .await
+    }
+
     /// Invalidates every cached entry belonging to this provider (topology,
     /// depots, streams, changes, and users).
     pub async fn invalidate_all(&self) {
@@ -1369,6 +1400,15 @@ impl P4Client for CachedP4Client {
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<P4Group>, P4Error> {
         self.list_groups_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_counters(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Counter>, P4Error> {
+        self.list_counters_cached(commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1526,6 +1566,15 @@ mod tests {
             &self,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<P4Group>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_counters(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<Counter>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])

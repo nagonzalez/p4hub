@@ -30,6 +30,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import ChangesView from './ChangesView';
 import ClientsView from './ClientsView';
 import CommitServerFilter from './CommitServerFilter';
+import CountersView from './CountersView';
 import DepotsStreamsView from './DepotsStreamsView';
 import GroupsView from './GroupsView';
 import LicenseView from './LicenseView';
@@ -84,7 +85,8 @@ type Tab =
   | 'upgrades'
   | 'clients'
   | 'users'
-  | 'groups';
+  | 'groups'
+  | 'counters';
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'topology', label: 'Topology' },
@@ -98,6 +100,7 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'clients', label: 'Clients' },
   { id: 'users', label: 'Users' },
   { id: 'groups', label: 'Groups' },
+  { id: 'counters', label: 'Counters' },
 ];
 
 const ROLE_ICON: Record<ServerRole, typeof Server> = {
@@ -905,6 +908,7 @@ export default function App() {
         {tab === 'clients' && <ClientsView />}
         {tab === 'users' && <UsersView />}
         {tab === 'groups' && <GroupsView />}
+        {tab === 'counters' && <CountersView />}
       </main>
     </div>
   );

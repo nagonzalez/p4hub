@@ -4,7 +4,7 @@ use tokio::process::Command;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
-    validate_commit_group_label, validate_depot_name, Changelist, ClientWorkspace, Depot,
+    validate_commit_group_label, validate_depot_name, Changelist, ClientWorkspace, Counter, Depot,
     HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group, P4User, ProtectEntry,
     ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
     UpgradeStep, COMMIT_GROUP_PROPERTY,
@@ -1438,6 +1438,35 @@ pub fn group_from_record(record: &HashMap<String, String>) -> Option<P4Group> {
     })
 }
 
+/// Maps one `p4 -ztag counters` record onto a typed [`Counter`], preserving
+/// every field reported by real `p4 -ztag counters` output: `name` (the
+/// counter name), `value` (the numeric counter value), and the optional
+/// `description` only some server versions/configurations report.
+///
+/// Records without a counter `name` are skipped. [`Counter::commit_server`]
+/// is stamped by the multi-commit fan-out in
+/// [`P4Client::list_counters`](super::P4Client::list_counters).
+pub fn counter_from_record(record: &HashMap<String, String>) -> Option<Counter> {
+    // Real `p4 -ztag counters` emits the counter name under the `name` key;
+    // the remaining spellings are tolerated for robustness across p4
+    // versions.
+    let name = ztag_field(
+        record,
+        &["name", "Name", "counter", "Counter", "counterName"],
+    )?
+    .to_string();
+    Some(Counter {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        name,
+        value: ztag_field(record, &["value", "Value", "count", "Count"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        description: ztag_field(record, &["description", "Description", "desc"])
+            .map(str::to_string),
+    })
+}
+
 /// True when `version` carries a real server version rather than the
 /// `"unknown"` placeholder (or an empty value) reported before a
 /// `p4 -ztag info` enrichment ran.
@@ -2276,6 +2305,84 @@ impl P4Client for CliP4Client {
         Ok(groups)
     }
 
+    /// Runs `p4 -ztag counters` concurrently across every configured commit
+    /// server (Parallelize-First) and merges the results, tagging each counter
+    /// with the `ServerID` of the connection it came from.
+    ///
+    /// `p4 counters` requires `super`/`admin` access on most servers: a commit
+    /// server that refuses it (protected installation, non-admin connection)
+    /// is logged and skipped rather than failing the whole request, so one
+    /// server's permission gap never hides the other servers' counters.
+    /// `info` probe failures still propagate (see
+    /// [`CliP4Client::commit_server_targets`]) so `?commitServer=` filters
+    /// never silently degrade into empty results.
+    async fn list_counters(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Counter>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            queries.spawn(async move {
+                // Strictly read-only: `p4 counters` only reports server
+                // counter values; it never mutates server state.
+                let outcome = client.run_ztag(target.port.as_deref(), &["counters"]).await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(joined.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 counters probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut counters = Vec::new();
+        let mut seen = HashSet::new();
+        for (_, target, outcome) in ordered {
+            let records = match outcome {
+                Ok(records) => records,
+                Err(err) => {
+                    // Insufficient permissions (or any per-server failure)
+                    // must not break the other commit servers: log and skip.
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag counters failed; skipping this commit server"
+                    );
+                    continue;
+                }
+            };
+            for record in &records {
+                let Some(mut counter) = counter_from_record(record) else {
+                    continue;
+                };
+                counter.commit_server.clone_from(&target.id);
+                counter.commit_group.clone_from(&target.commit_group);
+                counter.server_id.clone_from(&target.id);
+                // One server can report a counter name only once; other
+                // commit servers legitimately report the same name.
+                if seen.insert((target.id.clone(), counter.name.clone())) {
+                    counters.push(counter);
+                }
+            }
+        }
+        Ok(counters)
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -2379,12 +2486,13 @@ fn resolve_commit_group_target<'a>(
 mod tests {
     use super::{
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
-        depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
-        license_from_record, merge_licenses, monitor_from_record, node_from_info,
-        parse_protect_entry, parse_ztag, protect_table_from_record, resolve_commit_group_target,
-        server_node_from_record, server_role_from_service_token, server_role_from_services,
-        server_role_from_type, stream_from_record, trigger_from_entry, triggers_from_record,
-        upgrade_from_record, user_from_record, CommitServerTarget, HealthStatus, ServerRole,
+        counter_from_record, depot_from_record, group_from_record, is_permission_error,
+        is_property_permission_error, license_from_record, merge_licenses, monitor_from_record,
+        node_from_info, parse_protect_entry, parse_ztag, protect_table_from_record,
+        resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
+        server_role_from_services, server_role_from_type, stream_from_record, trigger_from_entry,
+        triggers_from_record, upgrade_from_record, user_from_record, CommitServerTarget,
+        HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -3608,6 +3716,48 @@ Reviewed-by: QA. Fixes #4812.
     fn group_from_record_skips_records_without_a_group_name() {
         let record = HashMap::from([("maxResults".to_string(), "50000".to_string())]);
         assert!(group_from_record(&record).is_none());
+    }
+
+    /// Realistic `p4 -ztag counters` fixture shaped like verbatim server
+    /// output: a fully populated counter record plus a record missing the
+    /// optional `description` tag some server versions omit.
+    const COUNTERS_FIXTURE: &str = "\
+... name db.stat.commit
+... value 2481930
+... description Total changelists committed
+... name counters.users
+... value 412
+";
+
+    #[test]
+    fn parses_ztag_counter_records() {
+        let records = parse_ztag(COUNTERS_FIXTURE);
+        assert_eq!(records.len(), 2);
+
+        let commit_counter = counter_from_record(&records[0]).expect("db.stat.commit");
+        assert_eq!(commit_counter.name, "db.stat.commit");
+        assert_eq!(commit_counter.value, Some(2_481_930));
+        assert_eq!(
+            commit_counter.description.as_deref(),
+            Some("Total changelists committed")
+        );
+        // Attribution fields are stamped by the fan-out, not the record.
+        assert_eq!(commit_counter.commit_server, "");
+        assert_eq!(commit_counter.commit_group, "");
+        assert_eq!(commit_counter.server_id, "");
+
+        // Optional tags some servers omit stay `None` instead of failing
+        // the record.
+        let users_counter = counter_from_record(&records[1]).expect("counters.users");
+        assert_eq!(users_counter.name, "counters.users");
+        assert_eq!(users_counter.value, Some(412));
+        assert_eq!(users_counter.description, None);
+    }
+
+    #[test]
+    fn counter_from_record_skips_records_without_a_name() {
+        let record = HashMap::from([("value".to_string(), "42".to_string())]);
+        assert!(counter_from_record(&record).is_none());
     }
 
     /// Realistic `p4 -ztag servers` fixture: one commit server, one edge, one
@@ -5190,6 +5340,121 @@ esac"#,
                 .await
                 .unwrap()
                 .is_empty());
+        }
+
+        /// Counters are read from every configured commit server, each tagged
+        /// with the `ServerID` of the connection it came from, re-ordered by
+        /// configured port index regardless of completion order.
+        #[tokio::test]
+        async fn list_counters_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "counters-fanout",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*counters*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... name db.stat.commit' '... value 2481930' '... description Total changelists committed' \
+    '... name counters.users' '... value 412' ;;
+  *) printf '%s\n' \
+    '... name db.stat.commit' '... value 1042558' '... description Total changelists committed' ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let counters = client.list_counters(None).await.expect("counters");
+            let attributed: Vec<(&str, &str)> = counters
+                .iter()
+                .map(|counter| (counter.name.as_str(), counter.commit_server.as_str()))
+                .collect();
+            // Results are re-ordered by configured port index, so commit-a's
+            // counters always precede commit-b's regardless of completion
+            // order. Both servers legitimately report the same counter name.
+            assert_eq!(
+                attributed,
+                vec![
+                    ("db.stat.commit", "commit-a"),
+                    ("counters.users", "commit-a"),
+                    ("db.stat.commit", "commit-b"),
+                ]
+            );
+
+            // The complete `p4 -ztag counters` field set survives parsing;
+            // the optional description is only reported by some servers.
+            let first = &counters[0];
+            assert_eq!(first.value, Some(2_481_930));
+            assert_eq!(
+                first.description.as_deref(),
+                Some("Total changelists committed")
+            );
+            // Composite commit-server identity is stamped per connection.
+            assert_eq!(first.commit_group, "commit-a");
+            assert_eq!(first.server_id, "commit-a");
+            // A counter without the optional description stays `None`.
+            assert_eq!(counters[1].value, Some(412));
+            assert_eq!(counters[1].description, None);
+
+            // `commitServer` filters narrow the fan-out; an empty filter list
+            // and unknown identifiers match nothing.
+            let filtered = client
+                .list_counters(Some(&filters("commit-b")))
+                .await
+                .expect("filtered counters");
+            let names: Vec<&str> = filtered
+                .iter()
+                .map(|counter| counter.name.as_str())
+                .collect();
+            assert_eq!(names, vec!["db.stat.commit"]);
+            assert_eq!(filtered[0].value, Some(1_042_558));
+            assert!(client.list_counters(Some(&[])).await.unwrap().is_empty());
+            assert!(client
+                .list_counters(Some(&filters("commit-zzz")))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        /// A commit server that denies `p4 counters` with a permission error
+        /// (protected installation, `super`/`admin`-only restriction) must
+        /// not fail the whole request while other servers succeed: the other
+        /// commit servers' counters are still returned.
+        #[tokio::test]
+        async fn list_counters_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "counters-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*counters*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... name db.stat.commit' '... value 2481930' ;;
+  *) echo 'User not authorized to run this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let counters = client.list_counters(None).await.expect("counters");
+            let names: Vec<&str> = counters
+                .iter()
+                .map(|counter| counter.name.as_str())
+                .collect();
+            assert_eq!(names, vec!["db.stat.commit"]);
+            assert_eq!(counters[0].commit_server, "commit-a");
         }
 
         /// A commit server that denies `p4 clients` with a permission error

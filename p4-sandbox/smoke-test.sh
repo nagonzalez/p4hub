@@ -13,6 +13,7 @@
 #   * /api/v1/health reports provider "cli"
 #   * /api/v1/topology, /api/v1/depots and /api/v1/streams return HTTP 200
 #     with live Sample Depot data
+#   * /api/v1/counters returns HTTP 200 with live server counters
 #
 # --trim mode — used by the p4-sandbox-trim one-shot service in
 # docker-compose.sandbox.yml. Trims the seeded Sample Depot down to the Helix
@@ -294,6 +295,16 @@ run_smoke() {
     ok "/api/v1/streams returns 200 with live Sample Depot streams (//HR/draft)"
   else
     bad "/api/v1/streams unexpected (HTTP ${code})"
+  fi
+
+  # 8. Counters endpoint: HTTP 200 with live server counters (the smoke user
+  #    is super, so `p4 counters` is authorized; every live server reports at
+  #    least the db.stat.* counters).
+  code="$(curl -s -o "$TMPBODY" -w '%{http_code}' "${P4HUB_URL}/api/v1/counters")"
+  if [ "$code" = 200 ] && grep -Eq '"name"[[:space:]]*:' "$TMPBODY"; then
+    ok "/api/v1/counters returns 200 with live server counters"
+  else
+    bad "/api/v1/counters unexpected (HTTP ${code})"
   fi
 
   log "${PASS} passed, ${FAIL} failed"

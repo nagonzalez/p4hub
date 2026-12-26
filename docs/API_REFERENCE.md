@@ -738,6 +738,81 @@ curl "http://localhost:8080/api/v1/upgrades?refresh=true"
 
 ---
 
+## `GET /api/v1/counters`
+
+Lists Perforce server counters (backed by the strictly read-only
+`p4 -ztag counters`) across every configured commit server. The command
+never mutates server state; it only reports monitoring counters such as
+commit totals, connected users, and open files. Each counter is attributed
+to the commit server that reported it, and counters from every server are
+concatenated in configured commit-server order.
+
+Counters are volatile monitoring data (values change with every command and
+file open), so the endpoint caches with a short TTL (`P4HUB_CACHE_TTL_COUNTERS_SECS`,
+default 30s).
+
+`p4 counters` requires `super` access. Commit servers that refuse the command
+are logged and skipped individually, so one restricted server never hides the
+counters of the others. The endpoint only fails with `502` when **every**
+configured commit server failed — a healthy server reporting zero counters
+returns `200 []`.
+
+Like every other cached GET endpoint, responses carry `X-Cache`
+(`HIT`/`MISS`/`BYPASS`) and `X-Cache-Backend` (`valkey`/`moka`) headers, and
+`?refresh=true` bypasses the cache read while refreshing the entry.
+
+**Query parameters**
+
+| Parameter      | Type   | Required | Description                                                              |
+|----------------|--------|----------|--------------------------------------------------------------------------|
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
+| `commitGroup`  | string | no       | Commit group filter matching an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+| `refresh`      | string | no       | `true`/`1`/`yes` bypasses the cache read and refreshes the entry.        |
+
+**Example request**
+
+```bash
+curl http://localhost:8080/api/v1/counters
+curl "http://localhost:8080/api/v1/counters?commitServer=commit-eu-central"
+curl "http://localhost:8080/api/v1/counters?refresh=true"
+```
+
+**Example response** — `200 OK`
+
+```json
+[
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "name": "db.stat.commit",
+    "value": 2481930,
+    "description": "Total changelists committed"
+  },
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "name": "db.stat.reopen",
+    "value": 18402,
+    "description": null
+  }
+]
+```
+
+`Counter` fields (mirroring the real `p4 -ztag counters` field set):
+
+| Field         | Type            | Description                                                        |
+|---------------|-----------------|--------------------------------------------------------------------|
+| `commitServer`| string          | Identifier of the commit server reporting the counter.              |
+| `commitGroup` | string          | Commit group (commit root `ServerID`) the commit server belongs to. |
+| `serverId`    | string          | `ServerID` of the reporting commit server.                          |
+| `name`        | string          | Counter name reported by p4 (`name`, e.g. `db.stat.commit`).         |
+| `value`       | integer \| null | Numeric counter value (`value`); `null` when the server reports the counter without a value. |
+| `description` | string \| null  | Counter description; `null` when the server version/configuration does not report it. |
+
+---
+
 ## Endpoint summary
 
 | Method | Path                 | Description                                  |
@@ -751,3 +826,4 @@ curl "http://localhost:8080/api/v1/upgrades?refresh=true"
 | GET    | `/api/v1/license`    | Read-only merged license spec and usage per commit server, with `?commitServer=` filter. |
 | GET    | `/api/v1/monitor`    | Monitored server processes (read-only `p4 monitor show`), with `?commitServer=` filter. |
 | GET    | `/api/v1/upgrades`   | Server upgrade steps (read-only `p4 upgrades`), with `?commitServer=` and `?refresh=` support. |
+| GET    | `/api/v1/counters`   | Server counters (read-only `p4 counters`), with `?commitServer=` and `?refresh=` support. |

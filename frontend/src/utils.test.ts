@@ -4,6 +4,7 @@ import {
   clientMatchesQuery,
   commitServerIdentities,
   commitServerMatches,
+  counterMatchesQuery,
   formatEpoch,
   formatLag,
   formatRole,
@@ -22,6 +23,7 @@ import {
 import type {
   Changelist,
   ClientWorkspace,
+  Counter,
   License,
   MonitorProcess,
   P4Group,
@@ -465,6 +467,40 @@ describe('groupMatchesQuery', () => {
     const sparse = group({ user: null, maxMemory: null, isOwner: null });
     expect(groupMatchesQuery(sparse, 'gamedevs')).toBe(true);
     expect(groupMatchesQuery(sparse, 'gamedevs-owner')).toBe(false);
+  });
+});
+
+describe('counterMatchesQuery', () => {
+  const counter = (overrides: Partial<Counter> = {}): Counter => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    name: 'db.stat.commit',
+    value: 2_481_930,
+    description: 'Number of commits made',
+    ...overrides,
+  });
+
+  it('matches every counter when the query is empty or blank', () => {
+    expect(counterMatchesQuery(counter(), '')).toBe(true);
+    expect(counterMatchesQuery(counter(), '   ')).toBe(true);
+  });
+
+  it('matches counter name, value, and description case-insensitively', () => {
+    const entry = counter();
+    expect(counterMatchesQuery(entry, 'DB.STAT.COMMIT')).toBe(true);
+    expect(counterMatchesQuery(entry, '2481930')).toBe(true);
+    expect(counterMatchesQuery(entry, 'commits made')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(counterMatchesQuery(counter(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates counters with missing optional fields', () => {
+    const sparse = counter({ description: null, value: null });
+    expect(counterMatchesQuery(sparse, 'db.stat')).toBe(true);
+    expect(counterMatchesQuery(sparse, 'description')).toBe(false);
   });
 });
 

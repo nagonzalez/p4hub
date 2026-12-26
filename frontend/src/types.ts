@@ -417,3 +417,21 @@ export interface P4Group {
   user: string | null;
 }
 
+/** One Perforce server counter reported by `p4 -ztag counters` (strictly
+ * read-only), attributed to the commit server that reported it. Mirrors the
+ * Rust `Counter` model in `backend/src/p4/mod.rs` field-for-field. */
+export interface Counter {
+  /** Identifier of the commit server that reported this counter (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this counter's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server that reported this counter. */
+  serverId: string;
+  /** Counter name reported by `p4 -ztag counters` (`name`). */
+  name: string;
+  /** Numeric counter value reported by p4 (`value`); `null` when the server reports the counter without a value. */
+  value: number | null;
+  /** Counter description; only some server versions/configurations report it. */
+  description: string | null;
+}
+
