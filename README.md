@@ -64,6 +64,9 @@ Tunable per-endpoint TTLs (seconds; `0` disables caching for that endpoint):
 | `P4HUB_CACHE_TTL_CHANGES_SECS` | `10` |
 | `P4HUB_CACHE_TTL_USERS_SECS` | `300` |
 | `P4HUB_CACHE_TTL_LABELS_SECS` | `300` |
+| `P4HUB_CACHE_TTL_CLIENTS_SECS` | `300` |
+| `P4HUB_CACHE_TTL_GROUPS_SECS` | `300` |
+| `P4HUB_CACHE_TTL_UPGRADES_SECS` | `300` |
 
 **Don't want to run Valkey?** Switch to the zero-dependency in-process `moka` cache — no external services required:
 
