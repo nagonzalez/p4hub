@@ -1,4 +1,4 @@
-import type { Changelist, Label, P4User, ServerRole, Stream } from './types';
+import type { Changelist, ClientWorkspace, Label, P4User, ServerRole, Stream } from './types';
 
 export function formatUptime(seconds: number): string {
   if (seconds <= 0) return '0m';
@@ -75,6 +75,21 @@ export function labelMatchesQuery(label: Label, query: string): boolean {
     (label.labelType?.toLowerCase().includes(needle) ?? false) ||
     (label.description?.toLowerCase().includes(needle) ?? false) ||
     (label.options?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/** Case-insensitive client workspace search across name, owner, host, root, stream, and description. */
+export function clientMatchesQuery(client: ClientWorkspace, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    client.client.toLowerCase().includes(needle) ||
+    client.owner.toLowerCase().includes(needle) ||
+    (client.host?.toLowerCase().includes(needle) ?? false) ||
+    (client.root?.toLowerCase().includes(needle) ?? false) ||
+    (client.stream?.toLowerCase().includes(needle) ?? false) ||
+    client.description.toLowerCase().includes(needle)
   );
 }
 
