@@ -31,6 +31,11 @@ jobs:
           if [ -d scripts ] && ls scripts/*.py >/dev/null 2>&1; then
             PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile scripts/*.py
           fi
+      - name: Factory unit tests (incl. LESSONS_LEARNED.md 80-line budget hygiene)
+        run: |
+          if [ -f scripts/test_factory.py ]; then
+            PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_factory.py
+          fi
 
   backend:
     name: Backend (Rust)

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
     normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, P4Client, P4Error, P4User,
-    Stream, TopologySnapshot,
+    SetCommitGroupResult, Stream, TopologySnapshot,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -303,4 +303,35 @@ pub async fn clients(
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })?;
     Ok((cache_headers(outcome, backend), Json(clients)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetCommitGroupRequest {
+    pub server_id: String,
+    #[serde(default)]
+    pub current_commit_group: Option<String>,
+    pub new_commit_group: String,
+}
+
+/// Updates a commit server's `p4hub.commitGroup` label via `p4 property` and
+/// invalidates cached topology, depots, streams, changes, and users views.
+pub async fn set_commit_group(
+    State(state): State<AppState>,
+    Json(body): Json<SetCommitGroupRequest>,
+) -> Result<Json<SetCommitGroupResult>, (StatusCode, String)> {
+    let result = state
+        .p4
+        .set_commit_group_and_invalidate(
+            body.server_id.trim(),
+            body.current_commit_group.as_deref(),
+            &body.new_commit_group,
+        )
+        .await
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            P4Error::PermissionDenied(message) => (StatusCode::FORBIDDEN, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok(Json(result))
 }

@@ -18,6 +18,29 @@ pub enum P4Error {
     /// safe or valid to forward to `p4`; surfaces as HTTP 400 / MCP -32602.
     #[error("invalid request input: {0}")]
     InvalidInput(String),
+    /// Configured `P4USER` lacks required Perforce permissions (e.g. `admin`
+    /// or `super` for `p4 property`); surfaces as HTTP 403 / MCP -32003.
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+}
+
+/// Perforce `p4 property` name storing an operator-edited `commitGroup` label.
+pub const COMMIT_GROUP_PROPERTY: &str = "p4hub.commitGroup";
+/// Maximum allowed length for a `commitGroup` display label.
+pub const MAX_COMMIT_GROUP_LEN: usize = 64;
+
+/// Result returned after updating a commit server's `p4hub.commitGroup` label.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetCommitGroupResult {
+    /// `ServerID` of the commit server whose label was updated.
+    pub server_id: String,
+    /// Previous `commitGroup` label before the update.
+    pub previous_commit_group: String,
+    /// New `commitGroup` label persisted in Perforce.
+    pub commit_group: String,
+    /// Perforce property name written (`p4hub.commitGroup`).
+    pub property: String,
 }
 
 /// Every official Helix Core server/service role reported by `p4 servers`.
@@ -550,6 +573,41 @@ pub fn validate_depot_name(raw: &str) -> Result<String, P4Error> {
     }
 }
 
+/// Validates a `commitGroup` display label before writing it via `p4 property`.
+///
+/// Labels are trimmed, must be non-empty, at most [`MAX_COMMIT_GROUP_LEN`]
+/// characters, contain only ASCII letters, digits, hyphens, underscores, or
+/// dots, must not start with `-` (so they cannot be parsed as CLI flags), and
+/// must not contain `..`.
+pub fn validate_commit_group_label(raw: &str) -> Result<String, P4Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(P4Error::InvalidInput(
+            "commitGroup label must not be empty".to_string(),
+        ));
+    }
+    if trimmed.len() > MAX_COMMIT_GROUP_LEN {
+        return Err(P4Error::InvalidInput(format!(
+            "commitGroup label must be at most {MAX_COMMIT_GROUP_LEN} characters"
+        )));
+    }
+    if trimmed.starts_with('-') {
+        return Err(P4Error::InvalidInput(
+            "commitGroup label must not start with '-'".to_string(),
+        ));
+    }
+    if trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(P4Error::InvalidInput(format!(
+            "invalid commitGroup label {raw:?}: use only letters, digits, '-', '_', or '.' (no '..')"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 #[async_trait]
 pub trait P4Client: Send + Sync {
     fn provider_name(&self) -> &'static str;
@@ -590,6 +648,14 @@ pub trait P4Client: Send + Sync {
         &self,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<ClientWorkspace>, P4Error>;
+    /// Persists a new `commitGroup` display label for a commit server via
+    /// `p4 property -a -n p4hub.commitGroup -v <new_commit_group>`.
+    async fn set_commit_group(
+        &self,
+        server_id: &str,
+        current_commit_group: Option<&str>,
+        new_commit_group: &str,
+    ) -> Result<SetCommitGroupResult, P4Error>;
 }
 
 /// Normalizes and de-duplicates an optional commit server filter.
