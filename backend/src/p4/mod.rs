@@ -250,6 +250,54 @@ pub struct Changelist {
     pub description: String,
 }
 
+/// One parsed line from the `Protections` table of `p4 -ztag protect -o`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtectEntry {
+    /// Zero-based entry index from the `p4 -ztag` key (e.g. `Protections0` -> `0`).
+    pub index: usize,
+    /// Access level / permission token (e.g. `list`, `read`, `open`, `write`,
+    /// `admin`, `super`, `review`, `owner`, `=read`, `=open`, `=write`,
+    /// `=branch`).
+    pub access: String,
+    /// Entity kind (`user` or `group`).
+    pub kind: String,
+    /// User name, group name, or `*`.
+    pub name: String,
+    /// Host / IP / CIDR specification (e.g. `*`, `10.0.0.0/8`).
+    pub host: String,
+    /// Depot path pattern (including leading `-` exclusion if present, or
+    /// quoted path with spaces).
+    pub path: String,
+    /// Verbatim raw value reported by `p4 -ztag protect -o` for this entry.
+    pub raw: String,
+}
+
+/// Read-only protections table returned by `p4 -ztag protect -o` for one
+/// commit server.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtectTable {
+    /// Identifier of the commit server this protections table belongs to (`ServerID`).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this commit server belongs to.
+    pub commit_group: String,
+    /// `ServerID` of the commit server this protections table belongs to.
+    pub server_id: String,
+    /// Optional `Update` field reported by `p4 -ztag protect -o`.
+    pub update: Option<String>,
+    /// Optional `Description` field reported by `p4 -ztag protect -o`.
+    pub description: Option<String>,
+    /// Optional `SubProtections` field reported by `p4 -ztag protect -o`.
+    pub sub_protections: Option<String>,
+    /// Parsed `Protections0..N` entries in table order.
+    pub protections: Vec<ProtectEntry>,
+    /// Optional error message when reading this commit server's protections
+    /// table failed (e.g. insufficient `super`/`admin` permissions). Other
+    /// commit servers still return their tables cleanly.
+    pub error: Option<String>,
+}
+
 /// One license entry for a commit server, merging the two strictly
 /// read-only probes `p4 -ztag license -o` (license spec detail) and
 /// `p4 -ztag license -u` (server usage / limit detail).
@@ -784,6 +832,14 @@ pub trait P4Client: Send + Sync {
         depot: Option<&str>,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<Changelist>, P4Error>;
+    /// Reads the protections table (`p4 -ztag protect -o`, strictly read-only)
+    /// across every configured commit server, optionally filtered to a set of
+    /// commit servers.
+    async fn get_protect(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ProtectTable>, P4Error>;
+
     /// Lists one merged license entry per commit server, combining the
     /// license spec detail (`p4 -ztag license -o`) with the server usage /
     /// limit detail (`p4 -ztag license -u`), each entry attributed to its
