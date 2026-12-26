@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
-    normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, MonitorProcess, P4Client,
-    P4Error, P4Group, P4LockStat, P4User, SetCommitGroupResult, Stream, TopologySnapshot,
+    normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, License, MonitorProcess,
+    P4Client, P4Error, P4Group, P4LockStat, P4User, SetCommitGroupResult, Stream, TopologySnapshot,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -396,6 +396,22 @@ pub async fn set_commit_group(
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })?;
     Ok(Json(result))
+}
+
+pub async fn license(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<Json<Vec<License>>, (StatusCode, String)> {
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    state
+        .p4
+        .list_licenses(commit_servers.as_deref())
+        .await
+        .map(Json)
+        .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))
 }
 
 pub async fn monitor(
