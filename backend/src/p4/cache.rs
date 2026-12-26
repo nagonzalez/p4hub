@@ -34,8 +34,8 @@ use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 use super::{
-    Changelist, ClientWorkspace, Depot, MonitorProcess, P4Client, P4Error, P4Group, P4User,
-    SetCommitGroupResult, Stream, TopologySnapshot,
+    Changelist, ClientWorkspace, Depot, MonitorProcess, P4Client, P4Error, P4Group, P4LockStat,
+    P4User, SetCommitGroupResult, Stream, TopologySnapshot,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -73,6 +73,7 @@ pub struct CacheTtls {
     pub users: Duration,
     pub clients: Duration,
     pub groups: Duration,
+    pub lockstat: Duration,
 }
 
 impl Default for CacheTtls {
@@ -88,6 +89,10 @@ impl Default for CacheTtls {
             users: Duration::from_secs(300),
             clients: Duration::from_secs(300),
             groups: Duration::from_secs(300),
+            // Database lock statistics are transient, fast-moving data: keep
+            // them fresher than user accounts but avoid hammering `p4
+            // lockstat` on every dashboard refresh.
+            lockstat: Duration::from_secs(30),
         }
     }
 }
@@ -104,6 +109,7 @@ impl CacheTtls {
             users: env_duration("P4HUB_CACHE_TTL_USERS_SECS", 300),
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
             groups: env_duration("P4HUB_CACHE_TTL_GROUPS_SECS", 300),
+            lockstat: env_duration("P4HUB_CACHE_TTL_LOCKSTAT_SECS", 30),
         }
     }
 }
@@ -1212,8 +1218,28 @@ impl CachedP4Client {
         .await
     }
 
+    pub async fn list_lockstat_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<P4LockStat>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached(
+            "lockstat",
+            &params,
+            self.ttls.lockstat,
+            refresh,
+            move || {
+                let servers = servers.clone();
+                async move { self.inner.list_lockstat(servers.as_deref()).await }
+            },
+        )
+        .await
+    }
+
     /// Invalidates every cached entry belonging to this provider (topology,
-    /// depots, streams, changes, and users).
+    /// depots, streams, changes, users, clients, groups, and lockstat).
     pub async fn invalidate_all(&self) {
         let prefix = format!("p4hub:{}:", self.inner.provider_name());
         self.store.invalidate_prefix(&prefix).await;
@@ -1295,6 +1321,15 @@ impl P4Client for CachedP4Client {
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<P4Group>, P4Error> {
         self.list_groups_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_lockstat(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<P4LockStat>, P4Error> {
+        self.list_lockstat_cached(commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1416,6 +1451,15 @@ mod tests {
             &self,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<P4Group>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_lockstat(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<P4LockStat>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
@@ -2346,6 +2390,14 @@ mod tests {
         let (_, outcome, _) = client.list_clients_cached(None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
         assert_eq!(inner.calls(), 5);
+
+        // Lockstat is keyed by its own endpoint name too.
+        let (_, outcome, _) = client.list_lockstat_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 6);
+        let (_, outcome, _) = client.list_lockstat_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 6);
     }
 
     #[tokio::test]
@@ -2467,5 +2519,6 @@ mod tests {
         assert_eq!(ttls.users, Duration::from_secs(300));
         assert_eq!(ttls.clients, Duration::from_secs(300));
         assert_eq!(ttls.groups, Duration::from_secs(300));
+        assert_eq!(ttls.lockstat, Duration::from_secs(30));
     }
 }

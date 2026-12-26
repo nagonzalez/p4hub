@@ -7,8 +7,8 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
     validate_depot_name, Changelist, ClientWorkspace, Depot, HealthStatus, MonitorProcess,
-    P4Client, P4Error, P4Group, P4User, ServerNode, ServerRole, SetCommitGroupResult, Stream,
-    TopologySnapshot, COMMIT_GROUP_PROPERTY,
+    P4Client, P4Error, P4Group, P4LockStat, P4User, ServerNode, ServerRole, SetCommitGroupResult,
+    Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -416,6 +416,89 @@ fn mock_monitor_processes() -> Vec<MonitorProcess> {
     ];
     sort_monitors_newest_first(&mut processes);
     processes
+}
+
+/// Database lock statistics mixing busy and quiet database tables across
+/// both mock commit servers, mirroring read-only `p4 -ztag lockstat` field
+/// semantics. Each row carries the `ServerID` of the commit server that
+/// reported it; a quiet table omits the statistics it has never accumulated
+/// (`WaitCount`/`WaitTime`), like real servers do.
+fn mock_lock_stats() -> Vec<P4LockStat> {
+    vec![
+        P4LockStat {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            table: "db.user".into(),
+            lock_count: Some(3),
+            lock_count_total: Some(812_345),
+            wait_count: Some(17),
+            wait_time: Some(42),
+        },
+        P4LockStat {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            table: "db.protect".into(),
+            lock_count: Some(0),
+            lock_count_total: Some(90_210),
+            wait_count: Some(0),
+            wait_time: Some(0),
+        },
+        P4LockStat {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            table: "db.submitted".into(),
+            lock_count: Some(1),
+            lock_count_total: Some(120_980),
+            wait_count: Some(4),
+            wait_time: Some(11),
+        },
+        // A table that has never accumulated waits: the optional wait
+        // statistics stay `None`, like real `p4 -ztag lockstat` output.
+        P4LockStat {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            table: "db.counters".into(),
+            lock_count: Some(2),
+            lock_count_total: Some(55_001),
+            wait_count: None,
+            wait_time: None,
+        },
+        P4LockStat {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            table: "db.user".into(),
+            lock_count: Some(1),
+            lock_count_total: Some(4_409),
+            wait_count: Some(3),
+            wait_time: Some(9),
+        },
+        P4LockStat {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            table: "db.protect".into(),
+            lock_count: Some(0),
+            lock_count_total: Some(7_770),
+            wait_count: Some(0),
+            wait_time: Some(0),
+        },
+        // A quiet table that has only ever reported a lock count.
+        P4LockStat {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            table: "db.ticket".into(),
+            lock_count: Some(0),
+            lock_count_total: None,
+            wait_count: None,
+            wait_time: None,
+        },
+    ]
 }
 
 /// Recent changelists mixing submitted and pending changes across both mock
@@ -1116,6 +1199,20 @@ impl P4Client for MockP4Client {
             .collect())
     }
 
+    async fn list_lockstat(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<P4LockStat>, P4Error> {
+        Ok(mock_lock_stats()
+            .into_iter()
+            .filter(|stat| mock_commit_server_matches(&stat.commit_server, commit_servers))
+            .map(|mut stat| {
+                stat.commit_group = self.commit_group_for(&stat.commit_server);
+                stat
+            })
+            .collect())
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -1544,6 +1641,73 @@ mod tests {
         assert!(client.list_users(Some(&[])).await.unwrap().is_empty());
         assert!(client
             .list_users(filters(Some("commit-ap-south")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// Every mock database lock statistic is attributed to one of the two mock
+    /// commit servers, carries the full `p4 -ztag lockstat` field set
+    /// (including the statistics a quiet table never accumulates), and
+    /// answers to `commitServer` filters spelled either as the `ServerID` or
+    /// the `p4` server name.
+    #[tokio::test]
+    async fn mock_lockstat_is_attributed_to_both_commit_servers() {
+        let client = MockP4Client::default();
+        let stats = client.list_lockstat(None).await.expect("lockstat");
+        assert_eq!(stats.len(), 7);
+        for stat in &stats {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == stat.commit_server),
+                "unattributed lockstat {}",
+                stat.table
+            );
+            assert_eq!(stat.commit_group, stat.commit_server);
+            assert_eq!(stat.server_id, stat.commit_server);
+        }
+        let us_west: Vec<&str> = stats
+            .iter()
+            .filter(|stat| stat.commit_server == COMMIT_US_WEST)
+            .map(|stat| stat.table.as_str())
+            .collect();
+        assert_eq!(
+            us_west,
+            vec!["db.user", "db.protect", "db.submitted", "db.counters"]
+        );
+
+        // The fully populated busy table keeps every reported statistic.
+        let user_stats = stats
+            .iter()
+            .find(|stat| stat.table == "db.user" && stat.commit_server == COMMIT_US_WEST)
+            .expect("us-west db.user stats");
+        assert_eq!(user_stats.lock_count, Some(3));
+        assert_eq!(user_stats.lock_count_total, Some(812_345));
+        assert_eq!(user_stats.wait_count, Some(17));
+        assert_eq!(user_stats.wait_time, Some(42));
+
+        // Statistics a quiet table has never accumulated stay `None`.
+        let ticket = stats
+            .iter()
+            .find(|stat| stat.table == "db.ticket")
+            .expect("db.ticket stats");
+        assert_eq!(ticket.lock_count, Some(0));
+        assert_eq!(ticket.lock_count_total, None);
+        assert_eq!(ticket.wait_count, None);
+        assert_eq!(ticket.wait_time, None);
+
+        // `commitServer` filters accept the ServerID or the p4 server name.
+        let eu = client
+            .list_lockstat(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("filtered lockstat");
+        let tables: Vec<&str> = eu.iter().map(|stat| stat.table.as_str()).collect();
+        assert_eq!(tables, vec!["db.user", "db.protect", "db.ticket"]);
+
+        assert!(client.list_lockstat(Some(&[])).await.unwrap().is_empty());
+        assert!(client
+            .list_lockstat(filters(Some("commit-ap-south")).as_deref())
             .await
             .unwrap()
             .is_empty());

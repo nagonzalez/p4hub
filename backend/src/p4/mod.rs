@@ -429,6 +429,38 @@ pub struct P4Group {
     pub user: Option<String>,
 }
 
+/// Database lock statistics as reported by read-only `p4 -ztag lockstat`,
+/// tagged with the commit server that reported them.
+///
+/// Mirrors the complete field set real `p4 -ztag lockstat` output reports:
+/// `Table` plus the `LockCount`, `LockCountTotal`, `WaitCount`, and
+/// `WaitTime` statistics. The numeric fields stay `Option` because real
+/// servers omit statistics a table has never accumulated (a quiet table
+/// reports no lock counts, waits, or wait time at all).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct P4LockStat {
+    /// Commit server that reported this statistic (`ServerID` / commit root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this statistic's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this statistic.
+    pub server_id: String,
+    /// Database table the statistics apply to (`Table`, e.g. `db.user`).
+    pub table: String,
+    /// Locks currently held on the table (`LockCount`); optional.
+    pub lock_count: Option<u64>,
+    /// Cumulative lock acquisitions on the table since server startup
+    /// (`LockCountTotal`); optional.
+    pub lock_count_total: Option<u64>,
+    /// Lock requests on the table that had to wait (`WaitCount`); optional.
+    pub wait_count: Option<u64>,
+    /// Cumulative lock-wait time on the table as reported by the server
+    /// (`WaitTime`); optional.
+    pub wait_time: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -743,6 +775,17 @@ pub trait P4Client: Send + Sync {
     /// server identifiers; `None` queries every configured server.
     async fn list_groups(&self, commit_servers: Option<&[String]>)
         -> Result<Vec<P4Group>, P4Error>;
+    /// Lists database lock statistics (`p4 -ztag lockstat`, strictly
+    /// read-only) across every configured commit server, each attributed to
+    /// the commit server that reported it.
+    ///
+    /// Never invokes interactive or mutating flags. `commit_servers`
+    /// optionally limits the fan-out to the given commit server
+    /// identifiers; `None` queries every configured server.
+    async fn list_lockstat(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<P4LockStat>, P4Error>;
     /// Persists a new `commitGroup` display label for a commit server via
     /// `p4 property -a -n p4hub.commitGroup -v <new_commit_group>`.
     async fn set_commit_group(

@@ -10,12 +10,21 @@ import {
   formatUptime,
   clientMatchesQuery,
   groupMatchesQuery,
+  lockStatMatchesQuery,
   monitorMatchesQuery,
   streamKind,
   uniqueCommitServers,
   userMatchesQuery,
 } from './utils';
-import type { Changelist, ClientWorkspace, MonitorProcess, P4Group, P4User, Stream } from './types';
+import type {
+  Changelist,
+  ClientWorkspace,
+  MonitorProcess,
+  P4Group,
+  P4LockStat,
+  P4User,
+  Stream,
+} from './types';
 
 describe('formatters', () => {
   it('formats uptime across minutes, hours, and days', () => {
@@ -216,6 +225,45 @@ describe('userMatchesQuery', () => {
     const sparse = user({ email: null, fullName: null, userType: null, authMethod: null });
     expect(userMatchesQuery(sparse, 'alice')).toBe(true);
     expect(userMatchesQuery(sparse, 'example.com')).toBe(false);
+  });
+});
+
+describe('lockStatMatchesQuery', () => {
+  const stat = (overrides: Partial<P4LockStat> = {}): P4LockStat => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    table: 'db.user',
+    lockCount: 3,
+    lockCountTotal: 812_345,
+    waitCount: 17,
+    waitTime: 42,
+    ...overrides,
+  });
+
+  it('matches every statistic when the query is empty or blank', () => {
+    expect(lockStatMatchesQuery(stat(), '')).toBe(true);
+    expect(lockStatMatchesQuery(stat(), '   ')).toBe(true);
+  });
+
+  it('matches the table name and numeric statistics case-insensitively', () => {
+    const entry = stat();
+    expect(lockStatMatchesQuery(entry, 'DB.USER')).toBe(true);
+    expect(lockStatMatchesQuery(stat({ table: 'db.submitted' }), 'SUBMITTED')).toBe(true);
+    expect(lockStatMatchesQuery(entry, '3')).toBe(true);
+    expect(lockStatMatchesQuery(entry, '812')).toBe(true);
+    expect(lockStatMatchesQuery(entry, '17')).toBe(true);
+    expect(lockStatMatchesQuery(entry, '42')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(lockStatMatchesQuery(stat(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates statistics with missing optional fields', () => {
+    const sparse = stat({ lockCountTotal: null, waitCount: null, waitTime: null });
+    expect(lockStatMatchesQuery(sparse, 'db.user')).toBe(true);
+    expect(lockStatMatchesQuery(sparse, '812345')).toBe(false);
   });
 });
 

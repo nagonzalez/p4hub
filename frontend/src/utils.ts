@@ -3,6 +3,7 @@ import type {
   ClientWorkspace,
   MonitorProcess,
   P4Group,
+  P4LockStat,
   P4User,
   ServerRole,
   Stream,
@@ -84,6 +85,20 @@ export function userMatchesQuery(user: P4User, query: string): boolean {
     (user.fullName?.toLowerCase().includes(needle) ?? false) ||
     (user.userType?.toLowerCase().includes(needle) ?? false) ||
     (user.authMethod?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/** Case-insensitive lockstat search across the database table name and the numeric statistics. */
+export function lockStatMatchesQuery(stat: P4LockStat, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    stat.table.toLowerCase().includes(needle) ||
+    (stat.lockCount?.toString().includes(needle) ?? false) ||
+    (stat.lockCountTotal?.toString().includes(needle) ?? false) ||
+    (stat.waitCount?.toString().includes(needle) ?? false) ||
+    (stat.waitTime?.toString().includes(needle) ?? false)
   );
 }
 

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
     normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, MonitorProcess, P4Client,
-    P4Error, P4Group, P4User, SetCommitGroupResult, Stream, TopologySnapshot,
+    P4Error, P4Group, P4LockStat, P4User, SetCommitGroupResult, Stream, TopologySnapshot,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -72,6 +72,7 @@ pub struct CacheTtlResponse {
     pub users_secs: u64,
     pub clients_secs: u64,
     pub groups_secs: u64,
+    pub lockstat_secs: u64,
 }
 
 #[derive(Serialize)]
@@ -96,6 +97,7 @@ fn cache_status(client: &CachedP4Client) -> CacheStatusResponse {
             users_secs: ttls.users.as_secs(),
             clients_secs: ttls.clients.as_secs(),
             groups_secs: ttls.groups.as_secs(),
+            lockstat_secs: ttls.lockstat.as_secs(),
         },
     }
 }
@@ -334,6 +336,36 @@ pub async fn groups(
     Ok((cache_headers(outcome, backend), Json(groups)))
 }
 
+/// Lists database lock statistics across every configured commit server.
+///
+/// Strictly read-only (`p4 -ztag lockstat`): never invokes interactive or
+/// mutating flags. Supports the shared `?commitServer=` / `?commitGroup=`
+/// filters and `?refresh=true` cache bypass like every other cached GET
+/// endpoint. A commit server that denies `p4 lockstat` with a permission
+/// error (insufficient permissions, e.g. a `super`/`admin`-only installation)
+/// is skipped by the provider while other commit servers succeed; genuine
+/// failures (unreachable server, auth error) propagate as 502 instead of
+/// being masked as an empty list.
+pub async fn lockstat(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<P4LockStat>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (stats, outcome, backend) = state
+        .p4
+        .list_lockstat_cached(commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(stats)))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetCommitGroupRequest {
@@ -344,7 +376,8 @@ pub struct SetCommitGroupRequest {
 }
 
 /// Updates a commit server's `p4hub.commitGroup` label via `p4 property` and
-/// invalidates cached topology, depots, streams, changes, and users views.
+/// invalidates cached topology, depots, streams, changes, users, clients,
+/// groups, and lockstat views.
 pub async fn set_commit_group(
     State(state): State<AppState>,
     Json(body): Json<SetCommitGroupRequest>,

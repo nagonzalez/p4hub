@@ -203,6 +203,26 @@ export interface P4User {
   authMethod: string | null;
 }
 
+/** One database lock statistic row reported by read-only `p4 -ztag lockstat`. */
+export interface P4LockStat {
+  /** Identifier of the commit server that reported this statistic (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this statistic's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server that reported this statistic. */
+  serverId: string;
+  /** Database table the statistics apply to (e.g. `db.user`). */
+  table: string;
+  /** Locks currently held on the table; `null` when not reported. */
+  lockCount: number | null;
+  /** Cumulative lock acquisitions on the table since server startup; `null` when not reported. */
+  lockCountTotal: number | null;
+  /** Lock requests on the table that had to wait; `null` when not reported. */
+  waitCount: number | null;
+  /** Cumulative lock-wait time on the table as reported by the server; `null` when not reported. */
+  waitTime: number | null;
+}
+
 export interface ClientWorkspace {
   /** Identifier of the commit server that reported this workspace (`ServerID`). */
   commitServer: string;

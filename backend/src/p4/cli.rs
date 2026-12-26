@@ -5,8 +5,8 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
     validate_commit_group_label, validate_depot_name, Changelist, ClientWorkspace, Depot,
-    HealthStatus, MonitorProcess, P4Client, P4Error, P4Group, P4User, ServerNode, ServerRole,
-    SetCommitGroupResult, Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
+    HealthStatus, MonitorProcess, P4Client, P4Error, P4Group, P4LockStat, P4User, ServerNode,
+    ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -1001,6 +1001,46 @@ fn is_permission_error(err: &P4Error) -> bool {
     .any(|needle| message.contains(needle))
 }
 
+/// Maps one `p4 -ztag lockstat` record onto a typed [`P4LockStat`],
+/// preserving every field real `p4 -ztag lockstat` output reports: `Table`
+/// plus the `LockCount`, `LockCountTotal`, `WaitCount`, and `WaitTime`
+/// statistics. Real servers omit statistics a table has never accumulated,
+/// so the numeric fields stay optional. Records without a `Table` name are
+/// skipped. [`P4LockStat::commit_server`] is stamped by the multi-commit
+/// fan-out in [`P4Client::list_lockstat`](super::P4Client::list_lockstat).
+pub fn lock_stat_from_record(record: &HashMap<String, String>) -> Option<P4LockStat> {
+    let table = ztag_field(record, &["Table", "table"])?.to_string();
+    Some(P4LockStat {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        table,
+        lock_count: ztag_field(
+            record,
+            &["LockCount", "lockCount", "lockcount", "Locks", "locks"],
+        )
+        .and_then(|count| count.parse::<u64>().ok()),
+        lock_count_total: ztag_field(
+            record,
+            &[
+                "LockCountTotal",
+                "lockCountTotal",
+                "lockcounttotal",
+                "TotalLocks",
+                "totalLocks",
+            ],
+        )
+        .and_then(|count| count.parse::<u64>().ok()),
+        wait_count: ztag_field(
+            record,
+            &["WaitCount", "waitCount", "waitcount", "Waits", "waits"],
+        )
+        .and_then(|count| count.parse::<u64>().ok()),
+        wait_time: ztag_field(record, &["WaitTime", "waitTime", "waittime"])
+            .and_then(|time| time.parse::<u64>().ok()),
+    })
+}
+
 /// Maps one `p4 -ztag groups` record onto a typed [`P4Group`], preserving
 /// every field reported by real `p4 -ztag groups` output.
 ///
@@ -1564,6 +1604,109 @@ impl P4Client for CliP4Client {
         Ok(groups)
     }
 
+    /// Runs `p4 -ztag lockstat` concurrently across every configured commit
+    /// server (Parallelize-First) and merges the database lock statistics,
+    /// tagging each row with the `ServerID` of the connection it came from.
+    ///
+    /// Strictly read-only: the invocation is plain `p4 -ztag lockstat` with no
+    /// interactive or mutating flags. `p4 lockstat` may be restricted on some
+    /// servers (`super`/`admin`-only rights): a permission denial is logged
+    /// and skipped **only while other commit servers succeed**, so one
+    /// server's permission gap never hides the other commit servers' lock
+    /// statistics. Any non-permission failure (unreachable `p4d`, missing
+    /// `p4` binary, authentication failure) propagates to the caller instead
+    /// of being silently cached as an empty statistic list, and an all-denied
+    /// fan-out also fails rather than reporting a false empty result. A
+    /// healthy server reporting no locks is a valid empty result.
+    async fn list_lockstat(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<P4LockStat>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            queries.spawn(async move {
+                // Strictly read-only: plain `p4 -ztag lockstat`.
+                let outcome = client.run_ztag(target.port.as_deref(), &["lockstat"]).await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(joined.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 lockstat probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut stats = Vec::new();
+        let mut seen = HashSet::new();
+        let mut succeeded = 0usize;
+        let mut denied = 0usize;
+        for (_, target, outcome) in ordered {
+            let records = match outcome {
+                Ok(records) => {
+                    succeeded += 1;
+                    records
+                }
+                Err(err) if is_permission_error(&err) => {
+                    // A permission denial only justifies skipping while other
+                    // commit servers succeed; the all-denied case fails below.
+                    denied += 1;
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag lockstat denied (insufficient permissions); \
+                         skipping this commit server"
+                    );
+                    continue;
+                }
+                // Non-permission failures (unreachable server, missing
+                // binary, auth failure) must surface instead of being masked
+                // as an empty, cached statistic list.
+                Err(err) => {
+                    return Err(P4Error::CommandFailed(format!(
+                        "p4 -ztag lockstat failed on commit server {}: {err}",
+                        target.id
+                    )));
+                }
+            };
+            for record in &records {
+                let Some(mut stat) = lock_stat_from_record(record) else {
+                    continue;
+                };
+                stat.commit_server.clone_from(&target.id);
+                stat.commit_group.clone_from(&target.commit_group);
+                stat.server_id.clone_from(&target.id);
+                // One server can report a table name only once; other commit
+                // servers legitimately report the same table name.
+                if seen.insert((target.id.clone(), stat.table.clone())) {
+                    stats.push(stat);
+                }
+            }
+        }
+        if succeeded == 0 && denied > 0 {
+            // Every selected commit server denied the command: reporting an
+            // empty list would mask a fleet-wide permission misconfiguration.
+            return Err(P4Error::CommandFailed(
+                "p4 -ztag lockstat was denied by every selected commit server".to_string(),
+            ));
+        }
+        Ok(stats)
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -1668,10 +1811,10 @@ mod tests {
     use super::{
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
         depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
-        monitor_from_record, node_from_info, parse_ztag, resolve_commit_group_target,
-        server_node_from_record, server_role_from_service_token, server_role_from_services,
-        server_role_from_type, stream_from_record, user_from_record, CommitServerTarget,
-        HealthStatus, ServerRole,
+        lock_stat_from_record, monitor_from_record, node_from_info, parse_ztag,
+        resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
+        server_role_from_services, server_role_from_type, stream_from_record, user_from_record,
+        CommitServerTarget, HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -2356,6 +2499,59 @@ Reviewed-by: QA. Fixes #4812.
     fn user_from_record_skips_records_without_a_user_name() {
         let record = HashMap::from([("Update".to_string(), "1740000000".to_string())]);
         assert!(user_from_record(&record).is_none());
+    }
+
+    /// Realistic `p4 -ztag lockstat` fixture shaped like verbatim server
+    /// output: one fully populated busy table and one quiet table omitting
+    /// the statistics it has never accumulated.
+    const LOCKSTAT_FIXTURE: &str = "\
+... Table db.user
+... LockCount 3
+... LockCountTotal 812345
+... WaitCount 17
+... WaitTime 42
+
+... Table db.protect
+... LockCount 0
+... LockCountTotal 90210
+";
+
+    #[test]
+    fn parses_ztag_lockstat_records_with_full_and_missing_fields() {
+        let records = parse_ztag(LOCKSTAT_FIXTURE);
+        assert_eq!(records.len(), 2);
+
+        let user = lock_stat_from_record(&records[0]).expect("db.user stats");
+        assert_eq!(user.table, "db.user");
+        assert_eq!(user.lock_count, Some(3));
+        assert_eq!(user.lock_count_total, Some(812_345));
+        assert_eq!(user.wait_count, Some(17));
+        assert_eq!(user.wait_time, Some(42));
+
+        // Statistics a table has never accumulated stay `None` instead of
+        // failing the record.
+        let protect = lock_stat_from_record(&records[1]).expect("db.protect stats");
+        assert_eq!(protect.table, "db.protect");
+        assert_eq!(protect.lock_count, Some(0));
+        assert_eq!(protect.lock_count_total, Some(90_210));
+        assert_eq!(protect.wait_count, None);
+        assert_eq!(protect.wait_time, None);
+    }
+
+    #[test]
+    fn lock_stat_from_record_maps_minimal_records_and_skips_nameless_ones() {
+        // A table-only record keeps every statistic optional.
+        let record = HashMap::from([("Table".to_string(), "db.counters".to_string())]);
+        let stat = lock_stat_from_record(&record).expect("minimal lockstat");
+        assert_eq!(stat.table, "db.counters");
+        assert_eq!(stat.lock_count, None);
+        assert_eq!(stat.lock_count_total, None);
+        assert_eq!(stat.wait_count, None);
+        assert_eq!(stat.wait_time, None);
+
+        // Records without a `Table` name are skipped.
+        let orphanless = HashMap::from([("LockCount".to_string(), "3".to_string())]);
+        assert!(lock_stat_from_record(&orphanless).is_none());
     }
 
     /// Realistic `p4 -ztag clients` fixture shaped like verbatim server
@@ -3755,6 +3951,18 @@ esac"#
     '... isUser false' '... user franz' ;;
   esac
   ;;
+*lockstat*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... Table db.user' '... LockCount 3' '... LockCountTotal 812345' \
+    '... WaitCount 17' '... WaitTime 42' \
+    '... Table db.protect' '... LockCount 0' '... LockCountTotal 90210' ;;
+  *) printf '%s\n' \
+    '... Table db.user' '... LockCount 1' '... LockCountTotal 4409' \
+    '... WaitCount 3' '... WaitTime 9' \
+    '... Table db.submitted' '... LockCount 0' ;;
+  esac
+  ;;
 esac"#,
             )
         }
@@ -3957,6 +4165,126 @@ esac"#,
             let users = client.list_users(None).await.expect("users");
             let users: Vec<&str> = users.iter().map(|user| user.user.as_str()).collect();
             assert_eq!(users, vec!["alice"]);
+        }
+
+        /// `list_lockstat` shells out to the read-only `p4 -ztag lockstat` on
+        /// every configured commit server, tagging each statistic with the
+        /// `ServerID` of the connection it came from, preserving the full
+        /// field set, and honoring `commitServer` filters.
+        #[tokio::test]
+        async fn list_lockstat_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_p4("multi-commit-lockstat"));
+
+            let stats = client.list_lockstat(None).await.expect("lockstat");
+            let attributed: Vec<(&str, &str)> = stats
+                .iter()
+                .map(|stat| (stat.table.as_str(), stat.commit_server.as_str()))
+                .collect();
+            // Results are re-ordered by configured port index, so commit-a's
+            // tables always precede commit-b's regardless of completion order.
+            assert_eq!(
+                attributed,
+                vec![
+                    ("db.user", "commit-a"),
+                    ("db.protect", "commit-a"),
+                    ("db.user", "commit-b"),
+                    ("db.submitted", "commit-b"),
+                ]
+            );
+
+            // The complete `p4 -ztag lockstat` field set survives parsing.
+            let user_stats = stats
+                .iter()
+                .find(|stat| stat.table == "db.user" && stat.commit_server == "commit-a")
+                .expect("commit-a db.user stats");
+            assert_eq!(user_stats.lock_count, Some(3));
+            assert_eq!(user_stats.lock_count_total, Some(812_345));
+            assert_eq!(user_stats.wait_count, Some(17));
+            assert_eq!(user_stats.wait_time, Some(42));
+            // Composite commit-server identity is stamped per connection.
+            assert_eq!(user_stats.commit_group, "commit-a");
+            assert_eq!(user_stats.server_id, "commit-a");
+
+            // Statistics a table has never accumulated stay `None`.
+            let protect = stats
+                .iter()
+                .find(|stat| stat.table == "db.protect")
+                .expect("db.protect stats");
+            assert_eq!(protect.lock_count, Some(0));
+            assert_eq!(protect.lock_count_total, Some(90_210));
+            assert_eq!(protect.wait_count, None);
+            assert_eq!(protect.wait_time, None);
+
+            // `commitServer` filters narrow the fan-out; an empty filter list
+            // and unknown identifiers match nothing.
+            let filtered = client
+                .list_lockstat(Some(&filters("commit-b")))
+                .await
+                .expect("filtered lockstat");
+            let tables: Vec<&str> = filtered.iter().map(|stat| stat.table.as_str()).collect();
+            assert_eq!(tables, vec!["db.user", "db.submitted"]);
+            assert!(client.list_lockstat(Some(&[])).await.unwrap().is_empty());
+            assert!(client
+                .list_lockstat(Some(&filters("commit-zzz")))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        /// A commit server that denies the read-only `p4 lockstat` command
+        /// (protected installations, non-super/admin connections) must not
+        /// fail the whole request: the other commit servers' statistics are
+        /// still returned.
+        #[tokio::test]
+        async fn list_lockstat_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "lockstat-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*lockstat*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... Table db.user' '... LockCount 3' '... LockCountTotal 812345' \
+    '... WaitCount 17' '... WaitTime 42' ;;
+  *) echo 'User not authorized to run this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let stats = client.list_lockstat(None).await.expect("lockstat");
+            let tables: Vec<&str> = stats.iter().map(|stat| stat.table.as_str()).collect();
+            assert_eq!(tables, vec!["db.user"]);
+        }
+
+        /// An all-denied `p4 lockstat` fan-out fails instead of reporting a
+        /// false empty statistic list.
+        #[tokio::test]
+        async fn list_lockstat_fails_when_every_server_denies_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "lockstat-all-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*lockstat*) echo 'User not authorized to run this command.' >&2; exit 1 ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            assert!(client.list_lockstat(None).await.is_err());
         }
 
         /// `list_clients` shells out to `p4 -ztag clients` on every configured
