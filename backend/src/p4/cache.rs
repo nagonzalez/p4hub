@@ -34,7 +34,7 @@ use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 use super::{
-    Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
+    Changelist, ClientWorkspace, Depot, Fix, License, MonitorProcess, P4Client, P4Error, P4Group,
     P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
     UpgradeStep,
 };
@@ -71,6 +71,7 @@ pub struct CacheTtls {
     pub depots: Duration,
     pub streams: Duration,
     pub changes: Duration,
+    pub fixes: Duration,
     pub triggers: Duration,
     pub users: Duration,
     pub clients: Duration,
@@ -85,6 +86,9 @@ impl Default for CacheTtls {
             depots: Duration::from_secs(60),
             streams: Duration::from_secs(30),
             changes: Duration::from_secs(10),
+            // Job fixes track changelist submissions, so they are fast-moving
+            // data like the changelists list itself.
+            fixes: Duration::from_secs(10),
             triggers: Duration::from_secs(30),
             // User accounts change far less frequently than changelists or
             // streams, so they get the longest default TTL. Client workspaces
@@ -108,6 +112,7 @@ impl CacheTtls {
             depots: env_duration("P4HUB_CACHE_TTL_DEPOTS_SECS", 60),
             streams: env_duration("P4HUB_CACHE_TTL_STREAMS_SECS", 30),
             changes: env_duration("P4HUB_CACHE_TTL_CHANGES_SECS", 10),
+            fixes: env_duration("P4HUB_CACHE_TTL_FIXES_SECS", 10),
             triggers: env_duration("P4HUB_CACHE_TTL_TRIGGERS_SECS", 30),
             users: env_duration("P4HUB_CACHE_TTL_USERS_SECS", 300),
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
@@ -1241,6 +1246,23 @@ impl CachedP4Client {
         .await
     }
 
+    /// Cached `p4 -ztag fixes` fan-out across every configured commit
+    /// server. Fixes track changelist submissions, so they are fast-moving
+    /// data keyed by the optional commit server filter.
+    pub async fn list_fixes_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<Fix>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached("fixes", &params, self.ttls.fixes, refresh, move || {
+            let servers = servers.clone();
+            async move { self.inner.list_fixes(servers.as_deref()).await }
+        })
+        .await
+    }
+
     /// Cached `p4 -ztag upgrades` fan-out across every configured commit
     /// server. Upgrade steps change only around server upgrades, so this is
     /// slow-moving data keyed by the optional commit server filter.
@@ -1411,6 +1433,12 @@ impl P4Client for CachedP4Client {
             .await
             .map(|(value, ..)| value)
     }
+
+    async fn list_fixes(&self, commit_servers: Option<&[String]>) -> Result<Vec<Fix>, P4Error> {
+        self.list_fixes_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
 }
 
 #[cfg(test)]
@@ -1483,6 +1511,15 @@ mod tests {
             _depot: Option<&str>,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<Changelist>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_fixes(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<Fix>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
@@ -2511,6 +2548,16 @@ mod tests {
         let (_, outcome, _) = client.list_upgrades_cached(None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
         assert_eq!(inner.calls(), 8);
+
+        // Job fixes are keyed by their own endpoint name as well: the first
+        // load misses, an identical filter set hits without touching the
+        // inner client.
+        let (_, outcome, _) = client.list_fixes_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 9);
+        let (_, outcome, _) = client.list_fixes_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 9);
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
     validate_commit_group_label, validate_depot_name, validate_sizes_path, Changelist,
-    ClientWorkspace, Depot, HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group,
+    ClientWorkspace, Depot, Fix, HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group,
     P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult,
     Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
@@ -992,6 +992,46 @@ pub fn changelist_from_record(record: &HashMap<String, String>) -> Option<Change
             .to_string(),
         change_type: ztag_field(record, &["changeType", "ChangeType"]).map(str::to_string),
         path: ztag_field(record, &["path", "Path"]).map(str::to_string),
+        description: ztag_field(record, &["desc", "Description"])
+            .unwrap_or_default()
+            .to_string(),
+    })
+}
+
+/// Maps one `p4 -ztag fixes` record onto a typed [`Fix`], preserving every
+/// field reported by real `p4 -ztag fixes` output: `fix` (the job ID, which
+/// may be a plain job number or a tracker-style ID), `change` (the
+/// changelist number that fixes the job), and the submit metadata `time`,
+/// `user`, `client`, `status`, and (multiline-safe) `desc`.
+///
+/// Real servers may omit `time`/`status`, so those stay optional. Records
+/// without a `fix` job ID or a numeric `change` are skipped. [`Fix::commit_server`]
+/// is stamped by the multi-commit fan-out in
+/// [`P4Client::list_fixes`](super::P4Client::list_fixes).
+pub fn fix_from_record(record: &HashMap<String, String>) -> Option<Fix> {
+    let fix = ztag_field(record, &["fix", "Fix"])?;
+    if fix.trim().is_empty() {
+        return None;
+    }
+    let change = ztag_field(record, &["change", "Change"])?
+        .parse::<u64>()
+        .ok()?;
+    Some(Fix {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        fix: fix.to_string(),
+        change,
+        time: ztag_field(record, &["time", "Time"]).and_then(|time| time.parse::<i64>().ok()),
+        user: ztag_field(record, &["user", "User"])
+            .unwrap_or_default()
+            .to_string(),
+        client: ztag_field(record, &["client", "Client"])
+            .unwrap_or_default()
+            .to_string(),
+        status: ztag_field(record, &["status", "Status"])
+            .unwrap_or_default()
+            .to_string(),
         description: ztag_field(record, &["desc", "Description"])
             .unwrap_or_default()
             .to_string(),
@@ -2128,6 +2168,97 @@ impl P4Client for CliP4Client {
         Ok(upgrades)
     }
 
+    /// Runs `p4 -ztag fixes` concurrently across every configured commit
+    /// server (Parallelize-First) and merges the results, tagging each fix
+    /// with the `ServerID` of the connection it came from.
+    ///
+    /// Strictly read-only: `p4 fixes` only reports the changelists that fix
+    /// jobs; it never mutates a job or changelist. A server that denies the
+    /// command (or fails it for any other reason) is logged and skipped
+    /// rather than failing the whole request, so one server's permission gap
+    /// never hides the other servers' fixes; only when every configured
+    /// commit server failed does the request fail.
+    async fn list_fixes(&self, commit_servers: Option<&[String]>) -> Result<Vec<Fix>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected = Self::selected_targets(&targets, commit_servers);
+
+        // Parallelize-First: fan the read-only fixes query out to every
+        // selected commit server concurrently instead of awaiting each server
+        // sequentially. Completion order is arbitrary, so results are
+        // re-ordered by target index to keep merged output deterministic.
+        let mut probes = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            let port = target.port.clone();
+            let id = target.id.clone();
+            let commit_group = target.commit_group.clone();
+            probes.spawn(async move {
+                let result = client.run_ztag(port.as_deref(), &["fixes"]).await;
+                (index, id, commit_group, result)
+            });
+        }
+        let mut ordered: Vec<(
+            usize,
+            String,
+            String,
+            Result<Vec<HashMap<String, String>>, P4Error>,
+        )> = Vec::with_capacity(probes.len());
+        while let Some(probed) = probes.join_next().await {
+            ordered.push(
+                probed.map_err(|err| {
+                    P4Error::CommandFailed(format!("p4 fixes probe failed: {err}"))
+                })?,
+            );
+        }
+        ordered.sort_by_key(|(index, _, _, _)| *index);
+
+        let mut fixes = Vec::new();
+        let mut first_error: Option<P4Error> = None;
+        let mut succeeded = 0;
+        let mut failed = 0;
+        for (_, id, commit_group, result) in ordered {
+            match result {
+                Ok(records) => {
+                    succeeded += 1;
+                    for record in &records {
+                        let Some(mut fix) = fix_from_record(record) else {
+                            continue;
+                        };
+                        fix.commit_server.clone_from(&id);
+                        fix.commit_group.clone_from(&commit_group);
+                        fix.server_id.clone_from(&id);
+                        fixes.push(fix);
+                    }
+                }
+                Err(err) => {
+                    failed += 1;
+                    tracing::warn!(
+                        commit_server = %id,
+                        %err,
+                        "p4 -ztag fixes failed; skipping commit server"
+                    );
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        if succeeded == 0 && failed > 0 {
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+        }
+
+        // Fixes are changelist-like records: the merged list is re-sorted
+        // newest-first across commit servers (ties broken by changelist
+        // number) so every server contributes its newest fixes up front.
+        fixes.sort_by(|a, b| {
+            b.time
+                .unwrap_or_default()
+                .cmp(&a.time.unwrap_or_default())
+                .then_with(|| b.change.cmp(&a.change))
+        });
+        Ok(fixes)
+    }
+
     /// Runs `p4 -ztag users` concurrently across every configured commit
     /// server (Parallelize-First) and merges the results, tagging each user
     /// with the `ServerID` of the connection it came from.
@@ -2482,13 +2613,13 @@ fn resolve_commit_group_target<'a>(
 mod tests {
     use super::{
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
-        depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
-        license_from_record, merge_licenses, monitor_from_record, node_from_info,
-        parse_protect_entry, parse_ztag, path_size_from_record, protect_table_from_record,
-        resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
-        server_role_from_services, server_role_from_type, stream_from_record, trigger_from_entry,
-        triggers_from_record, upgrade_from_record, user_from_record, CommitServerTarget,
-        HealthStatus, ServerRole,
+        depot_from_record, fix_from_record, group_from_record, is_permission_error,
+        is_property_permission_error, license_from_record, merge_licenses, monitor_from_record,
+        node_from_info, parse_protect_entry, parse_ztag, path_size_from_record,
+        protect_table_from_record, resolve_commit_group_target, server_node_from_record,
+        server_role_from_service_token, server_role_from_services, server_role_from_type,
+        stream_from_record, trigger_from_entry, triggers_from_record, upgrade_from_record,
+        user_from_record, CommitServerTarget, HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -3501,6 +3632,101 @@ Reviewed-by: QA. Fixes #4812.
         // Records without an `upgrade` step name are skipped.
         let nameless = HashMap::from([("state".to_string(), "completed".to_string())]);
         assert!(upgrade_from_record(&nameless).is_none());
+    }
+
+    /// Realistic `p4 -ztag fixes` fixture shaped like verbatim Helix Core
+    /// server output: a fully populated fix, a tracker-style job ID with a
+    /// multiline description, and a record omitting the optional
+    /// `time`/`status` tags.
+    const FIXES_FIXTURE: &str = "\
+... fix 1042
+... change 48231
+... time 1740086400
+... user alice
+... client alice_game_ws
+... status submitted
+... desc Fix terrain seam crash on coastal biome load.
+
+Reviewed-by: QA.
+
+... fix JIRA-4711
+... change 48230
+... time 1740000000
+... user bob
+... client bob_engine_ws
+... status submitted
+... desc Fix platform crash on renderer shutdown.
+
+... fix 2087
+... change 48229
+... user carol
+... client carol_tools_ws
+... desc Fix CI image digest drift.
+";
+
+    #[test]
+    fn parse_ztag_fixes_fixture_keeps_full_field_set() {
+        let records = parse_ztag(FIXES_FIXTURE);
+        assert_eq!(records.len(), 3, "blank lines must not split fix records");
+
+        // Fully populated record: every real tag maps through, including the
+        // multiline `desc` continuation.
+        let fully_populated = fix_from_record(&records[0]).expect("fully populated fix");
+        assert_eq!(fully_populated.fix, "1042");
+        assert_eq!(fully_populated.change, 48_231);
+        assert_eq!(fully_populated.time, Some(1_740_086_400));
+        assert_eq!(fully_populated.user, "alice");
+        assert_eq!(fully_populated.client, "alice_game_ws");
+        assert_eq!(fully_populated.status, "submitted");
+        assert_eq!(
+            fully_populated.description,
+            "Fix terrain seam crash on coastal biome load.\n\nReviewed-by: QA."
+        );
+
+        // Tracker-style job IDs survive verbatim.
+        let tracker = fix_from_record(&records[1]).expect("tracker-style fix");
+        assert_eq!(tracker.fix, "JIRA-4711");
+        assert_eq!(tracker.change, 48_230);
+
+        // Optional `time`/`status` stay empty/None when the server omits them.
+        let minimal = fix_from_record(&records[2]).expect("minimal fix");
+        assert_eq!(minimal.fix, "2087");
+        assert_eq!(minimal.change, 48_229);
+        assert_eq!(minimal.time, None);
+        assert_eq!(minimal.status, "");
+    }
+
+    #[test]
+    fn fix_from_record_maps_missing_optional_fields_and_skips_unusable_records() {
+        // A minimal record keeps `time`/`status`/`user`/`client` optional;
+        // a non-numeric timestamp stays `None` instead of failing the record.
+        let record = HashMap::from([
+            ("fix".to_string(), "1042".to_string()),
+            ("change".to_string(), "48231".to_string()),
+            ("time".to_string(), "not-a-number".to_string()),
+        ]);
+        let fix = fix_from_record(&record).expect("minimal fix");
+        assert_eq!(fix.fix, "1042");
+        assert_eq!(fix.change, 48_231);
+        assert_eq!(fix.time, None);
+        assert_eq!(fix.user, "");
+        assert_eq!(fix.client, "");
+        assert_eq!(fix.status, "");
+
+        // Records without a `fix` job ID are skipped.
+        let jobless = HashMap::from([("change".to_string(), "48231".to_string())]);
+        assert!(fix_from_record(&jobless).is_none());
+
+        // Records without a numeric `change` are skipped.
+        let changeless = HashMap::from([("fix".to_string(), "1042".to_string())]);
+        assert!(fix_from_record(&changeless).is_none());
+
+        let mut bad_change = HashMap::from([
+            ("fix".to_string(), "1042".to_string()),
+            ("change".to_string(), "not-a-number".to_string()),
+        ]);
+        bad_change.insert("user".to_string(), "alice".to_string());
+        assert!(fix_from_record(&bad_change).is_none());
     }
 
     #[test]
@@ -4928,6 +5154,14 @@ esac"#
 '     '... change 48200' '... time 1739500000' '... user franz' '... status submitted'     '... desc EU tools'     '... change 48000' '... time 1739000000' '... user lara' '... status pending'     '... desc EU spec' ;;
   esac
   ;;
+*fixes*)
+  case "$*" in
+  *p4a*) printf '%s
+'     '... fix 1042' '... change 48100' '... time 1740000000' '... user alice'     '... client alice_game_ws' '... status submitted'     '... desc US west terrain fix' ;;
+  *) printf '%s
+'     '... fix 2087' '... change 48200' '... time 1739500000' '... user franz'     '... client franz_tools_ws' '... status submitted'     '... desc EU tools fix'     '... fix JIRA-9' '... change 48000' '... time 1739000000' '... user lara'     '... client lara_spec_ws' '... status submitted'     '... desc EU spec fix' ;;
+  esac
+  ;;
 *users*)
   case "$*" in
   *p4a*) printf '%s\n' \
@@ -5179,6 +5413,104 @@ esac"#,
             let users = client.list_users(None).await.expect("users");
             let users: Vec<&str> = users.iter().map(|user| user.user.as_str()).collect();
             assert_eq!(users, vec!["alice"]);
+        }
+
+        /// `list_fixes` shells out to `p4 -ztag fixes` on every configured
+        /// commit server, tags each fix with the composite
+        /// `(commitGroup, serverId)` identity of the connection it came
+        /// from, and merges the per-server results newest-first like the
+        /// changelists list.
+        #[tokio::test]
+        async fn list_fixes_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_p4("multi-commit-fixes"));
+
+            let fixes = client.list_fixes(None).await.expect("fixes");
+            let fixes: Vec<(&str, u64, &str)> = fixes
+                .iter()
+                .map(|fix| (fix.fix.as_str(), fix.change, fix.commit_server.as_str()))
+                .collect();
+            // Newest-first across servers, regardless of completion order.
+            assert_eq!(
+                fixes,
+                vec![
+                    ("1042", 48_100, "commit-a"),
+                    ("2087", 48_200, "commit-b"),
+                    ("JIRA-9", 48_000, "commit-b"),
+                ]
+            );
+
+            // The complete `p4 -ztag fixes` field set survives parsing and
+            // the composite commit-server identity is stamped per connection.
+            let fully_populated = client
+                .list_fixes(None)
+                .await
+                .expect("fixes")
+                .into_iter()
+                .find(|fix| fix.fix == "1042")
+                .expect("fix 1042");
+            assert_eq!(fully_populated.change, 48_100);
+            assert_eq!(fully_populated.time, Some(1_740_000_000));
+            assert_eq!(fully_populated.user, "alice");
+            assert_eq!(fully_populated.client, "alice_game_ws");
+            assert_eq!(fully_populated.status, "submitted");
+            assert_eq!(fully_populated.description, "US west terrain fix");
+            assert_eq!(fully_populated.commit_group, "commit-a");
+            assert_eq!(fully_populated.server_id, "commit-a");
+
+            // `commitServer` filters narrow the fan-out; an empty filter list
+            // and unknown identifiers match nothing.
+            let filtered = client
+                .list_fixes(Some(&filters("commit-b")))
+                .await
+                .expect("filtered fixes");
+            let ids: Vec<(&str, u64)> = filtered
+                .iter()
+                .map(|fix| (fix.fix.as_str(), fix.change))
+                .collect();
+            assert_eq!(ids, vec![("2087", 48_200), ("JIRA-9", 48_000)]);
+            assert!(client.list_fixes(Some(&[])).await.unwrap().is_empty());
+            assert!(client
+                .list_fixes(Some(&filters("commit-zzz")))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        /// A commit server that denies `p4 fixes` (protected installation,
+        /// non-admin connection) must not fail the whole request: the other
+        /// commit servers' fixes are still returned.
+        #[tokio::test]
+        async fn list_fixes_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "fixes-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s
+' '... serverID commit-a' ;;
+  *) printf '%s
+' '... serverID commit-b' ;;
+  esac
+  ;;
+*fixes*)
+  case "$*" in
+  *p4a*) printf '%s
+' '... fix 1042' '... change 48100' '... time 1740000000' '... user alice' ;;
+  *) echo 'Fixes not authorized to run this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let fixes = client.list_fixes(None).await.expect("fixes");
+            let ids: Vec<(&str, &str)> = fixes
+                .iter()
+                .map(|fix| (fix.fix.as_str(), fix.commit_server.as_str()))
+                .collect();
+            assert_eq!(ids, vec![("1042", "commit-a")]);
         }
 
         /// `list_clients` shells out to `p4 -ztag clients` on every configured

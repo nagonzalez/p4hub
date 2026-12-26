@@ -6,10 +6,10 @@ use async_trait::async_trait;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
-    validate_depot_name, validate_sizes_path, Changelist, ClientWorkspace, Depot, HealthStatus,
-    License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectEntry,
-    ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep, COMMIT_GROUP_PROPERTY,
+    validate_depot_name, validate_sizes_path, Changelist, ClientWorkspace, Depot, Fix,
+    HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize,
+    ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream,
+    TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -683,6 +683,65 @@ fn mock_changes() -> Vec<Changelist> {
             change_type: Some("public".into()),
             path: Some("//spec/...".into()),
             description: "Regionalized spec forms for the EU content review workflow.".into(),
+        },
+    ]
+}
+
+/// Realistic `p4 -ztag fixes` fixture data: changelists that fix tracker and
+/// plain job IDs on both mock commit servers, including a fully populated
+/// record and a record omitting the optional `time`/`status` tags.
+fn mock_fixes() -> Vec<Fix> {
+    vec![
+        Fix {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            fix: "1042".into(),
+            change: 48_231,
+            time: Some(1_740_086_400),
+            user: "alice".into(),
+            client: "alice_game_ws".into(),
+            status: "submitted".into(),
+            description: "Fix terrain seam crash on coastal biome load.\n\nReviewed-by: QA.".into(),
+        },
+        Fix {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            fix: "JIRA-4711".into(),
+            change: 48_230,
+            time: Some(1_740_000_000),
+            user: "bob".into(),
+            client: "bob_engine_ws".into(),
+            status: "submitted".into(),
+            description: "Fix platform crash on renderer shutdown.".into(),
+        },
+        // Optional `time`/`status` omitted by the server.
+        Fix {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            fix: "2087".into(),
+            change: 48_229,
+            time: None,
+            user: "carol".into(),
+            client: "carol_tools_ws".into(),
+            status: String::new(),
+            description: "Fix CI image digest drift on node:22-slim.".into(),
+        },
+        // The same job fixed on a second commit server: fixes are never keyed
+        // by job ID alone.
+        Fix {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            fix: "1042".into(),
+            change: 48_226,
+            time: Some(1_739_740_800),
+            user: "carol".into(),
+            client: "carol_tools_ws".into(),
+            status: "submitted".into(),
+            description: "Fix terrain seam crash (EU integration backport).".into(),
         },
     ]
 }
@@ -1451,6 +1510,28 @@ impl P4Client for MockP4Client {
         Ok(changes)
     }
 
+    async fn list_fixes(&self, commit_servers: Option<&[String]>) -> Result<Vec<Fix>, P4Error> {
+        // Mirror the CLI provider: `p4 fixes` is strictly read-only across
+        // every commit server, the optional filter accepts either the
+        // ServerID or the p4 server name, and the merged list is sorted
+        // newest-first (ties broken by changelist number).
+        let mut fixes: Vec<Fix> = mock_fixes()
+            .into_iter()
+            .filter(|fix| self.matches_filter(&fix.commit_server, commit_servers))
+            .map(|mut fix| {
+                fix.commit_group = self.commit_group_for(&fix.commit_server);
+                fix
+            })
+            .collect();
+        fixes.sort_by(|a, b| {
+            b.time
+                .unwrap_or_default()
+                .cmp(&a.time.unwrap_or_default())
+                .then_with(|| b.change.cmp(&a.change))
+        });
+        Ok(fixes)
+    }
+
     async fn list_sizes(
         &self,
         path: Option<&str>,
@@ -1939,6 +2020,72 @@ mod tests {
         assert!(by_p4_name
             .iter()
             .all(|step| step.commit_server == COMMIT_US_WEST));
+    }
+
+    /// Every mock job fix is attributed to one of the two mock commit
+    /// servers, carries the full real `p4 -ztag fixes` field set (including
+    /// the optional `time`/`status` tags some records omit), merges
+    /// newest-first across servers, and answers to `commitServer` filters
+    /// spelled either as the `ServerID` or the `p4` server name.
+    #[tokio::test]
+    async fn mock_fixes_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client::default();
+        let fixes = client.list_fixes(None).await.expect("fixes");
+        assert!(!fixes.is_empty());
+        for fix in &fixes {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == fix.commit_server),
+                "unattributed fix {}",
+                fix.fix
+            );
+            assert_eq!(fix.commit_group, fix.commit_server);
+            assert_eq!(fix.server_id, fix.commit_server);
+        }
+
+        // The merged list is newest-first across commit servers, ties broken
+        // by changelist number.
+        let times: Vec<Option<i64>> = fixes.iter().map(|fix| fix.time).collect();
+        let mut expected = times.clone();
+        expected.sort_by_key(|time| std::cmp::Reverse(time.unwrap_or_default()));
+        assert_eq!(times, expected);
+
+        // Both servers report fixes, and the same job can be fixed on more
+        // than one commit server (fixes are never keyed by job ID alone).
+        let job_1042: Vec<&str> = fixes
+            .iter()
+            .filter(|fix| fix.fix == "1042")
+            .map(|fix| fix.commit_server.as_str())
+            .collect();
+        assert_eq!(job_1042, vec![COMMIT_US_WEST, COMMIT_EU_CENTRAL]);
+
+        // Optional `time`/`status` stay `None`/empty instead of failing.
+        let minimal = fixes
+            .iter()
+            .find(|fix| fix.commit_server == COMMIT_EU_CENTRAL && fix.change == 48_229)
+            .expect("minimal fix");
+        assert_eq!(minimal.time, None);
+        assert_eq!(minimal.status, "");
+
+        // `commitServer` filters accept either the ServerID or the p4 server
+        // name, like every other mock list.
+        let by_server_id = client
+            .list_fixes(filters(Some(COMMIT_EU_CENTRAL)).as_deref())
+            .await
+            .expect("filtered by server id");
+        assert!(!by_server_id.is_empty());
+        assert!(by_server_id
+            .iter()
+            .all(|fix| fix.commit_server == COMMIT_EU_CENTRAL));
+        let by_p4_name = client
+            .list_fixes(filters(Some("p4-commit-01")).as_deref())
+            .await
+            .expect("filtered by p4 name");
+        assert!(!by_p4_name.is_empty());
+        assert!(by_p4_name
+            .iter()
+            .all(|fix| fix.commit_server == COMMIT_US_WEST));
     }
 
     /// Every mock group is attributed to one of the two mock commit servers,

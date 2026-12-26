@@ -30,6 +30,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/depots", get(api::depots))
         .route("/api/v1/streams", get(api::streams))
         .route("/api/v1/changes", get(api::changes))
+        .route("/api/v1/fixes", get(api::fixes))
         .route("/api/v1/triggers", get(api::triggers))
         .route("/api/v1/protect", get(api::protect))
         .route("/api/v1/license", get(api::license))
@@ -256,6 +257,81 @@ mod tests {
         // Filtered and unfiltered upgrade queries are distinct cache keys.
         let res = get(app.clone(), "/api/v1/upgrades?commitServer=commit-us-west").await;
         assert_eq!(res.headers()["x-cache"], "MISS");
+
+        // Job fixes carry the same cache semantics, including
+        // ?refresh=true.
+        let res = get(app.clone(), "/api/v1/fixes").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/fixes").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/fixes?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        // Filtered and unfiltered fix queries are distinct cache keys.
+        let res = get(app.clone(), "/api/v1/fixes?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+    }
+
+    /// `GET /api/v1/fixes` returns the mock job fixes with the full field
+    /// set, composite commit-server identity, and shared filter semantics.
+    #[tokio::test]
+    async fn fixes_endpoint_returns_mock_fixes_and_filters() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/fixes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let fixes = json.as_array().unwrap();
+        assert_eq!(fixes.len(), 4);
+        for fix in fixes {
+            assert!(fix["fix"].is_string());
+            assert!(fix["change"].is_number());
+            assert!(fix["commitServer"].is_string());
+            assert!(fix["commitGroup"].is_string());
+            assert!(fix["serverId"].is_string());
+            assert!(fix["description"].is_string());
+        }
+        // Newest-first across commit servers.
+        let changes: Vec<u64> = fixes
+            .iter()
+            .map(|fix| fix["change"].as_u64().unwrap())
+            .collect();
+        assert_eq!(changes, vec![48_231, 48_230, 48_226, 48_229]);
+
+        async fn get_json(uri: &str) -> Value {
+            let res = test_app()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        // The shared ?commitServer= filter accepts ServerIDs and p4 names.
+        let us_west = get_json("/api/v1/fixes?commitServer=commit-us-west").await;
+        let us_west = us_west.as_array().unwrap();
+        assert_eq!(us_west.len(), 2);
+        assert!(us_west.iter().all(|fix| {
+            fix["commitServer"] == "commit-us-west"
+                && fix["commitGroup"] == "commit-us-west"
+                && fix["serverId"] == "commit-us-west"
+        }));
+        let by_p4_name = get_json("/api/v1/fixes?commitServer=p4-commit-02").await;
+        assert_eq!(by_p4_name.as_array().unwrap().len(), 2);
+
+        // Comma-separated filters aggregate both commit servers.
+        let combined =
+            get_json("/api/v1/fixes?commitServer=commit-us-west,commit-eu-central").await;
+        assert_eq!(combined.as_array().unwrap().len(), 4);
+
+        let unknown = get_json("/api/v1/fixes?commitServer=commit-nowhere").await;
+        assert_eq!(unknown.as_array().unwrap().len(), 0);
     }
 
     #[tokio::test]
@@ -584,10 +660,11 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(tool_names.len(), 15);
+        assert_eq!(tool_names.len(), 16);
         assert!(tool_names.contains(&"p4_get_sizes".to_string()));
         assert!(tool_names.contains(&"p4_get_triggers".to_string()));
         assert!(tool_names.contains(&"p4_list_upgrades".to_string()));
+        assert!(tool_names.contains(&"p4_list_fixes".to_string()));
 
         let call_req = Request::builder()
             .method("POST")
@@ -1357,6 +1434,9 @@ mod tests {
             ("p4_list_groups", json!({ "commitServer": 123 })),
             ("p4_list_groups", json!({ "commitGroup": ["commit-a"] })),
             ("p4_list_groups", json!({ "commitServer": null })),
+            ("p4_list_fixes", json!({ "commitServer": 123 })),
+            ("p4_list_fixes", json!({ "commitGroup": ["commit-a"] })),
+            ("p4_list_fixes", json!({ "commitServer": null })),
         ] {
             let req = Request::builder()
                 .method("POST")
@@ -1463,6 +1543,7 @@ mod tests {
             "p4_list_users",
             "p4_list_clients",
             "p4_list_groups",
+            "p4_list_fixes",
         ] {
             let tool = tools
                 .iter()
@@ -2570,6 +2651,77 @@ mod tests {
             .map(|group| group["group"].as_str().unwrap())
             .collect();
         assert_eq!(names, vec!["gamedevs", "release-managers", "ci-runners"]);
+
+        let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
+        let text = unknown["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    /// The `p4_list_fixes` MCP tool returns the full job-fix field set and
+    /// honors the shared `commitServer` / `commitGroup` filters.
+    #[tokio::test]
+    async fn mcp_p4_list_fixes_tool_works() {
+        async fn call(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_list_fixes", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let all = call(json!({})).await;
+        assert!(all["error"].is_null(), "{all:?}");
+        let text = all["result"]["content"][0]["text"].as_str().unwrap();
+        let fixes: Value = serde_json::from_str(text).unwrap();
+        let fixes = fixes.as_array().unwrap();
+        assert_eq!(fixes.len(), 4);
+        assert!(text.contains("1042"));
+        assert!(text.contains("JIRA-4711"));
+        // Every fix links a job to the fixing changelist number.
+        for fix in fixes {
+            assert!(fix["fix"].is_string());
+            assert!(fix["change"].is_number());
+        }
+
+        let filtered = call(json!({ "commitServer": "commit-us-west" })).await;
+        assert!(filtered["error"].is_null(), "{filtered:?}");
+        let text = filtered["result"]["content"][0]["text"].as_str().unwrap();
+        let fixes: Value = serde_json::from_str(text).unwrap();
+        let changes: Vec<u64> = fixes
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|fix| fix["change"].as_u64().unwrap())
+            .collect();
+        assert_eq!(changes, vec![48_231, 48_230]);
+
+        let grouped = call(json!({ "commitGroup": "p4-commit-02" })).await;
+        let text = grouped["result"]["content"][0]["text"].as_str().unwrap();
+        let fixes: Value = serde_json::from_str(text).unwrap();
+        assert!(fixes
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|fix| fix["commitServer"] == "commit-eu-central"));
 
         let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
         let text = unknown["result"]["content"][0]["text"].as_str().unwrap();

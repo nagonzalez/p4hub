@@ -1,6 +1,7 @@
 import type {
   Changelist,
   ClientWorkspace,
+  Fix,
   License,
   MonitorProcess,
   P4Group,
@@ -86,6 +87,21 @@ export function changeMatchesQuery(change: Changelist, query: string): boolean {
     change.client.toLowerCase().includes(needle) ||
     (change.path?.toLowerCase().includes(needle) ?? false) ||
     change.description.toLowerCase().includes(needle)
+  );
+}
+
+/** Case-insensitive job-fix search across job ID, changelist number, user, client, and description. */
+export function fixMatchesQuery(fix: Fix, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    fix.fix.toLowerCase().includes(needle) ||
+    String(fix.change).includes(needle) ||
+    fix.status.toLowerCase().includes(needle) ||
+    fix.user.toLowerCase().includes(needle) ||
+    fix.client.toLowerCase().includes(needle) ||
+    fix.description.toLowerCase().includes(needle)
   );
 }
 
