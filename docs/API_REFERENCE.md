@@ -668,6 +668,81 @@ field set; `client`/`host` require `-e`, which this endpoint never passes):
 
 ---
 
+## `GET /api/v1/upgrades`
+
+Lists Perforce server upgrade steps (backed by the strictly read-only
+`p4 -ztag upgrades`) across every configured commit server. The command never
+triggers or mutates an upgrade; it only reports the status of each upgrade
+step. Each step is attributed to the commit server that reported it, and each
+server's steps keep the server's reported upgrade order (commit servers are
+concatenated in configured order — unlike monitor PIDs, upgrade steps are
+never re-sorted across servers).
+
+`p4 upgrades` requires `super` access. Commit servers that refuse the command
+are logged and skipped individually, so one restricted server never hides the
+results of the others. The endpoint only fails with `502` when **every**
+configured commit server failed — a healthy server reporting zero steps
+returns `200 []`.
+
+Like every other cached GET endpoint, responses carry `X-Cache`
+(`HIT`/`MISS`/`BYPASS`) and `X-Cache-Backend` (`valkey`/`moka`) headers, and
+`?refresh=true` bypasses the cache read while refreshing the entry.
+
+**Query parameters**
+
+| Parameter      | Type   | Required | Description                                                              |
+|----------------|--------|----------|--------------------------------------------------------------------------|
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
+| `commitGroup`  | string | no       | Commit group filter matching an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+| `refresh`      | string | no       | `true`/`1`/`yes` bypasses the cache read and refreshes the entry.        |
+
+**Example request**
+
+```bash
+curl http://localhost:8080/api/v1/upgrades
+curl "http://localhost:8080/api/v1/upgrades?commitServer=commit-eu-central"
+curl "http://localhost:8080/api/v1/upgrades?refresh=true"
+```
+
+**Example response** — `200 OK`
+
+```json
+[
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "upgrade": "SplitInteg",
+    "state": "completed",
+    "began": 1798248565,
+    "finished": 1798248565
+  },
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "upgrade": "DeprecatedUpgradeStep",
+    "state": "completed",
+    "began": null,
+    "finished": null
+  }
+]
+```
+
+`UpgradeStep` fields (mirroring the real `p4 -ztag upgrades` field set):
+
+| Field         | Type            | Description                                                        |
+|---------------|-----------------|--------------------------------------------------------------------|
+| `commitServer`| string          | Identifier of the commit server reporting the upgrade step.          |
+| `commitGroup` | string          | Commit group (commit root `ServerID`) the commit server belongs to. |
+| `serverId`    | string          | `ServerID` of the reporting commit server.                          |
+| `upgrade`     | string          | Upgrade step name (`upgrade`, e.g. `SplitInteg`); not unique — deprecated placeholder steps repeat. |
+| `state`       | string          | Raw state as reported by p4: `needed`, `pending`, `running`, `completed`, `isolated`, or `failed`. |
+| `began`       | integer \| null | Unix epoch seconds when the step began (`began`); `null` when the step has not started (or ever ran, like deprecated placeholders). |
+| `finished`    | integer \| null | Unix epoch seconds when the step finished (`finished`); `null` until the step completes. |
+
+---
+
 ## Endpoint summary
 
 | Method | Path                 | Description                                  |
@@ -680,3 +755,4 @@ field set; `client`/`host` require `-e`, which this endpoint never passes):
 | GET    | `/api/v1/hotfiles`   | Most-accessed files, with `?commitServer=`, `?commitGroup=`, and `?refresh=` filters. |
 | GET    | `/api/v1/license`    | Read-only merged license spec and usage per commit server, with `?commitServer=` filter. |
 | GET    | `/api/v1/monitor`    | Monitored server processes (read-only `p4 monitor show`), with `?commitServer=` filter. |
+| GET    | `/api/v1/upgrades`   | Server upgrade steps (read-only `p4 upgrades`), with `?commitServer=` and `?refresh=` support. |
