@@ -4,8 +4,8 @@ use tokio::process::Command;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     stamp_commit_groups, summarize_servers, validate_commit_group_label, validate_depot_name,
-    Changelist, Depot, HealthStatus, P4Client, P4Error, P4Group, P4User, ServerNode, ServerRole,
-    SetCommitGroupResult, Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
+    Changelist, ClientWorkspace, Depot, HealthStatus, P4Client, P4Error, P4Group, P4User,
+    ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -898,6 +898,76 @@ pub fn user_from_record(record: &HashMap<String, String>) -> Option<P4User> {
     })
 }
 
+/// Maps one `p4 -ztag clients` record onto a typed [`ClientWorkspace`],
+/// mirroring the complete field set real `p4 -ztag clients` output reports:
+/// `client`, `Owner`, `Host`, `Root`, `Stream`, `Description`, `Options`,
+/// `SubmitOptions`, `LineEnd`, `Update`, and `Access`, plus the optional
+/// `Type`, `StreamAtChange`, `Backup`, and client-bound `ServerID` fields
+/// real servers only emit under some conditions. Real servers omit some
+/// fields for some clients (CI/service workspaces commonly have no `Stream`,
+/// `Root`, or `Description`), so those stay optional. Records without a
+/// client workspace `client` name are skipped. [`ClientWorkspace::commit_server`]
+/// is stamped by the multi-commit fan-out in
+/// [`P4Client::list_clients`](super::P4Client::list_clients).
+pub fn client_workspace_from_record(record: &HashMap<String, String>) -> Option<ClientWorkspace> {
+    // Real `p4 -ztag clients` emits the workspace name under the `client`
+    // key; the remaining spellings are tolerated for robustness.
+    let client = ztag_field(record, &["client", "Client", "name", "Name"])?.to_string();
+    Some(ClientWorkspace {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        client,
+        owner: ztag_field(record, &["Owner", "owner"])
+            .unwrap_or_default()
+            .to_string(),
+        host: ztag_field(record, &["Host", "host"]).map(str::to_string),
+        root: ztag_field(record, &["Root", "root"]).map(str::to_string),
+        stream: ztag_field(record, &["Stream", "stream"]).map(str::to_string),
+        description: ztag_field(record, &["Description", "desc", "description"])
+            .unwrap_or_default()
+            .to_string(),
+        options: ztag_field(record, &["Options", "options"]).map(str::to_string),
+        submit_options: ztag_field(record, &["SubmitOptions", "submitOptions", "submitoptions"])
+            .map(str::to_string),
+        line_end: ztag_field(record, &["LineEnd", "lineEnd", "lineend"]).map(str::to_string),
+        client_type: ztag_field(record, &["Type", "type"]).map(str::to_string),
+        stream_at_change: ztag_field(
+            record,
+            &["StreamAtChange", "streamAtChange", "streamatchange"],
+        )
+        .and_then(|change| change.parse::<i64>().ok()),
+        backup: ztag_field(record, &["Backup", "backup"]).map(str::to_string),
+        client_server_id: ztag_field(record, &["ServerID", "serverID", "serverId", "serverid"])
+            .map(str::to_string),
+        update: ztag_field(record, &["Update", "update"])
+            .and_then(|update| update.parse::<i64>().ok()),
+        access: ztag_field(record, &["Access", "access"])
+            .and_then(|access| access.parse::<i64>().ok()),
+    })
+}
+
+/// True when a per-server `p4` failure is a permission restriction (a
+/// protected installation or a `super`/`admin`-only command denial) rather
+/// than a connectivity, authentication, or configuration failure.
+///
+/// Permission denials are the only per-server failures [`list_clients`] may
+/// skip (and only while other commit servers succeed); everything else must
+/// surface to the caller instead of being masked as an empty result.
+fn is_permission_error(err: &P4Error) -> bool {
+    let message = err.to_string().to_lowercase();
+    [
+        "not authorized",
+        "not permitted",
+        "permission",
+        "access denied",
+        "privileges",
+        "protected installation",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
 /// Maps one `p4 -ztag groups` record onto a typed [`P4Group`], preserving
 /// every field reported by real `p4 -ztag groups` output.
 ///
@@ -1197,6 +1267,108 @@ impl P4Client for CliP4Client {
         Ok(users)
     }
 
+    /// Runs `p4 -ztag clients` concurrently across every configured commit
+    /// server (Parallelize-First) and merges the results, tagging each client
+    /// workspace with the `ServerID` of the connection it came from.
+    ///
+    /// Strictly read-only: the invocation is plain `p4 -ztag clients` with no
+    /// interactive or mutating flags. A server that denies `p4 clients` with a
+    /// permission error (protected installations, `super`/`admin`-only
+    /// restrictions) is logged and skipped **only while other commit servers
+    /// succeed**, so one server's permission gap never hides the other commit
+    /// servers' workspaces. Any non-permission failure (unreachable `p4d`,
+    /// missing `p4` binary, authentication failure) propagates to the caller
+    /// instead of being silently cached as an empty workspace list, and an
+    /// all-denied fan-out also fails rather than reporting a false empty
+    /// result.
+    async fn list_clients(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ClientWorkspace>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            queries.spawn(async move {
+                let outcome = client.run_ztag(target.port.as_deref(), &["clients"]).await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(joined.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 clients probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut clients = Vec::new();
+        let mut seen = HashSet::new();
+        let mut succeeded = 0usize;
+        let mut denied = 0usize;
+        for (_, target, outcome) in ordered {
+            let records = match outcome {
+                Ok(records) => {
+                    succeeded += 1;
+                    records
+                }
+                Err(err) if is_permission_error(&err) => {
+                    // A permission denial only justifies skipping while other
+                    // commit servers succeed; the all-denied case fails below.
+                    denied += 1;
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag clients denied (insufficient permissions); \
+                         skipping this commit server"
+                    );
+                    continue;
+                }
+                // Non-permission failures (unreachable server, missing
+                // binary, auth failure) must surface instead of being masked
+                // as an empty, cached workspace list.
+                Err(err) => {
+                    return Err(P4Error::CommandFailed(format!(
+                        "p4 -ztag clients failed on commit server {}: {err}",
+                        target.id
+                    )));
+                }
+            };
+            for record in &records {
+                let Some(mut workspace) = client_workspace_from_record(record) else {
+                    continue;
+                };
+                workspace.commit_server.clone_from(&target.id);
+                workspace.commit_group.clone_from(&target.commit_group);
+                workspace.server_id.clone_from(&target.id);
+                // One server can report a client workspace name only once;
+                // other commit servers legitimately report the same name.
+                if seen.insert((target.id.clone(), workspace.client.clone())) {
+                    clients.push(workspace);
+                }
+            }
+        }
+        if succeeded == 0 && denied > 0 {
+            // Every selected commit server denied the command: reporting an
+            // empty list would mask a fleet-wide permission misconfiguration.
+            return Err(P4Error::CommandFailed(
+                "p4 -ztag clients was denied by every selected commit server".to_string(),
+            ));
+        }
+        Ok(clients)
+    }
+
     /// Runs `p4 -ztag groups` concurrently across every configured commit
     /// server (Parallelize-First) and merges the results, tagging each group
     /// with the `ServerID` of the connection it came from.
@@ -1376,11 +1548,11 @@ fn resolve_commit_group_target<'a>(
 #[cfg(test)]
 mod tests {
     use super::{
-        changelist_from_record, commit_group_from_property_records, depot_from_record,
-        group_from_record, is_property_permission_error, node_from_info, parse_ztag,
-        resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
-        server_role_from_services, server_role_from_type, stream_from_record, user_from_record,
-        CommitServerTarget, HealthStatus, ServerRole,
+        changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
+        depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
+        node_from_info, parse_ztag, resolve_commit_group_target, server_node_from_record,
+        server_role_from_service_token, server_role_from_services, server_role_from_type,
+        stream_from_record, user_from_record, CommitServerTarget, HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -1982,6 +2154,113 @@ Reviewed-by: QA. Fixes #4812.
     fn user_from_record_skips_records_without_a_user_name() {
         let record = HashMap::from([("Update".to_string(), "1740000000".to_string())]);
         assert!(user_from_record(&record).is_none());
+    }
+
+    /// Realistic `p4 -ztag clients` fixture shaped like verbatim server
+    /// output: one fully populated stream-fed workspace (including the
+    /// optional `Type`, `StreamAtChange`, `Backup`, and client-bound
+    /// `ServerID` fields and a multiline `Description` continuation) and one
+    /// CI/service workspace omitting every optional field.
+    const CLIENTS_FIXTURE: &str = "\
+... client alice_game_ws
+... Owner alice
+... Host alice-workstation
+... Description Alice's main game workspace.
+\tUsed for daily terrain work.
+... Root /home/alice/game
+... Options noallwrite noclobber nocompress unlocked nomodtime normdir
+... SubmitOptions submitunchanged
+... LineEnd local
+... Type writeable
+... Update 1740000000
+... Access 1740086400
+... StreamAtChange 48100
+... Stream //game/main
+... Backup enable
+... ServerID commit-a
+
+... client ci_build_ws
+... Owner build-service
+... Description CI build workspace
+... Options nocompress unlocked
+... SubmitOptions submitunchanged+flush
+... LineEnd local
+... Update 1736480000
+... Access 1740000000
+";
+
+    #[test]
+    fn parses_ztag_client_workspace_records() {
+        let records = parse_ztag(CLIENTS_FIXTURE);
+        assert_eq!(records.len(), 2);
+
+        let alice = client_workspace_from_record(&records[0]).expect("alice_game_ws");
+        assert_eq!(alice.client, "alice_game_ws");
+        assert_eq!(alice.owner, "alice");
+        assert_eq!(alice.host.as_deref(), Some("alice-workstation"));
+        assert_eq!(alice.root.as_deref(), Some("/home/alice/game"));
+        assert_eq!(alice.stream.as_deref(), Some("//game/main"));
+        assert_eq!(
+            alice.description,
+            "Alice's main game workspace.\nUsed for daily terrain work."
+        );
+        assert_eq!(
+            alice.options.as_deref(),
+            Some("noallwrite noclobber nocompress unlocked nomodtime normdir")
+        );
+        assert_eq!(alice.submit_options.as_deref(), Some("submitunchanged"));
+        assert_eq!(alice.line_end.as_deref(), Some("local"));
+        assert_eq!(alice.client_type.as_deref(), Some("writeable"));
+        assert_eq!(alice.stream_at_change, Some(48_100));
+        assert_eq!(alice.backup.as_deref(), Some("enable"));
+        assert_eq!(alice.client_server_id.as_deref(), Some("commit-a"));
+        assert_eq!(alice.update, Some(1_740_000_000));
+        assert_eq!(alice.access, Some(1_740_086_400));
+
+        // Optional fields real servers omit for CI/service workspaces stay
+        // `None` instead of failing the record.
+        let ci = client_workspace_from_record(&records[1]).expect("ci_build_ws");
+        assert_eq!(ci.client, "ci_build_ws");
+        assert_eq!(ci.owner, "build-service");
+        assert_eq!(ci.host, None);
+        assert_eq!(ci.root, None);
+        assert_eq!(ci.stream, None);
+        assert_eq!(ci.description, "CI build workspace");
+        assert_eq!(ci.options.as_deref(), Some("nocompress unlocked"));
+        assert_eq!(ci.submit_options.as_deref(), Some("submitunchanged+flush"));
+        assert_eq!(ci.line_end.as_deref(), Some("local"));
+        assert_eq!(ci.client_type, None);
+        assert_eq!(ci.stream_at_change, None);
+        assert_eq!(ci.backup, None);
+        assert_eq!(ci.client_server_id, None);
+        assert_eq!(ci.update, Some(1_736_480_000));
+        assert_eq!(ci.access, Some(1_740_000_000));
+    }
+
+    #[test]
+    fn client_workspace_from_record_skips_records_without_a_client_name() {
+        let record = HashMap::from([("Owner".to_string(), "alice".to_string())]);
+        assert!(client_workspace_from_record(&record).is_none());
+    }
+
+    #[test]
+    fn classifies_permission_denials_as_permission_errors() {
+        use crate::p4::P4Error;
+
+        assert!(is_permission_error(&P4Error::CommandFailed(
+            "Client not authorized to run this command.".to_string()
+        )));
+        assert!(is_permission_error(&P4Error::CommandFailed(
+            "User 'ci' does not have permission to run 'clients'.".to_string()
+        )));
+        // Connectivity / authentication / configuration failures are NOT
+        // permission errors and must propagate.
+        assert!(!is_permission_error(&P4Error::CommandFailed(
+            "Connect to server failed; check P4PORT configuration.".to_string()
+        )));
+        assert!(!is_permission_error(&P4Error::CommandFailed(
+            "p4: Command not found.".to_string()
+        )));
     }
 
     /// Realistic `p4 -ztag groups` fixture: one fully populated group and one
@@ -3239,6 +3518,27 @@ esac"#
     '... Type regular' '... AuthMethod ldap' ;;
   esac
   ;;
+*clients*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... client alice_game_ws' '... Owner alice' '... Host alice-workstation' \
+    '... Description Alice game workspace' '... Root /home/alice/game' \
+    '... Options noallwrite noclobber nocompress unlocked nomodtime normdir' \
+    '... SubmitOptions submitunchanged' '... LineEnd local' '... Type writeable' \
+    '... Update 1740000000' '... Access 1740086400' '... StreamAtChange 48100' \
+    '... Stream //game/main' '... Backup enable' '... ServerID commit-a' \
+    '... client ci_build_ws' '... Owner build-service' '... Description CI build workspace' \
+    '... Options nocompress unlocked' '... SubmitOptions submitunchanged+flush' '... LineEnd local' \
+    '... Update 1736480000' '... Access 1740000000' ;;
+  *) printf '%s\n' \
+    '... client franz_tools_ws' '... Owner franz' '... Host franz-mbp' \
+    '... Description Franz tools workspace' '... Root /Users/franz/tools' \
+    '... Options noallwrite noclobber nocompress unlocked nomodtime normdir' \
+    '... SubmitOptions submitunchanged' '... LineEnd local' '... Type writeable' \
+    '... Update 1739500000' '... Access 1740000000' \
+    '... Stream //tools/main' '... ServerID commit-b' ;;
+  esac
+  ;;
 *groups*)
   case "$*" in
   *p4a*) printf '%s\n' \
@@ -3457,6 +3757,102 @@ esac"#,
             assert_eq!(users, vec!["alice"]);
         }
 
+        /// `list_clients` shells out to `p4 -ztag clients` on every configured
+        /// commit server, tagging each workspace with the `ServerID` of the
+        /// connection it came from, preserving the full field set, and
+        /// honoring `commitServer` filters.
+        #[tokio::test]
+        async fn list_clients_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_p4("multi-commit-clients"));
+
+            let clients = client.list_clients(None).await.expect("clients");
+            let clients: Vec<(&str, &str)> = clients
+                .iter()
+                .map(|workspace| (workspace.client.as_str(), workspace.commit_server.as_str()))
+                .collect();
+            // Results are re-ordered by configured port index, so commit-a's
+            // workspaces always precede commit-b's regardless of completion
+            // order.
+            assert_eq!(
+                clients,
+                vec![
+                    ("alice_game_ws", "commit-a"),
+                    ("ci_build_ws", "commit-a"),
+                    ("franz_tools_ws", "commit-b"),
+                ]
+            );
+
+            // The complete `p4 -ztag clients` field set survives parsing.
+            let alice = client
+                .list_clients(None)
+                .await
+                .expect("clients")
+                .into_iter()
+                .find(|workspace| workspace.client == "alice_game_ws")
+                .expect("alice_game_ws");
+            assert_eq!(alice.owner, "alice");
+            assert_eq!(alice.host.as_deref(), Some("alice-workstation"));
+            assert_eq!(alice.root.as_deref(), Some("/home/alice/game"));
+            assert_eq!(alice.stream.as_deref(), Some("//game/main"));
+            assert_eq!(alice.description, "Alice game workspace");
+            assert_eq!(
+                alice.options.as_deref(),
+                Some("noallwrite noclobber nocompress unlocked nomodtime normdir")
+            );
+            assert_eq!(alice.submit_options.as_deref(), Some("submitunchanged"));
+            assert_eq!(alice.line_end.as_deref(), Some("local"));
+            assert_eq!(alice.client_type.as_deref(), Some("writeable"));
+            assert_eq!(alice.stream_at_change, Some(48_100));
+            assert_eq!(alice.backup.as_deref(), Some("enable"));
+            // The client-bound `ServerID` is distinct from the reporting
+            // commit server attribution stamped below.
+            assert_eq!(alice.client_server_id.as_deref(), Some("commit-a"));
+            assert_eq!(alice.update, Some(1_740_000_000));
+            assert_eq!(alice.access, Some(1_740_086_400));
+            // Composite commit-server identity is stamped per connection.
+            assert_eq!(alice.commit_group, "commit-a");
+            assert_eq!(alice.server_id, "commit-a");
+
+            // Optional fields CI/service workspaces omit stay `None`.
+            let ci = client
+                .list_clients(None)
+                .await
+                .expect("clients")
+                .into_iter()
+                .find(|workspace| workspace.client == "ci_build_ws")
+                .expect("ci_build_ws");
+            assert_eq!(ci.host, None);
+            assert_eq!(ci.root, None);
+            assert_eq!(ci.stream, None);
+            assert_eq!(ci.description, "CI build workspace");
+            assert_eq!(ci.options.as_deref(), Some("nocompress unlocked"));
+            assert_eq!(ci.submit_options.as_deref(), Some("submitunchanged+flush"));
+            assert_eq!(ci.line_end.as_deref(), Some("local"));
+            assert_eq!(ci.client_type, None);
+            assert_eq!(ci.stream_at_change, None);
+            assert_eq!(ci.backup, None);
+            assert_eq!(ci.client_server_id, None);
+
+            // `commitServer` filters narrow the fan-out; an empty filter list
+            // and unknown identifiers match nothing.
+            let filtered = client
+                .list_clients(Some(&filters("commit-b")))
+                .await
+                .expect("filtered clients");
+            let names: Vec<&str> = filtered
+                .iter()
+                .map(|workspace| workspace.client.as_str())
+                .collect();
+            assert_eq!(names, vec!["franz_tools_ws"]);
+            assert!(client.list_clients(Some(&[])).await.unwrap().is_empty());
+            assert!(client
+                .list_clients(Some(&filters("commit-zzz")))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
         /// `list_groups` shells out to `p4 -ztag groups` on every configured
         /// commit server, tagging each group with the `ServerID` of the
         /// connection it came from, preserving the full field set, and
@@ -3512,6 +3908,102 @@ esac"#,
                 .await
                 .unwrap()
                 .is_empty());
+        }
+
+        /// A commit server that denies `p4 clients` with a permission error
+        /// (protected installation, `super`/`admin`-only restriction) must
+        /// not fail the whole request while other servers succeed: the other
+        /// commit servers' workspaces are still returned.
+        #[tokio::test]
+        async fn list_clients_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "clients-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*clients*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... client alice_game_ws' '... Owner alice' ;;
+  *) echo 'Client not authorized to run this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let clients = client.list_clients(None).await.expect("clients");
+            let names: Vec<&str> = clients
+                .iter()
+                .map(|workspace| workspace.client.as_str())
+                .collect();
+            assert_eq!(names, vec!["alice_game_ws"]);
+        }
+
+        /// A fleet-wide permission denial (every selected commit server
+        /// refuses `p4 clients`) must fail the request instead of reporting a
+        /// misleading empty workspace list.
+        #[tokio::test]
+        async fn list_clients_fails_when_every_server_denies_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "clients-all-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  printf '%s\n' '... serverID commit-a'
+  ;;
+*clients*)
+  echo 'Client not authorized to run this command.' >&2
+  exit 1
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let err = client.list_clients(None).await.expect_err("all-denied");
+            assert!(
+                err.to_string()
+                    .contains("denied by every selected commit server"),
+                "unexpected error: {err}"
+            );
+        }
+
+        /// A non-permission failure (unreachable `p4d`, connection refused)
+        /// must propagate to the caller instead of being silently masked as
+        /// an empty result and cached.
+        #[tokio::test]
+        async fn list_clients_propagates_non_permission_failures() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "clients-unreachable",
+                r#"case "$*" in
+*"-ztag info"*)
+  printf '%s\n' '... serverID commit-a'
+  ;;
+*clients*)
+  echo 'Connect to server failed; check P4PORT configuration.' >&2
+  exit 1
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let err = client
+                .list_clients(None)
+                .await
+                .expect_err("unreachable servers");
+            assert!(
+                err.to_string().contains("Connect to server failed"),
+                "unexpected error: {err}"
+            );
+            assert!(
+                err.to_string().contains("commit-a") || err.to_string().contains("commit-b"),
+                "error should name the failing commit server: {err}"
+            );
         }
 
         /// A commit server that denies `p4 groups` (protected installation,
