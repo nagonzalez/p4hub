@@ -6,9 +6,9 @@ use async_trait::async_trait;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
-    validate_depot_name, Changelist, ClientWorkspace, Depot, HealthStatus, MonitorProcess,
-    P4Client, P4Error, P4Group, P4User, ServerNode, ServerRole, SetCommitGroupResult, Stream,
-    TopologySnapshot, COMMIT_GROUP_PROPERTY,
+    validate_depot_name, Changelist, ClientWorkspace, DbStatRow, Depot, HealthStatus,
+    MonitorProcess, P4Client, P4Error, P4Group, P4User, ServerNode, ServerRole,
+    SetCommitGroupResult, Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -656,6 +656,42 @@ fn mock_groups() -> Vec<P4Group> {
     ]
 }
 
+/// Realistic database table statistics spanning both mock commit servers,
+/// mirroring the complete `p4 -ztag dbstat -a` field set (`dbType`,
+/// `numRows`, `numObjects`). The US-west server carries the busier core
+/// tables (larger `db.have`/`db.commit`); the EU-central server
+/// reports its stream/trigger tables. The EU `db.locks` row omits the
+/// optional `numObjects` tag the way some server versions do.
+fn mock_dbstat_rows() -> Vec<DbStatRow> {
+    let row =
+        |server: &str, db_type: &str, num_rows: Option<i64>, num_objects: Option<i64>| DbStatRow {
+            commit_server: server.into(),
+            commit_group: server.into(),
+            server_id: server.into(),
+            db_type: db_type.into(),
+            num_rows,
+            num_objects,
+        };
+    vec![
+        row(COMMIT_US_WEST, "db.master", Some(4_821), Some(3_120)),
+        row(COMMIT_US_WEST, "db.spec", Some(1_204), Some(980)),
+        row(COMMIT_US_WEST, "db.protect", Some(186), Some(186)),
+        row(COMMIT_US_WEST, "db.counters", Some(6), Some(6)),
+        row(COMMIT_US_WEST, "db.validated", Some(2_410), Some(0)),
+        row(COMMIT_US_WEST, "db.have", Some(18_402), Some(17_955)),
+        row(COMMIT_US_WEST, "db.commit", Some(52_301), Some(52_301)),
+        row(COMMIT_US_WEST, "db.journal", Some(310), Some(4)),
+        row(COMMIT_EU_CENTRAL, "db.master", Some(2_044), Some(1_901)),
+        row(COMMIT_EU_CENTRAL, "db.spec", Some(512), Some(430)),
+        row(COMMIT_EU_CENTRAL, "db.protect", Some(74), Some(74)),
+        row(COMMIT_EU_CENTRAL, "db.counters", Some(6), Some(6)),
+        row(COMMIT_EU_CENTRAL, "db.have", Some(7_215), Some(7_040)),
+        row(COMMIT_EU_CENTRAL, "db.stream", Some(38), Some(38)),
+        row(COMMIT_EU_CENTRAL, "db.triggers", Some(12), Some(12)),
+        row(COMMIT_EU_CENTRAL, "db.locks", Some(0), None),
+    ]
+}
+
 /// Realistic Perforce users spanning both mock commit servers, mirroring the
 /// complete `p4 -ztag users` field set. Human users match the changelist
 /// authors above; service/monitor accounts omit the optional `email` and
@@ -1116,6 +1152,23 @@ impl P4Client for MockP4Client {
             .collect())
     }
 
+    async fn list_dbstat(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<DbStatRow>, P4Error> {
+        // Mirror the CLI provider: `p4 dbstat -a` is read-only across every
+        // commit server with an optional commit server filter accepting
+        // either the ServerID or the p4 server name.
+        Ok(mock_dbstat_rows()
+            .into_iter()
+            .filter(|row| self.matches_filter(&row.commit_server, commit_servers))
+            .map(|mut row| {
+                row.commit_group = self.commit_group_for(&row.commit_server);
+                row
+            })
+            .collect())
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -1452,6 +1505,65 @@ mod tests {
         assert!(runners.max_memory.is_none());
         assert!(runners.user.is_none());
         assert_eq!(runners.is_owner, Some(false));
+    }
+
+    /// Mock dbstat rows are attributed to both mock commit servers, carry
+    /// the complete `p4 -ztag dbstat -a` field set (including the optional
+    /// tags some servers omit), and narrow by `commitServer` filters spelled
+    /// either as the `ServerID` or the `p4` server name.
+    #[tokio::test]
+    async fn mock_dbstat_is_attributed_and_filterable() {
+        let client = MockP4Client::default();
+        let rows = client.list_dbstat(None).await.expect("dbstat rows");
+        assert_eq!(rows.len(), 16);
+        for row in &rows {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == row.commit_server),
+                "unattributed dbstat row {}",
+                row.db_type
+            );
+            assert_eq!(row.commit_group, row.commit_server);
+            assert_eq!(row.server_id, row.commit_server);
+        }
+
+        // Fully populated rows keep every reported field; the optional
+        // `numObjects` tag stays `None` for rows whose server omits it.
+        let master = rows
+            .iter()
+            .find(|row| row.db_type == "db.master" && row.commit_server == COMMIT_US_WEST)
+            .expect("us-west db.master");
+        assert_eq!(master.num_rows, Some(4_821));
+        assert_eq!(master.num_objects, Some(3_120));
+        let locks = rows
+            .iter()
+            .find(|row| row.db_type == "db.locks")
+            .expect("db.locks");
+        assert_eq!(locks.num_rows, Some(0));
+        assert!(locks.num_objects.is_none());
+
+        // Either spelling of the commit server identifier narrows the rows.
+        let by_id = client
+            .list_dbstat(filters(Some("commit-eu-central")).as_deref())
+            .await
+            .expect("eu dbstat");
+        let by_name = client
+            .list_dbstat(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("eu dbstat by name");
+        assert_eq!(by_id.len(), 8);
+        assert_eq!(by_id, by_name);
+        assert!(by_id
+            .iter()
+            .all(|row| row.commit_server == COMMIT_EU_CENTRAL));
+
+        // Unknown filters match nothing.
+        let unknown = client
+            .list_dbstat(filters(Some("commit-nowhere")).as_deref())
+            .await
+            .expect("unknown filter");
+        assert!(unknown.is_empty());
     }
 
     /// `commitServer` filters narrow the mock groups to the matching commit

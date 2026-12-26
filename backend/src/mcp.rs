@@ -220,6 +220,18 @@ pub async fn handle_mcp(
                         }
                     },
                     {
+                        "name": "p4_get_dbstat",
+                        "description": "Get Helix Core database table statistics (strictly read-only p4 dbstat -a) across every configured commit server, each row attributed to the commit server that reported it, with the table name (dbType), row count (numRows), and object count (numObjects). May require super or admin privileges on the commit servers; a commit server that refuses the command is skipped so the others still report.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    {
                         "name": "p4_set_commit_group",
                         "description": "Relabel a commit server's commitGroup display name by persisting the p4hub.commitGroup Perforce property via `p4 property -a` and invalidating cached views.",
                         "inputSchema": {
@@ -486,6 +498,29 @@ pub async fn handle_mcp(
                     match state.p4.list_groups(commit_servers.as_deref()).await {
                         Ok(groups) => {
                             let text = serde_json::to_string_pretty(&groups).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
+                "p4_get_dbstat" => {
+                    let commit_servers =
+                        match commit_server_argument(req.params.get("arguments")) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state.p4.list_dbstat(commit_servers.as_deref()).await {
+                        Ok(dbstat) => {
+                            let text = serde_json::to_string_pretty(&dbstat).unwrap_or_default();
                             Json(JsonRpcResponse::ok(
                                 id,
                                 json!({

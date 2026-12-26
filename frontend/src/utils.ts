@@ -1,6 +1,7 @@
 import type {
   Changelist,
   ClientWorkspace,
+  DbStatRow,
   MonitorProcess,
   P4Group,
   P4User,
@@ -111,6 +112,14 @@ export function groupMatchesQuery(group: P4Group, query: string): boolean {
     group.group.toLowerCase().includes(needle) ||
     (group.user?.toLowerCase().includes(needle) ?? false)
   );
+}
+
+/** Case-insensitive dbstat search across the table name (`dbType`). */
+export function dbStatMatchesQuery(row: DbStatRow, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return row.dbType.toLowerCase().includes(needle);
 }
 
 /**

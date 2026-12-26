@@ -34,6 +34,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/users", get(api::users))
         .route("/api/v1/clients", get(api::clients))
         .route("/api/v1/groups", get(api::groups))
+        .route("/api/v1/dbstat", get(api::dbstat))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -154,6 +155,7 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["usersSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["clientsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["groupsSecs"], 300);
+        assert_eq!(json["cache"]["ttls"]["dbstatSecs"], 60);
     }
 
     #[tokio::test]
@@ -230,6 +232,17 @@ mod tests {
         assert_eq!(res.headers()["x-cache"], "BYPASS");
         // Filtered and unfiltered group queries are distinct cache keys.
         let res = get(app.clone(), "/api/v1/groups?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+
+        // Dbstat carries the same cache semantics, including ?refresh=true.
+        let res = get(app.clone(), "/api/v1/dbstat").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/dbstat").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/dbstat?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        // Filtered and unfiltered dbstat queries are distinct cache keys.
+        let res = get(app.clone(), "/api/v1/dbstat?commitServer=commit-us-west").await;
         assert_eq!(res.headers()["x-cache"], "MISS");
     }
 
@@ -428,6 +441,14 @@ mod tests {
         assert!(groups
             .iter()
             .all(|group| group["commitGroup"] == "commit-us-west"));
+
+        let dbstat = get_json("/api/v1/dbstat?commitGroup=commit-eu-central").await;
+        let dbstat = dbstat.as_array().unwrap();
+        assert!(!dbstat.is_empty());
+        assert!(dbstat
+            .iter()
+            .all(|row| row["commitGroup"] == "commit-eu-central"
+                && row["serverId"] == "commit-eu-central"));
     }
 
     #[tokio::test]
@@ -444,7 +465,7 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 11);
 
         let call_req = Request::builder()
             .method("POST")
@@ -1092,6 +1113,9 @@ mod tests {
             ("p4_list_groups", json!({ "commitServer": 123 })),
             ("p4_list_groups", json!({ "commitGroup": ["commit-a"] })),
             ("p4_list_groups", json!({ "commitServer": null })),
+            ("p4_get_dbstat", json!({ "commitServer": 123 })),
+            ("p4_get_dbstat", json!({ "commitGroup": ["commit-a"] })),
+            ("p4_get_dbstat", json!({ "commitServer": null })),
         ] {
             let req = Request::builder()
                 .method("POST")
@@ -1195,6 +1219,7 @@ mod tests {
             "p4_list_users",
             "p4_list_clients",
             "p4_list_groups",
+            "p4_get_dbstat",
         ] {
             let tool = tools
                 .iter()
@@ -1901,6 +1926,180 @@ mod tests {
             .map(|group| group["group"].as_str().unwrap())
             .collect();
         assert_eq!(names, vec!["gamedevs", "release-managers", "ci-runners"]);
+
+        let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
+        let text = unknown["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    /// `GET /api/v1/dbstat` exposes every mock database table statistic with
+    /// the complete `p4 -ztag dbstat -a` field set and commit server
+    /// attribution, including rows whose optional tags the server omits.
+    #[tokio::test]
+    async fn dbstat_endpoint_returns_mock_rows_with_full_field_set() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/dbstat")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let rows = json.as_array().unwrap();
+        // 8 tables on commit-us-west and 8 on commit-eu-central.
+        assert_eq!(rows.len(), 16);
+
+        let master = rows
+            .iter()
+            .find(|row| row["dbType"] == "db.master" && row["commitServer"] == "commit-us-west")
+            .expect("us-west db.master");
+        assert_eq!(master["numRows"], 4_821);
+        assert_eq!(master["numObjects"], 3_120);
+        assert_eq!(master["commitServer"], "commit-us-west");
+        assert_eq!(master["commitGroup"], "commit-us-west");
+        assert_eq!(master["serverId"], "commit-us-west");
+
+        // Identical table names on different commit servers are distinct rows.
+        let eu_master = rows
+            .iter()
+            .find(|row| row["dbType"] == "db.master" && row["commitServer"] == "commit-eu-central")
+            .expect("eu-central db.master");
+        assert_eq!(eu_master["numRows"], 2_044);
+
+        // The optional numObjects tag serializes as null when the server
+        // omits it without breaking the record.
+        let locks = rows
+            .iter()
+            .find(|row| row["dbType"] == "db.locks")
+            .expect("db.locks");
+        assert_eq!(locks["numRows"], 0);
+        assert!(locks["numObjects"].is_null());
+    }
+
+    /// `?commitServer=` / `?commitGroup=` narrow the dbstat list to the
+    /// requested commit servers; unknown identifiers match nothing.
+    #[tokio::test]
+    async fn dbstat_endpoint_supports_commit_server_filter() {
+        async fn get_json(uri: &str) -> Value {
+            let res = test_app()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        // Either spelling of the commit server identifier is accepted.
+        let by_id = get_json("/api/v1/dbstat?commitServer=commit-eu-central").await;
+        let by_name = get_json("/api/v1/dbstat?commitServer=p4-commit-02").await;
+        assert_eq!(by_id, by_name);
+        let tables: Vec<&str> = by_id
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["dbType"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            tables,
+            vec![
+                "db.master",
+                "db.spec",
+                "db.protect",
+                "db.counters",
+                "db.have",
+                "db.stream",
+                "db.triggers",
+                "db.locks"
+            ]
+        );
+        assert!(by_id
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["commitServer"] == "commit-eu-central"));
+
+        // Comma-separated filters aggregate both commit servers.
+        let combined =
+            get_json("/api/v1/dbstat?commitServer=commit-us-west,commit-eu-central").await;
+        assert_eq!(combined.as_array().unwrap().len(), 16);
+
+        let unknown = get_json("/api/v1/dbstat?commitServer=commit-nowhere").await;
+        assert_eq!(unknown.as_array().unwrap().len(), 0);
+    }
+
+    /// The `p4_get_dbstat` MCP tool returns the read-only dbstat view and
+    /// honors the shared `commitServer` / `commitGroup` filters.
+    #[tokio::test]
+    async fn mcp_p4_get_dbstat_tool_works() {
+        async fn call(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_get_dbstat", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let all = call(json!({})).await;
+        assert!(all["error"].is_null(), "{all:?}");
+        let text = all["result"]["content"][0]["text"].as_str().unwrap();
+        let rows: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 16);
+        assert!(text.contains("db.master"));
+        assert!(text.contains("commit-eu-central"));
+
+        let filtered = call(json!({ "commitServer": "commit-us-west" })).await;
+        assert!(filtered["error"].is_null(), "{filtered:?}");
+        let text = filtered["result"]["content"][0]["text"].as_str().unwrap();
+        let rows: Value = serde_json::from_str(text).unwrap();
+        let tables: Vec<&str> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["dbType"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            tables,
+            vec![
+                "db.master",
+                "db.spec",
+                "db.protect",
+                "db.counters",
+                "db.validated",
+                "db.have",
+                "db.commit",
+                "db.journal"
+            ]
+        );
+
+        let by_group = call(json!({ "commitGroup": "p4-commit-01" })).await;
+        let text = by_group["result"]["content"][0]["text"].as_str().unwrap();
+        let rows: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 8);
 
         let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
         let text = unknown["result"]["content"][0]["text"].as_str().unwrap();

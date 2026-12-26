@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
-    normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, MonitorProcess, P4Client,
-    P4Error, P4Group, P4User, SetCommitGroupResult, Stream, TopologySnapshot,
+    normalize_commit_server_filters, Changelist, ClientWorkspace, DbStatRow, Depot, MonitorProcess,
+    P4Client, P4Error, P4Group, P4User, SetCommitGroupResult, Stream, TopologySnapshot,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -72,6 +72,7 @@ pub struct CacheTtlResponse {
     pub users_secs: u64,
     pub clients_secs: u64,
     pub groups_secs: u64,
+    pub dbstat_secs: u64,
 }
 
 #[derive(Serialize)]
@@ -96,6 +97,7 @@ fn cache_status(client: &CachedP4Client) -> CacheStatusResponse {
             users_secs: ttls.users.as_secs(),
             clients_secs: ttls.clients.as_secs(),
             groups_secs: ttls.groups.as_secs(),
+            dbstat_secs: ttls.dbstat.as_secs(),
         },
     }
 }
@@ -332,6 +334,36 @@ pub async fn groups(
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })?;
     Ok((cache_headers(outcome, backend), Json(groups)))
+}
+
+/// Lists Helix Core database table statistics across every configured commit
+/// server.
+///
+/// Strictly read-only (`p4 -ztag dbstat -a`): never invokes interactive or
+/// mutating flags. Supports the shared `?commitServer=` / `?commitGroup=`
+/// filters and `?refresh=true` cache bypass like every other cached GET
+/// endpoint. `p4 dbstat` commonly requires `super`/`admin` rights, so a
+/// commit server that refuses the command is skipped by the provider while
+/// other commit servers succeed; an empty-but-valid result (healthy servers
+/// reporting zero rows) is a valid 200.
+pub async fn dbstat(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<DbStatRow>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (dbstat, outcome, backend) = state
+        .p4
+        .list_dbstat_cached(commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(dbstat)))
 }
 
 #[derive(Debug, Deserialize)]

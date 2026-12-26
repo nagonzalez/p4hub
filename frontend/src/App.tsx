@@ -30,6 +30,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import ChangesView from './ChangesView';
 import ClientsView from './ClientsView';
 import CommitServerFilter from './CommitServerFilter';
+import DbStatView from './DbStatView';
 import DepotsStreamsView from './DepotsStreamsView';
 import GroupsView from './GroupsView';
 import MonitorView from './MonitorView';
@@ -69,7 +70,15 @@ const STATUS_BADGE: Record<HealthStatus, string> = {
     'bg-rose-500/10 text-rose-700 ring-1 ring-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300',
 };
 
-type Tab = 'topology' | 'depots' | 'changes' | 'monitor' | 'clients' | 'users' | 'groups';
+type Tab =
+  | 'topology'
+  | 'depots'
+  | 'changes'
+  | 'monitor'
+  | 'clients'
+  | 'users'
+  | 'groups'
+  | 'dbstat';
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'topology', label: 'Topology' },
@@ -79,6 +88,7 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'clients', label: 'Clients' },
   { id: 'users', label: 'Users' },
   { id: 'groups', label: 'Groups' },
+  { id: 'dbstat', label: 'DBStat' },
 ];
 
 const ROLE_ICON: Record<ServerRole, typeof Server> = {
@@ -882,6 +892,7 @@ export default function App() {
         {tab === 'clients' && <ClientsView />}
         {tab === 'users' && <UsersView />}
         {tab === 'groups' && <GroupsView />}
+        {tab === 'dbstat' && <DbStatView />}
       </main>
     </div>
   );
