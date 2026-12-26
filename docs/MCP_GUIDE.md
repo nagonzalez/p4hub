@@ -201,6 +201,29 @@ failed (a healthy server reporting zero steps returns an empty list).
 Non-string `commitServer` or `commitGroup` arguments are rejected with JSON-RPC
 error `-32602` (invalid params).
 
+### `p4_list_keys`
+
+List Perforce server keys (strictly read-only `p4 -ztag keys`) across every
+configured commit server with commit server attribution, key name, and the
+key type some server versions report. The command never invokes the
+interactive or mutating `p4 keys` flags; it only lists the server keys table
+and never fetches key material. `p4 keys` typically requires `super`/`admin`
+access: commit servers that refuse it are skipped individually so the other
+servers' results survive; the tool only fails when every configured commit
+server failed (a healthy server reporting zero keys returns an empty list).
+
+- **Input schema:**
+
+  | Argument | Type | Required | Description |
+  | --- | --- | --- | --- |
+  | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit keys to those commit servers. |
+  | `commitGroup` | string | no | Optional commit group identifier(s) (comma-separated for several) matching an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+
+- **Output:** JSON array of keys, each with `commitServer`, `commitGroup` (commit root `ServerID`), `serverId` (the reporting commit server's `ServerID`), `key` (key name reported by `p4 -ztag keys`; not unique across commit servers), and `keyType` (key type, e.g. `gssapi`; `null` when the server omits it).
+
+Non-string `commitServer` or `commitGroup` arguments are rejected with JSON-RPC
+error `-32602` (invalid params).
+
 ### `p4_get_license`
 
 Read Perforce license details across every configured commit server as one

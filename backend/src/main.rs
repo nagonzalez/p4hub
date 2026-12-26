@@ -39,6 +39,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/clients", get(api::clients))
         .route("/api/v1/sizes", get(api::sizes))
         .route("/api/v1/groups", get(api::groups))
+        .route("/api/v1/keys", get(api::keys))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -160,6 +161,7 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["usersSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["clientsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["groupsSecs"], 300);
+        assert_eq!(json["cache"]["ttls"]["keysSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["upgradesSecs"], 300);
     }
 
@@ -243,6 +245,17 @@ mod tests {
         assert_eq!(res.headers()["x-cache"], "BYPASS");
         // Filtered and unfiltered group queries are distinct cache keys.
         let res = get(app.clone(), "/api/v1/groups?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+
+        // Keys carry the same cache semantics, including ?refresh=true.
+        let res = get(app.clone(), "/api/v1/keys").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/keys").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/keys?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        // Filtered and unfiltered key queries are distinct cache keys.
+        let res = get(app.clone(), "/api/v1/keys?commitServer=commit-us-west").await;
         assert_eq!(res.headers()["x-cache"], "MISS");
 
         // Upgrade steps carry the same cache semantics, including
@@ -461,6 +474,13 @@ mod tests {
         assert!(groups
             .iter()
             .all(|group| group["commitGroup"] == "commit-us-west"));
+
+        let keys = get_json("/api/v1/keys?commitGroup=p4-commit-01").await;
+        let keys = keys.as_array().unwrap();
+        assert!(!keys.is_empty());
+        assert!(keys.iter().all(
+            |key| key["commitGroup"] == "commit-us-west" && key["serverId"] == "commit-us-west"
+        ));
     }
 
     #[tokio::test]
@@ -584,10 +604,11 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(tool_names.len(), 15);
+        assert_eq!(tool_names.len(), 16);
         assert!(tool_names.contains(&"p4_get_sizes".to_string()));
         assert!(tool_names.contains(&"p4_get_triggers".to_string()));
         assert!(tool_names.contains(&"p4_list_upgrades".to_string()));
+        assert!(tool_names.contains(&"p4_list_keys".to_string()));
 
         let call_req = Request::builder()
             .method("POST")
@@ -1357,6 +1378,9 @@ mod tests {
             ("p4_list_groups", json!({ "commitServer": 123 })),
             ("p4_list_groups", json!({ "commitGroup": ["commit-a"] })),
             ("p4_list_groups", json!({ "commitServer": null })),
+            ("p4_list_keys", json!({ "commitServer": 123 })),
+            ("p4_list_keys", json!({ "commitGroup": ["commit-a"] })),
+            ("p4_list_keys", json!({ "commitServer": null })),
         ] {
             let req = Request::builder()
                 .method("POST")
@@ -2525,6 +2549,135 @@ mod tests {
 
         let unknown = get_json("/api/v1/groups?commitServer=commit-nowhere").await;
         assert_eq!(unknown.as_array().unwrap().len(), 0);
+    }
+
+    /// `GET /api/v1/keys` exposes every mock key with the `p4 -ztag keys`
+    /// field set and commit server attribution.
+    #[tokio::test]
+    async fn keys_endpoint_returns_mock_keys_with_full_field_set() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/keys")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let keys = json.as_array().unwrap();
+        // The mock dataset has 5 keys across both commit servers.
+        assert_eq!(keys.len(), 5);
+
+        let commit_key = keys
+            .iter()
+            .find(|key| key["key"] == "commit-key")
+            .expect("commit-key");
+        assert_eq!(commit_key["keyType"], "gssapi");
+        assert_eq!(commit_key["commitServer"], "commit-us-west");
+        assert_eq!(commit_key["commitGroup"], "commit-us-west");
+        assert_eq!(commit_key["serverId"], "commit-us-west");
+
+        // Keys without the optional `Type` tag serialize it as null without
+        // breaking the record.
+        let legacy = keys
+            .iter()
+            .find(|key| key["key"] == "legacy-key")
+            .expect("legacy-key");
+        assert!(legacy["keyType"].is_null());
+    }
+
+    /// `?commitServer=` / `?commitGroup=` narrow the key list to the
+    /// requested commit servers; unknown identifiers match nothing.
+    #[tokio::test]
+    async fn keys_endpoint_supports_commit_server_filter() {
+        async fn get_json(uri: &str) -> Value {
+            let res = test_app()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        // Either spelling of the commit server identifier is accepted.
+        let by_id = get_json("/api/v1/keys?commitServer=commit-eu-central").await;
+        let by_name = get_json("/api/v1/keys?commitServer=p4-commit-02").await;
+        assert_eq!(by_id, by_name);
+        let names: Vec<&str> = by_id
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|key| key["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["eu-commit-key", "tools-key"]);
+
+        // Comma-separated filters aggregate both commit servers.
+        let combined = get_json("/api/v1/keys?commitServer=commit-us-west,commit-eu-central").await;
+        assert_eq!(combined.as_array().unwrap().len(), 5);
+
+        let unknown = get_json("/api/v1/keys?commitServer=commit-nowhere").await;
+        assert_eq!(unknown.as_array().unwrap().len(), 0);
+    }
+
+    /// The `p4_list_keys` MCP tool returns the full key field set and honors
+    /// the shared `commitServer` / `commitGroup` filters.
+    #[tokio::test]
+    async fn mcp_p4_list_keys_tool_works() {
+        async fn call(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_list_keys", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let all = call(json!({})).await;
+        assert!(all["error"].is_null(), "{all:?}");
+        let text = all["result"]["content"][0]["text"].as_str().unwrap();
+        let keys: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(keys.as_array().unwrap().len(), 5);
+        assert!(text.contains("commit-key"));
+        assert!(text.contains("tools-key"));
+
+        let filtered = call(json!({ "commitServer": "commit-us-west" })).await;
+        assert!(filtered["error"].is_null(), "{filtered:?}");
+        let text = filtered["result"]["content"][0]["text"].as_str().unwrap();
+        let keys: Value = serde_json::from_str(text).unwrap();
+        let names: Vec<&str> = keys
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|key| key["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["commit-key", "edge-key", "legacy-key"]);
+
+        let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
+        let text = unknown["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
     }
 
     /// The `p4_list_groups` MCP tool returns the full group field set and

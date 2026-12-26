@@ -738,6 +738,74 @@ curl "http://localhost:8080/api/v1/upgrades?refresh=true"
 
 ---
 
+## `GET /api/v1/keys`
+
+Lists Perforce server keys (backed by the strictly read-only `p4 -ztag keys`)
+across every configured commit server. The command never invokes the
+interactive or mutating `p4 keys` flags; it only lists the server keys table
+and never fetches key material. Each key is attributed to the commit server
+that reported it, and keys keep each server's reported order (commit servers
+are concatenated in configured order — key names are not unique across
+servers, so consumers must treat `(commitGroup, serverId)` plus the key name
+as the row identity).
+
+`p4 keys` typically requires `super`/`admin` access. Commit servers that
+refuse the command are logged and skipped individually, so one restricted
+server never hides the results of the others.
+
+Like every other cached GET endpoint, responses carry `X-Cache`
+(`HIT`/`MISS`/`BYPASS`) and `X-Cache-Backend` (`valkey`/`moka`) headers, and
+`?refresh=true` bypasses the cache read while refreshing the entry.
+
+**Query parameters**
+
+| Parameter      | Type   | Required | Description                                                              |
+|----------------|--------|----------|--------------------------------------------------------------------------|
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
+| `commitGroup`  | string | no       | Commit group filter matching an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+| `refresh`      | string | no       | `true`/`1`/`yes` bypasses the cache read and refreshes the entry.        |
+
+**Example request**
+
+```bash
+curl http://localhost:8080/api/v1/keys
+curl "http://localhost:8080/api/v1/keys?commitServer=commit-eu-central"
+curl "http://localhost:8080/api/v1/keys?refresh=true"
+```
+
+**Example response** — `200 OK`
+
+```json
+[
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "key": "commit-key",
+    "keyType": "gssapi"
+  },
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "key": "legacy-key",
+    "keyType": null
+  }
+]
+```
+
+`P4Key` fields (mirroring the real `p4 -ztag keys` field set):
+
+| Field         | Type            | Description                                                        |
+|---------------|-----------------|--------------------------------------------------------------------|
+| `commitServer`| string          | Identifier of the commit server reporting the key.                  |
+| `commitGroup` | string          | Commit group (commit root `ServerID`) the commit server belongs to. |
+| `serverId`    | string          | `ServerID` of the reporting commit server.                          |
+| `key`         | string          | Key name reported by `p4 -ztag keys` (`Key`); not unique across commit servers. |
+| `keyType`     | string \| null  | Key type reported by p4 (`Type`, e.g. `gssapi`); `null` when the server omits it. |
+
+---
+
 ## Endpoint summary
 
 | Method | Path                 | Description                                  |
@@ -751,3 +819,4 @@ curl "http://localhost:8080/api/v1/upgrades?refresh=true"
 | GET    | `/api/v1/license`    | Read-only merged license spec and usage per commit server, with `?commitServer=` filter. |
 | GET    | `/api/v1/monitor`    | Monitored server processes (read-only `p4 monitor show`), with `?commitServer=` filter. |
 | GET    | `/api/v1/upgrades`   | Server upgrade steps (read-only `p4 upgrades`), with `?commitServer=` and `?refresh=` support. |
+| GET    | `/api/v1/keys`       | Server keys (strictly read-only `p4 keys`), with `?commitServer=` and `?refresh=` support. |

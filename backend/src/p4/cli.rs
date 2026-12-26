@@ -6,8 +6,8 @@ use super::{
     sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
     validate_commit_group_label, validate_depot_name, validate_sizes_path, Changelist,
     ClientWorkspace, Depot, HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult,
-    Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
+    P4Key, P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole,
+    SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -1469,6 +1469,24 @@ pub fn group_from_record(record: &HashMap<String, String>) -> Option<P4Group> {
     })
 }
 
+/// Maps one `p4 -ztag keys` record onto a typed [`P4Key`], preserving every
+/// field reported by real `p4 -ztag keys` output.
+///
+/// The `Type` tag is only reported by certain server versions/configurations,
+/// so it stays optional. Records without a `Key` name are skipped.
+/// [`P4Key::commit_server`] is stamped by the multi-commit fan-out in
+/// [`P4Client::list_keys`](super::P4Client::list_keys).
+pub fn key_from_record(record: &HashMap<String, String>) -> Option<P4Key> {
+    let key = ztag_field(record, &["Key", "key"])?.to_string();
+    Some(P4Key {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        key,
+        key_type: ztag_field(record, &["Type", "type"]).map(str::to_string),
+    })
+}
+
 /// True when `version` carries a real server version rather than the
 /// `"unknown"` placeholder (or an empty value) reported before a
 /// `p4 -ztag info` enrichment ran.
@@ -2379,6 +2397,81 @@ impl P4Client for CliP4Client {
         Ok(groups)
     }
 
+    /// Runs `p4 -ztag keys` concurrently across every configured commit
+    /// server (Parallelize-First) and merges the results, tagging each key
+    /// with the `ServerID` of the connection it came from.
+    ///
+    /// Strictly read-only: never invokes the interactive or mutating `p4
+    /// keys` flags. A server that connects successfully but denies `p4 keys`
+    /// (protected installations, non-super/admin connections) is logged and
+    /// skipped rather than failing the whole request, so one server's
+    /// permission gap never hides the other servers' keys. `info` probe
+    /// failures still propagate (see [`CliP4Client::commit_server_targets`])
+    /// so `?commitServer=` filters never silently degrade into empty results.
+    async fn list_keys(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4Key>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            queries.spawn(async move {
+                let outcome = client.run_ztag(target.port.as_deref(), &["keys"]).await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(
+                joined.map_err(|err| {
+                    P4Error::CommandFailed(format!("p4 keys probe failed: {err}"))
+                })?,
+            );
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut keys = Vec::new();
+        let mut seen = HashSet::new();
+        for (_, target, outcome) in ordered {
+            let records = match outcome {
+                Ok(records) => records,
+                Err(err) => {
+                    // Insufficient permissions (or any per-server failure)
+                    // must not break the other commit servers: log and skip.
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag keys failed; skipping this commit server"
+                    );
+                    continue;
+                }
+            };
+            for record in &records {
+                let Some(mut key) = key_from_record(record) else {
+                    continue;
+                };
+                key.commit_server.clone_from(&target.id);
+                key.commit_group.clone_from(&target.commit_group);
+                key.server_id.clone_from(&target.id);
+                // One server can report a key name only once; other commit
+                // servers legitimately report the same name.
+                if seen.insert((target.id.clone(), key.key.clone())) {
+                    keys.push(key);
+                }
+            }
+        }
+        Ok(keys)
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -2483,7 +2576,7 @@ mod tests {
     use super::{
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
         depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
-        license_from_record, merge_licenses, monitor_from_record, node_from_info,
+        key_from_record, license_from_record, merge_licenses, monitor_from_record, node_from_info,
         parse_protect_entry, parse_ztag, path_size_from_record, protect_table_from_record,
         resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
         server_role_from_services, server_role_from_type, stream_from_record, trigger_from_entry,
@@ -3752,6 +3845,42 @@ Reviewed-by: QA. Fixes #4812.
         assert!(group_from_record(&record).is_none());
     }
 
+    /// Realistic `p4 -ztag keys` fixture shaped like verbatim server output:
+    /// one fully populated key record (with the conditionally reported
+    /// `Type`) and one record from a server version that omits `Type`.
+    const KEYS_FIXTURE: &str = "\
+... Key commit-key
+... Type gssapi
+
+... Key replica-key
+";
+
+    #[test]
+    fn parses_ztag_keys_records() {
+        let records = parse_ztag(KEYS_FIXTURE);
+        assert_eq!(records.len(), 2);
+
+        let commit_key = key_from_record(&records[0]).expect("commit-key");
+        assert_eq!(commit_key.key, "commit-key");
+        assert_eq!(commit_key.key_type.as_deref(), Some("gssapi"));
+        // Commit-server identity is stamped by the fan-out, not the parser.
+        assert_eq!(commit_key.commit_server, "");
+        assert_eq!(commit_key.commit_group, "");
+        assert_eq!(commit_key.server_id, "");
+
+        // The optional `Type` tag some servers omit stays `None` instead of
+        // failing the record.
+        let replica_key = key_from_record(&records[1]).expect("replica-key");
+        assert_eq!(replica_key.key, "replica-key");
+        assert_eq!(replica_key.key_type, None);
+    }
+
+    #[test]
+    fn key_from_record_skips_records_without_a_key_name() {
+        let record = HashMap::from([("Type".to_string(), "gssapi".to_string())]);
+        assert!(key_from_record(&record).is_none());
+    }
+
     /// Realistic `p4 -ztag servers` fixture: one commit server, one edge, one
     /// forwarding replica two hops below the edge, and one build replica.
     const SERVERS_FIXTURE: &str = "\
@@ -4977,6 +5106,15 @@ esac"#
     '... isUser false' '... user franz' ;;
   esac
   ;;
+*keys*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... Key commit-key' '... Type gssapi' \
+    '... Key edge-key' '... Type gssapi' ;;
+  *) printf '%s\n' \
+    '... Key tools-key' ;;
+  esac
+  ;;
 esac"#,
             )
         }
@@ -5332,6 +5470,87 @@ esac"#,
                 .await
                 .unwrap()
                 .is_empty());
+        }
+
+        /// `list_keys` shells out to `p4 -ztag keys` on every configured
+        /// commit server, tagging each key with the `ServerID` of the
+        /// connection it came from, preserving the full field set (including
+        /// the conditionally reported `Type`), and honoring `commitServer`
+        /// filters.
+        #[tokio::test]
+        async fn list_keys_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_p4("multi-commit-keys"));
+
+            let keys = client.list_keys(None).await.expect("keys");
+            let attributed: Vec<(&str, &str)> = keys
+                .iter()
+                .map(|key| (key.key.as_str(), key.commit_server.as_str()))
+                .collect();
+            // Results are re-ordered by configured port index, so commit-a's
+            // keys always precede commit-b's regardless of completion order.
+            assert_eq!(
+                attributed,
+                vec![
+                    ("commit-key", "commit-a"),
+                    ("edge-key", "commit-a"),
+                    ("tools-key", "commit-b")
+                ]
+            );
+
+            // The `Type` tag survives parsing when the server reports it and
+            // stays `None` when it omits it.
+            assert_eq!(keys[0].key_type.as_deref(), Some("gssapi"));
+            assert_eq!(keys[2].key_type, None);
+            // Composite commit-server identity is stamped per connection.
+            assert_eq!(keys[0].commit_group, "commit-a");
+            assert_eq!(keys[0].server_id, "commit-a");
+
+            // `commitServer` filters narrow the fan-out; an empty filter list
+            // and unknown identifiers match nothing.
+            let filtered = client
+                .list_keys(Some(&filters("commit-b")))
+                .await
+                .expect("filtered keys");
+            let names: Vec<&str> = filtered.iter().map(|key| key.key.as_str()).collect();
+            assert_eq!(names, vec!["tools-key"]);
+            assert!(client.list_keys(Some(&[])).await.unwrap().is_empty());
+            assert!(client
+                .list_keys(Some(&filters("commit-zzz")))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        /// A commit server that denies `p4 keys` (protected installation,
+        /// non-super/admin connection) must not fail the whole request: the
+        /// other commit servers' keys are still returned.
+        #[tokio::test]
+        async fn list_keys_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "keys-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*keys*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... Key commit-key' '... Type gssapi' ;;
+  *) echo 'User not authorized to run this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let keys = client.list_keys(None).await.expect("keys");
+            let names: Vec<&str> = keys.iter().map(|key| key.key.as_str()).collect();
+            assert_eq!(names, vec!["commit-key"]);
         }
 
         /// A commit server that denies `p4 clients` with a permission error
