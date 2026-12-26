@@ -195,6 +195,27 @@ export interface ChangeDetail {
   affectedFiles: ChangeAffectedFile[];
 }
 
+/** One monitored Perforce server process reported by read-only `p4 -ztag monitor show -a -l`. */
+export interface MonitorProcess {
+  /** Identifier of the commit server reporting this process (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this process's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server reporting this process. */
+  serverId: string;
+  /** Process identifier reported by `p4 monitor show` (the PID). */
+  id: number;
+  /** Raw status character as reported by p4 (`R`, `I`, `B`, `T`, `P`, ...). */
+  status: string;
+  user: string;
+  /** Elapsed run time as `HH:MM:SS`; `null` when `p4` omits `time`. */
+  time: string | null;
+  /** Program of the monitored process (`prog`, e.g. `p4`). */
+  prog: string;
+  /** Command arguments reported by `-a` (e.g. `submit -c 48233`); `null` when not reported. */
+  args: string | null;
+}
+
 export interface P4User {
   /** Identifier of the commit server that reported this user (`ServerID`). */
   commitServer: string;

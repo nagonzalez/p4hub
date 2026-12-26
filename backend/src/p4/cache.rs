@@ -34,8 +34,8 @@ use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 use super::{
-    ChangeDetail, Changelist, ClientWorkspace, Depot, P4Client, P4Error, P4Group, P4User,
-    SetCommitGroupResult, Stream, TopologySnapshot,
+    ChangeDetail, Changelist, ClientWorkspace, Depot, MonitorProcess, P4Client, P4Error, P4Group,
+    P4User, SetCommitGroupResult, Stream, TopologySnapshot,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -1347,6 +1347,15 @@ impl P4Client for CachedP4Client {
         self.set_commit_group_and_invalidate(server_id, current_commit_group, new_commit_group)
             .await
     }
+
+    async fn list_monitor(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<MonitorProcess>, P4Error> {
+        // Strictly read-only monitor views are never cached: fan out directly
+        // to the inner provider on every request.
+        self.inner.list_monitor(commit_servers).await
+    }
 }
 
 #[cfg(test)]
@@ -1474,6 +1483,14 @@ mod tests {
                 commit_group: new_commit_group.to_string(),
                 property: crate::p4::COMMIT_GROUP_PROPERTY.to_string(),
             })
+        }
+
+        async fn list_monitor(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<MonitorProcess>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![])
         }
     }
 
