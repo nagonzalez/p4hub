@@ -6,9 +6,9 @@ use async_trait::async_trait;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
-    validate_depot_name, Branch, Changelist, ClientWorkspace, Depot, HealthStatus, MonitorProcess,
-    P4Client, P4Error, P4Group, P4User, ServerNode, ServerRole, SetCommitGroupResult, Stream,
-    TopologySnapshot, COMMIT_GROUP_PROPERTY,
+    validate_depot_name, Branch, Changelist, ClientWorkspace, Depot, HealthStatus, License,
+    MonitorProcess, P4Client, P4Error, P4Group, P4User, ProtectEntry, ProtectTable, ServerNode,
+    ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -557,6 +557,145 @@ fn mock_changes() -> Vec<Changelist> {
             change_type: Some("public".into()),
             path: Some("//spec/...".into()),
             description: "Regionalized spec forms for the EU content review workflow.".into(),
+        },
+    ]
+}
+
+fn mock_protect_entry(
+    index: usize,
+    access: &str,
+    kind: &str,
+    name: &str,
+    host: &str,
+    path: &str,
+) -> ProtectEntry {
+    ProtectEntry {
+        index,
+        access: access.into(),
+        kind: kind.into(),
+        name: name.into(),
+        host: host.into(),
+        path: path.into(),
+        raw: format!("{access} {kind} {name} {host} {path}"),
+    }
+}
+
+fn mock_protect_tables() -> Vec<ProtectTable> {
+    vec![
+        ProtectTable {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            update: Some("2025/02/19 14:22:10".into()),
+            description: Some("US West commit server protections table.".into()),
+            sub_protections: Some("0".into()),
+            protections: vec![
+                mock_protect_entry(0, "write", "user", "*", "*", "//..."),
+                mock_protect_entry(1, "super", "user", "p4admin", "10.0.0.0/8", "//..."),
+                mock_protect_entry(2, "admin", "group", "release-eng", "*", "//game/rel/..."),
+                mock_protect_entry(3, "read", "group", "contractors", "*", "//game/assets/..."),
+                mock_protect_entry(
+                    4,
+                    "write",
+                    "group",
+                    "engine-team",
+                    "10.10.0.0/16",
+                    "//engine/...",
+                ),
+                mock_protect_entry(
+                    5,
+                    "=open",
+                    "group",
+                    "contractors",
+                    "*",
+                    "-//engine/security/...",
+                ),
+            ],
+            error: None,
+        },
+        ProtectTable {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            update: Some("2025/02/14 09:05:44".into()),
+            description: Some("EU Central commit server protections table.".into()),
+            sub_protections: Some("0".into()),
+            protections: vec![
+                mock_protect_entry(0, "write", "user", "*", "*", "//..."),
+                mock_protect_entry(1, "super", "user", "p4admin", "*", "//..."),
+                mock_protect_entry(2, "read", "group", "eu-qa", "*", "//tools/..."),
+                mock_protect_entry(3, "list", "user", "guest", "*", "-//spec/..."),
+                mock_protect_entry(4, "read", "group", "partner-sync", "*", "//partner/..."),
+            ],
+            error: None,
+        },
+    ]
+}
+
+/// License entries mirroring the merged real `p4 -ztag license -o` license
+/// spec detail and `p4 -ztag license -u` server usage/limit detail across
+/// both mock commit servers. `commit-us-west` is a fully licensed server
+/// (both probes succeed); `commit-eu-central` models an **unlicensed**
+/// server whose `license -o` probe fails, so it still reports its free-tier
+/// `license -u` usage while its spec fields stay empty. Each entry is
+/// attributed to the `ServerID` of the commit server that reports it.
+fn mock_licenses() -> Vec<License> {
+    vec![
+        License {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            // `p4 -ztag license -o` spec fields.
+            license: Some("osdc".into()),
+            license_expires: Some("2027-06-30".into()),
+            support_expires: Some("2027-06-30".into()),
+            customer: Some("Acme Game Studios".into()),
+            application: Some("p4d".into()),
+            ip_address: Some("any".into()),
+            platform: Some("linux-x64 2023/2".into()),
+            users: Some("100".into()),
+            clients: Some("200".into()),
+            files: Some("500000".into()),
+            capabilities: vec!["Perforce".into(), "PerforceApplication".into()],
+            // `p4 -ztag license -u` usage/limit fields.
+            is_licensed: Some(true),
+            user_count: Some(4),
+            user_limit: Some(100),
+            client_count: Some(12),
+            client_limit: Some(200),
+            file_count: Some(35_000),
+            file_limit: Some(500_000),
+            repo_count: Some(2),
+            repo_limit: Some(10),
+            license_time_remaining: Some("2027-06-30".into()),
+        },
+        License {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            // Unlicensed: `license -o` failed, so the spec fields are empty.
+            license: None,
+            license_expires: None,
+            support_expires: None,
+            customer: None,
+            application: None,
+            ip_address: None,
+            platform: None,
+            users: None,
+            clients: None,
+            files: None,
+            capabilities: Vec::new(),
+            // `p4 -ztag license -u` still reports the free-tier limits.
+            is_licensed: Some(false),
+            user_count: Some(3),
+            user_limit: Some(5),
+            client_count: Some(4),
+            client_limit: Some(20),
+            file_count: Some(1_200),
+            file_limit: Some(50_000),
+            repo_count: Some(1),
+            repo_limit: Some(1),
+            license_time_remaining: None,
         },
     ]
 }
@@ -1122,6 +1261,34 @@ impl P4Client for MockP4Client {
         sort_changelists_newest_first(&mut changes);
         changes.truncate(limit);
         Ok(changes)
+    }
+
+    async fn get_protect(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ProtectTable>, P4Error> {
+        Ok(mock_protect_tables()
+            .into_iter()
+            .filter(|table| self.matches_filter(&table.commit_server, commit_servers))
+            .map(|mut table| {
+                table.commit_group = self.commit_group_for(&table.commit_server);
+                table
+            })
+            .collect())
+    }
+
+    async fn list_licenses(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<License>, P4Error> {
+        Ok(mock_licenses()
+            .into_iter()
+            .filter(|license| self.matches_filter(&license.commit_server, commit_servers))
+            .map(|mut license| {
+                license.commit_group = self.commit_group_for(&license.commit_server);
+                license
+            })
+            .collect())
     }
 
     async fn list_monitor(
@@ -1900,6 +2067,92 @@ mod tests {
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].change, 48_231);
         assert_eq!(limited[0].commit_server, COMMIT_US_WEST);
+    }
+
+    #[tokio::test]
+    async fn mock_protect_tables_support_commit_server_filter() {
+        let client = MockP4Client::default();
+        let all = client.get_protect(None).await.expect("all protect tables");
+        assert_eq!(all.len(), 2);
+        for table in &all {
+            assert_eq!(table.commit_group, table.commit_server);
+            assert_eq!(table.server_id, table.commit_server);
+            assert!(!table.protections.is_empty());
+            assert!(table.error.is_none());
+        }
+
+        let filtered = client
+            .get_protect(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("filtered protect tables");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].commit_server, COMMIT_EU_CENTRAL);
+    }
+
+    /// Every mock license entry is one merged spec+usage entry attributed to
+    /// one of the two mock commit servers: the licensed server carries both
+    /// `license -o` spec fields and `license -u` usage fields, the unlicensed
+    /// server only its usage fields, and `commitServer` filters narrow the
+    /// list by either the `ServerID` or the `p4` server name.
+    #[tokio::test]
+    async fn mock_licenses_are_attributed_and_filterable() {
+        let client = MockP4Client::default();
+        let licenses = client.list_licenses(None).await.expect("licenses");
+        assert_eq!(licenses.len(), 2);
+        for license in &licenses {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == license.commit_server),
+                "unattributed license entry {:?}",
+                license.license
+            );
+            assert_eq!(license.commit_group, license.commit_server);
+            assert_eq!(license.server_id, license.commit_server);
+        }
+
+        // The licensed server merges both probes: spec fields and usage
+        // fields are all present.
+        let us_west = licenses
+            .iter()
+            .find(|license| license.commit_server == COMMIT_US_WEST)
+            .expect("us-west license");
+        assert_eq!(us_west.license.as_deref(), Some("osdc"));
+        assert!(us_west.customer.is_some());
+        assert!(!us_west.capabilities.is_empty());
+        assert_eq!(us_west.is_licensed, Some(true));
+        assert!(us_west.user_limit.is_some() && us_west.file_limit.is_some());
+
+        // The unlicensed server failed `license -o` but still reports its
+        // `license -u` free-tier usage.
+        let eu = licenses
+            .iter()
+            .find(|license| license.commit_server == COMMIT_EU_CENTRAL)
+            .expect("eu license");
+        assert_eq!(eu.is_licensed, Some(false));
+        assert_eq!(eu.user_limit, Some(5));
+        assert_eq!(eu.client_limit, Some(20));
+        assert!(eu.license.is_none() && eu.license_expires.is_none());
+        assert!(eu.capabilities.is_empty());
+
+        // The `p4` server name spelling filters exactly like the `ServerID`.
+        let filtered = client
+            .list_licenses(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("eu licenses");
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered
+            .iter()
+            .all(|license| license.commit_server == COMMIT_EU_CENTRAL));
+
+        // An unknown commit server matches nothing; an empty filter list
+        // matches nothing either.
+        assert!(client
+            .list_licenses(filters(Some("commit-nowhere")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(client.list_licenses(Some(&[])).await.unwrap().is_empty());
     }
 
     /// Monitor processes merge newest-first across commit servers and carry

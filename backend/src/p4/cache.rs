@@ -34,8 +34,8 @@ use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 use super::{
-    Branch, Changelist, ClientWorkspace, Depot, MonitorProcess, P4Client, P4Error, P4Group, P4User,
-    SetCommitGroupResult, Stream, TopologySnapshot,
+    Branch, Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error,
+    P4Group, P4User, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -1316,6 +1316,20 @@ impl P4Client for CachedP4Client {
             .map(|(value, ..)| value)
     }
 
+    async fn get_protect(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ProtectTable>, P4Error> {
+        self.inner.get_protect(commit_servers).await
+    }
+
+    async fn list_licenses(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<License>, P4Error> {
+        self.inner.list_licenses(commit_servers).await
+    }
+
     async fn list_clients(
         &self,
         commit_servers: Option<&[String]>,
@@ -1442,6 +1456,24 @@ mod tests {
             &self,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<Branch>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn get_protect(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<ProtectTable>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_licenses(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<License>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])

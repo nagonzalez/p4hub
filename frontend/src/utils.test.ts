@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   branchMatchesQuery,
   changeMatchesQuery,
+  clientMatchesQuery,
   commitServerIdentities,
   commitServerMatches,
   formatEpoch,
@@ -9,9 +10,10 @@ import {
   formatRole,
   formatTimestamp,
   formatUptime,
-  clientMatchesQuery,
   groupMatchesQuery,
+  licenseMatchesQuery,
   monitorMatchesQuery,
+  protectEntryMatchesQuery,
   streamKind,
   uniqueCommitServers,
   userMatchesQuery,
@@ -20,9 +22,11 @@ import type {
   Branch,
   Changelist,
   ClientWorkspace,
+  License,
   MonitorProcess,
   P4Group,
   P4User,
+  ProtectEntry,
   Stream,
 } from './types';
 
@@ -144,6 +148,79 @@ describe('changeMatchesQuery', () => {
     const sparse = change({ path: null, changeType: null, description: '' });
     expect(changeMatchesQuery(sparse, '48231')).toBe(true);
     expect(changeMatchesQuery(sparse, '//game')).toBe(false);
+  });
+});
+
+describe('licenseMatchesQuery', () => {
+  const license = (overrides: Partial<License> = {}): License => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    license: 'osdc',
+    licenseExpires: '2027/06/30',
+    supportExpires: '2027/06/30',
+    customer: 'Acme Game Studios',
+    application: 'p4d',
+    ipAddress: 'any',
+    platform: 'linux-x64 2023/2',
+    users: '100',
+    clients: '200',
+    files: '500000',
+    capabilities: ['Perforce', 'PerforceApplication'],
+    isLicensed: true,
+    userCount: 4,
+    userLimit: 100,
+    clientCount: 12,
+    clientLimit: 200,
+    fileCount: 35000,
+    fileLimit: 500000,
+    repoCount: 2,
+    repoLimit: 10,
+    licenseTimeRemaining: '2027/06/30',
+    ...overrides,
+  });
+
+  it('matches every license when the query is empty or blank', () => {
+    expect(licenseMatchesQuery(license(), '')).toBe(true);
+    expect(licenseMatchesQuery(license(), '   ')).toBe(true);
+  });
+
+  it('matches spec, usage, and capability fields case-insensitively', () => {
+    const entry = license();
+    expect(licenseMatchesQuery(entry, 'osdc')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'ACME')).toBe(true);
+    expect(licenseMatchesQuery(entry, '2027')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'LINUX-X64')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'perforceapplication')).toBe(true);
+    expect(licenseMatchesQuery(entry, '500000')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'true')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(licenseMatchesQuery(license(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates unlicensed entries whose spec fields are null', () => {
+    // An unlicensed server fails `p4 -ztag license -o`, so its spec fields
+    // are null and only the `license -u` usage fields are populated.
+    const unlicensed = license({
+      license: null,
+      licenseExpires: null,
+      supportExpires: null,
+      customer: null,
+      application: null,
+      ipAddress: null,
+      platform: null,
+      users: null,
+      clients: null,
+      files: null,
+      capabilities: [],
+      isLicensed: false,
+      licenseTimeRemaining: null,
+    });
+    expect(licenseMatchesQuery(unlicensed, 'osdc')).toBe(false);
+    expect(licenseMatchesQuery(unlicensed, 'false')).toBe(true);
+    expect(licenseMatchesQuery(unlicensed, '5')).toBe(true);
   });
 });
 
@@ -471,5 +548,36 @@ describe('commit server filtering helpers', () => {
     expect(usOnly.map((row) => row.name)).toEqual(['game', 'docs']);
     // With All selected everything stays visible again.
     expect(rows.filter((row) => commitServerMatches(row, []))).toHaveLength(3);
+  });
+});
+
+describe('protectEntryMatchesQuery', () => {
+  const entry: ProtectEntry = {
+    index: 3,
+    access: 'read',
+    kind: 'group',
+    name: 'contractors',
+    host: '10.0.0.0/8',
+    path: '-//engine/security/...',
+    raw: 'read group contractors 10.0.0.0/8 -//engine/security/...',
+  };
+
+  it('matches empty queries', () => {
+    expect(protectEntryMatchesQuery(entry, '')).toBe(true);
+    expect(protectEntryMatchesQuery(entry, '   ')).toBe(true);
+  });
+
+  it('matches index, access, kind, name, host, and path case-insensitively', () => {
+    expect(protectEntryMatchesQuery(entry, '3')).toBe(true);
+    expect(protectEntryMatchesQuery(entry, 'READ')).toBe(true);
+    expect(protectEntryMatchesQuery(entry, 'group')).toBe(true);
+    expect(protectEntryMatchesQuery(entry, 'CONTRACT')).toBe(true);
+    expect(protectEntryMatchesQuery(entry, '10.0.0')).toBe(true);
+    expect(protectEntryMatchesQuery(entry, 'security')).toBe(true);
+  });
+
+  it('rejects non-matching queries', () => {
+    expect(protectEntryMatchesQuery(entry, 'super')).toBe(false);
+    expect(protectEntryMatchesQuery(entry, '//tools')).toBe(false);
   });
 });
