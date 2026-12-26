@@ -1663,6 +1663,10 @@ class ConflictRecoveryTests(_StateDirTestCase):
 
     def test_clean_auto_merge_pushes_without_any_worker(self) -> None:
         pr = _dirty_pr()
+        # Mark the prior head SHA as approved so clean main merge re-arms auto-merge.
+        factory.update_pr_review_state(
+            lambda s: s.update({"42": {"approved_sha": pr["headRefOid"]}})
+        )
         fake_run, calls = _git_run_spy(merge_rc=0, porcelain="")
         (
             p_prs,
@@ -1724,11 +1728,13 @@ class ConflictRecoveryTests(_StateDirTestCase):
         prompt = mock_pi.call_args[0][0]
         self.assertIn("backend/src/api.rs", prompt)
         self.assertIn("frontend/src/App.tsx", prompt)
-        # Resolution committed and pushed as a merge commit.
+        # Resolution committed and pushed as a merge commit; auto-merge stays
+        # deferred while REVIEW_ENABLED=True so the cloud reviewer inspects
+        # the worker's conflict edits first.
         commit_calls = [c for c in calls if "commit" in c]
         self.assertTrue(any("resolve conflicts with origin/main" in " ".join(c) for c in commit_calls))
         self.assertTrue(any("push" in c and "HEAD:factory/issue-42" in c for c in calls))
-        mock_arm.assert_called_once()
+        mock_arm.assert_not_called()
         # Head SHA changed: attempt counters for the PR cleared.
         self.assertEqual(factory.load_pr_conflict_state(), {})
 
@@ -1781,8 +1787,11 @@ class ConflictRecoveryTests(_StateDirTestCase):
             mock.patch.object(factory, "log"),
         ):
             ok = factory.recover_dirty_prs()
+            # Second tick must not spam duplicate needs-human comments.
+            ok_second = factory.recover_dirty_prs()
         self.assertFalse(ok)
-        # The linked issue is labeled needs-human; the PR branch was never
+        self.assertFalse(ok_second)
+        # The linked issue is labeled needs-human once; the PR branch was never
         # touched again (no git worktree churn, no merge attempt).
         mock_labels.assert_called_once_with(42, add=["needs-human"])
         self.assertFalse(any("worktree" in " ".join(c) for c in calls))

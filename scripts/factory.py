@@ -2478,11 +2478,21 @@ def _recover_dirty_pr_locked(pr: dict, main_sha: str) -> bool:
     last_files = [str(f) for f in (entry.get("files") or [])]
 
     if attempts >= MAX_CONFLICT_ATTEMPTS:
+        if entry.get("escalated"):
+            log(
+                f"[PR #{num}] Conflict resolution already escalated to human for "
+                f"main {main_sha[:12]}; skipping."
+            )
+            return False
         escalate_conflict_to_human(
             pr,
             last_files,
             f"Conflict resolution attempted {attempts} time(s) against main "
             f"{main_sha[:12]} without producing a mergeable branch.",
+        )
+        _k, _a, _f = key, attempts, last_files
+        update_pr_conflict_state(
+            lambda s: s.update({_k: {"attempts": _a, "files": _f, "escalated": True}})
         )
         return False
 
@@ -2520,12 +2530,22 @@ def _recover_dirty_pr_locked(pr: dict, main_sha: str) -> bool:
                     detail = (push_res.stderr or push_res.stdout or "git push failed").strip()
                     log(f"[PR #{num}] {detail[:300]}")
                     return False
-                if AUTO_MERGE:
+                was_approved = bool(
+                    pr.get("headRefOid")
+                    and (load_pr_review_state().get(str(num)) or {}).get("approved_sha")
+                    == pr.get("headRefOid")
+                )
+                if AUTO_MERGE and (not REVIEW_ENABLED or was_approved):
                     arm_auto_merge(
                         url,
                         label=f"PR #{num}",
                         auto_ok_msg="Re-armed GitHub auto-merge (squash) after conflict-free main update.",
                         fail_prefix="Could not re-arm auto-merge after main update",
+                    )
+                elif AUTO_MERGE and REVIEW_ENABLED:
+                    log(
+                        f"[PR #{num}] Updated branch cleanly; deferring auto-merge "
+                        "until isolated cloud reviewer approves the PR."
                     )
                 _prefix = f"{num}@"
                 update_pr_conflict_state(
@@ -2635,6 +2655,16 @@ def _recover_dirty_pr_locked(pr: dict, main_sha: str) -> bool:
                 retry_error = "Conflict-resolution worker produced no changes."
                 log(f"[PR #{num}] {retry_error}")
                 continue
+            marker_check = run(["git", "diff", "--check"], cwd=worktree, check=False)
+            if marker_check.returncode != 0 and "leftover conflict marker" in (
+                (marker_check.stdout or "") + (marker_check.stderr or "")
+            ).lower():
+                retry_error = (
+                    "Leftover git conflict markers detected:\n"
+                    f"{(marker_check.stdout or marker_check.stderr or '').strip()[:1500]}"
+                )
+                log(f"[PR #{num}] {retry_error[:300]}")
+                continue
             run(["git", "add", "-A"], cwd=worktree)
             run(
                 [
@@ -2651,12 +2681,17 @@ def _recover_dirty_pr_locked(pr: dict, main_sha: str) -> bool:
                 log(f"[PR #{num}] {retry_error}")
                 continue
             log(f"[PR #{num}] Pushed conflict resolution to {branch}; CI will re-run.")
-            if AUTO_MERGE:
+            if AUTO_MERGE and not REVIEW_ENABLED:
                 arm_auto_merge(
                     url,
                     label=f"PR #{num}",
                     auto_ok_msg="Re-armed GitHub auto-merge (squash) after conflict resolution.",
                     fail_prefix="Could not re-arm auto-merge after conflict resolution",
+                )
+            elif AUTO_MERGE and REVIEW_ENABLED:
+                log(
+                    f"[PR #{num}] Deferred auto-merge after worker conflict edits "
+                    "until isolated cloud reviewer approves the new head SHA."
                 )
             # Head SHA changed: clear stale attempt counters for this PR.
             _prefix = f"{num}@"
@@ -2672,6 +2707,10 @@ def _recover_dirty_pr_locked(pr: dict, main_sha: str) -> bool:
             pr,
             conflicting_files,
             retry_error or f"Conflict resolution failed against main {main_sha[:12]}.",
+        )
+        _k, _a, _f = key, attempts, conflicting_files
+        update_pr_conflict_state(
+            lambda s: s.update({_k: {"attempts": _a, "files": _f, "escalated": True}})
         )
         return False
     finally:
