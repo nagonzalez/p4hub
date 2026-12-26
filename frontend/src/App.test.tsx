@@ -314,3 +314,41 @@ describe('TopologyView commitGroup relabeling', () => {
     await waitFor(() => expect(within(drawer).getByText(NEW_GROUP)).toBeInTheDocument());
   });
 });
+
+describe('Hot Files tab', () => {
+  it('renders the HotFilesView when the Hot Files tab is selected', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.startsWith('/api/v1/topology')) return jsonResponse(makeTopology(COMMIT_SERVER));
+        if (url.startsWith('/api/v1/hotfiles')) {
+          return jsonResponse([
+            {
+              commitServer: COMMIT_SERVER,
+              commitGroup: COMMIT_SERVER,
+              serverId: COMMIT_SERVER,
+              file: '//game/main/Source/Engine/TerrainRenderer.cpp',
+              user: 'alice',
+              client: 'alice_game_ws',
+              count: 1284,
+            },
+          ]);
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+    const user = userEvent.setup();
+
+    render(<App />);
+
+    await user.click(screen.getByRole('button', { name: 'Hot Files' }));
+
+    // The hot files view loads its data and attributes rows to the commit server.
+    expect(
+      await screen.findByText('//game/main/Source/Engine/TerrainRenderer.cpp'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Perforce Hot Files')).toBeInTheDocument();
+    expect(screen.getByTitle(`Commit server: ${COMMIT_SERVER}`)).toBeInTheDocument();
+  });
+});

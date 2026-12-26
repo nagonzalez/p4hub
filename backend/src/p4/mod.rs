@@ -545,6 +545,39 @@ pub struct P4User {
     pub auth_method: Option<String>,
 }
 
+/// A Perforce hot-file record as reported by `p4 -ztag hotfiles`, tagged with
+/// the commit server that reported it.
+///
+/// `p4 hotfiles` lists the files most frequently accessed on the server.
+/// Real servers report only the fields they track, so every data field is
+/// `Option` and the CLI record mapper tolerates the known ztag key spellings
+/// (`file`/`depotFile`, `count`/`accessCount`, ...).
+///
+/// Like every other Perforce entity in p4hub, the record carries the
+/// originating commit server's identity: `(commit_group, server_id)` is the
+/// canonical composite identity of the source server.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HotFile {
+    /// Commit server that reported this record (`ServerID` / commit root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this record's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this record.
+    pub server_id: String,
+    /// Depot file path of the hot file (ztag `file` / `depotFile`).
+    pub file: Option<String>,
+    /// User the access activity is attributed to (ztag `user`); optional.
+    pub user: Option<String>,
+    /// Client workspace the access activity came from (ztag `client`);
+    /// optional.
+    pub client: Option<String>,
+    /// Number of accesses reported by the server (ztag `count` /
+    /// `accessCount`); optional.
+    pub count: Option<u64>,
+}
+
 /// A Perforce client workspace as reported by `p4 -ztag clients`, tagged with
 /// the commit server that reported it.
 ///
@@ -1057,6 +1090,17 @@ pub trait P4Client: Send + Sync {
         &self,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<ClientWorkspace>, P4Error>;
+    /// Lists the most frequently accessed files (`p4 hotfiles`) across every
+    /// configured commit server, each attributed to the commit server that
+    /// reported it.
+    ///
+    /// Strictly read-only (`p4 -ztag hotfiles`): never invokes interactive or
+    /// mutating flags. `commit_servers` optionally limits the fan-out to the
+    /// given commit server identifiers; `None` queries every configured server.
+    async fn list_hotfiles(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<HotFile>, P4Error>;
     /// Lists Perforce groups across every configured commit server, each
     /// attributed to the commit server that reported it.
     ///

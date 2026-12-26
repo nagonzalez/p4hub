@@ -5,9 +5,9 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
     validate_commit_group_label, validate_depot_name, validate_sizes_path, Changelist,
-    ClientWorkspace, Depot, HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult,
-    Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
+    ClientWorkspace, Depot, HealthStatus, HotFile, License, MonitorProcess, P4Client, P4Error,
+    P4Group, P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole,
+    SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -1413,6 +1413,43 @@ pub fn client_workspace_from_record(record: &HashMap<String, String>) -> Option<
     })
 }
 
+/// Maps one `p4 -ztag hotfiles` record onto a typed [`HotFile`], mirroring
+/// the complete field set real `p4 -ztag hotfiles` output reports: the hot
+/// file depot path (`file` / `depotFile`), the accessing `user` and `client`,
+/// and the reported access `count` / `accessCount`. Real servers report only
+/// the fields they track, so every data field stays optional and several
+/// ztag key spellings are tolerated. Records without any file path are
+/// skipped. [`HotFile::commit_server`] is stamped by the multi-commit fan-out
+/// in [`P4Client::list_hotfiles`](super::P4Client::list_hotfiles).
+pub fn hotfile_from_record(record: &HashMap<String, String>) -> Option<HotFile> {
+    let file = ztag_field(
+        record,
+        &["file", "File", "depotFile", "DepotFile", "path", "Path"],
+    )?;
+    if file.is_empty() {
+        return None;
+    }
+    Some(HotFile {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        file: Some(file.to_string()),
+        user: ztag_field(record, &["user", "User"]).map(str::to_string),
+        client: ztag_field(record, &["client", "Client"]).map(str::to_string),
+        count: ztag_field(
+            record,
+            &[
+                "count",
+                "Count",
+                "accessCount",
+                "AccessCount",
+                "accesscount",
+            ],
+        )
+        .and_then(|count| count.parse::<u64>().ok()),
+    })
+}
+
 /// True when a per-server `p4` failure is a permission restriction (a
 /// protected installation or a `super`/`admin`-only command denial) rather
 /// than a connectivity, authentication, or configuration failure.
@@ -2302,6 +2339,114 @@ impl P4Client for CliP4Client {
         Ok(clients)
     }
 
+    /// Runs `p4 -ztag hotfiles` concurrently across every configured commit
+    /// server (Parallelize-First) and merges the results, tagging each hot
+    /// file with the `ServerID` of the connection it came from.
+    ///
+    /// Strictly read-only: the invocation is plain `p4 -ztag hotfiles` with no
+    /// interactive or mutating flags. `p4 hotfiles` is a protected, admin-only
+    /// command on many installations, so a server that denies it with a
+    /// permission error is logged and skipped **only while other commit
+    /// servers succeed**, letting the dashboard still report the hot files of
+    /// the servers that allow the query. Any non-permission failure
+    /// (unreachable `p4d`, missing `p4` binary, authentication failure)
+    /// propagates to the caller instead of being silently cached as an empty
+    /// list, and an all-denied fan-out also fails rather than reporting a
+    /// false empty result.
+    async fn list_hotfiles(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<HotFile>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            queries.spawn(async move {
+                let outcome = client.run_ztag(target.port.as_deref(), &["hotfiles"]).await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(joined.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 hotfiles probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut hotfiles = Vec::new();
+        let mut seen = HashSet::new();
+        let mut succeeded = 0usize;
+        let mut denied = 0usize;
+        for (_, target, outcome) in ordered {
+            let records = match outcome {
+                Ok(records) => {
+                    succeeded += 1;
+                    records
+                }
+                Err(err) if is_permission_error(&err) => {
+                    // A permission denial only justifies skipping while other
+                    // commit servers succeed; the all-denied case fails below.
+                    denied += 1;
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag hotfiles denied (insufficient permissions); \
+                         skipping this commit server"
+                    );
+                    continue;
+                }
+                // Non-permission failures (unreachable server, missing
+                // binary, auth failure) must surface instead of being masked
+                // as an empty, cached hot-file list.
+                Err(err) => {
+                    return Err(P4Error::CommandFailed(format!(
+                        "p4 -ztag hotfiles failed on commit server {}: {err}",
+                        target.id
+                    )));
+                }
+            };
+            for record in &records {
+                let Some(mut hotfile) = hotfile_from_record(record) else {
+                    continue;
+                };
+                hotfile.commit_server.clone_from(&target.id);
+                hotfile.commit_group.clone_from(&target.commit_group);
+                hotfile.server_id.clone_from(&target.id);
+                // One server reports each (file, user, client) hot-access
+                // row once; other commit servers legitimately report the same
+                // paths.
+                if seen.insert((
+                    target.id.clone(),
+                    hotfile.file.clone(),
+                    hotfile.user.clone(),
+                    hotfile.client.clone(),
+                )) {
+                    hotfiles.push(hotfile);
+                }
+            }
+        }
+        if succeeded == 0 && denied > 0 {
+            // Every selected commit server denied the command: reporting an
+            // empty list would mask a fleet-wide permission misconfiguration.
+            return Err(P4Error::CommandFailed(
+                "p4 -ztag hotfiles was denied by every selected commit server".to_string(),
+            ));
+        }
+        Ok(hotfiles)
+    }
+
     /// Runs `p4 -ztag groups` concurrently across every configured commit
     /// server (Parallelize-First) and merges the results, tagging each group
     /// with the `ServerID` of the connection it came from.
@@ -2482,13 +2627,13 @@ fn resolve_commit_group_target<'a>(
 mod tests {
     use super::{
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
-        depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
-        license_from_record, merge_licenses, monitor_from_record, node_from_info,
-        parse_protect_entry, parse_ztag, path_size_from_record, protect_table_from_record,
-        resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
-        server_role_from_services, server_role_from_type, stream_from_record, trigger_from_entry,
-        triggers_from_record, upgrade_from_record, user_from_record, CommitServerTarget,
-        HealthStatus, ServerRole,
+        depot_from_record, group_from_record, hotfile_from_record, is_permission_error,
+        is_property_permission_error, license_from_record, merge_licenses, monitor_from_record,
+        node_from_info, parse_protect_entry, parse_ztag, path_size_from_record,
+        protect_table_from_record, resolve_commit_group_target, server_node_from_record,
+        server_role_from_service_token, server_role_from_services, server_role_from_type,
+        stream_from_record, trigger_from_entry, triggers_from_record, upgrade_from_record,
+        user_from_record, CommitServerTarget, HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -3578,6 +3723,79 @@ Reviewed-by: QA. Fixes #4812.
     fn user_from_record_skips_records_without_a_user_name() {
         let record = HashMap::from([("Update".to_string(), "1740000000".to_string())]);
         assert!(user_from_record(&record).is_none());
+    }
+
+    /// Realistic `p4 -ztag hotfiles` fixture shaped like verbatim server
+    /// output: one fully populated hot file and one server-aggregated record
+    /// omitting the accessing `user`/`client` (records are delimited by the
+    /// repeated `file` key, exactly like real server output).
+    const HOTFILES_FIXTURE: &str = "\
+... file //game/main/Source/Engine/TerrainRenderer.cpp
+... user alice
+... client alice_game_ws
+... count 1284
+
+... file //game/main/Content/Shared/terrain_atlas.vdb
+... count 4210
+";
+
+    /// The same fields under the alternate `depotFile`/`accessCount` key
+    /// spellings some servers report.
+    const HOTFILES_ALTERNATE_FIXTURE: &str = "\
+... depotFile //engine/main/Source/Core/PhysicsScene.cpp
+... user bob
+... accessCount 976
+";
+
+    #[test]
+    fn hotfile_from_record_parses_full_and_aggregated_records() {
+        let records = parse_ztag(HOTFILES_FIXTURE);
+        assert_eq!(records.len(), 2);
+
+        // Fully populated record: file, user, client, and count.
+        let hotfile = hotfile_from_record(&records[0]).expect("TerrainRenderer.cpp");
+        assert_eq!(
+            hotfile.file.as_deref(),
+            Some("//game/main/Source/Engine/TerrainRenderer.cpp")
+        );
+        assert_eq!(hotfile.user.as_deref(), Some("alice"));
+        assert_eq!(hotfile.client.as_deref(), Some("alice_game_ws"));
+        assert_eq!(hotfile.count, Some(1_284));
+        // Commit-server attribution is stamped by the fan-out, never parsed.
+        assert_eq!(hotfile.commit_server, "");
+        assert_eq!(hotfile.commit_group, "");
+        assert_eq!(hotfile.server_id, "");
+
+        // Server-aggregated record: no accessing user/client, count only.
+        let aggregated = hotfile_from_record(&records[1]).expect("terrain_atlas.vdb");
+        assert_eq!(
+            aggregated.file.as_deref(),
+            Some("//game/main/Content/Shared/terrain_atlas.vdb")
+        );
+        assert_eq!(aggregated.user, None);
+        assert_eq!(aggregated.client, None);
+        assert_eq!(aggregated.count, Some(4_210));
+
+        // Alternate key spellings (`depotFile`, `accessCount`) are tolerated.
+        let alternate_records = parse_ztag(HOTFILES_ALTERNATE_FIXTURE);
+        assert_eq!(alternate_records.len(), 1);
+        let alternate = hotfile_from_record(&alternate_records[0]).expect("PhysicsScene.cpp");
+        assert_eq!(
+            alternate.file.as_deref(),
+            Some("//engine/main/Source/Core/PhysicsScene.cpp")
+        );
+        assert_eq!(alternate.user.as_deref(), Some("bob"));
+        assert_eq!(alternate.client, None);
+        assert_eq!(alternate.count, Some(976));
+    }
+
+    #[test]
+    fn hotfile_from_record_skips_records_without_a_file_path() {
+        let record = HashMap::from([("count".to_string(), "5".to_string())]);
+        assert!(hotfile_from_record(&record).is_none());
+
+        let empty = HashMap::from([("file".to_string(), String::new())]);
+        assert!(hotfile_from_record(&empty).is_none());
     }
 
     /// Realistic `p4 -ztag clients` fixture shaped like verbatim server
@@ -4963,6 +5181,15 @@ esac"#
     '... Stream //tools/main' '... ServerID commit-b' ;;
   esac
   ;;
+*hotfiles*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... file //game/main/Source/Engine/TerrainRenderer.cpp' '... user alice' '... client alice_game_ws' '... count 1284' \
+    '... file //game/main/Content/Shared/terrain_atlas.vdb' '... count 4210' ;;
+  *) printf '%s\n' \
+    '... file //tools/main/Build/Scripts/package_build.py' '... user franz' '... client franz_tools_ws' '... count 833' ;;
+  esac
+  ;;
 *groups*)
   case "$*" in
   *p4a*) printf '%s\n' \
@@ -5427,6 +5654,145 @@ esac"#,
             assert!(
                 err.to_string().contains("commit-a") || err.to_string().contains("commit-b"),
                 "error should name the failing commit server: {err}"
+            );
+        }
+
+        /// `list_hotfiles` shells out to the strictly read-only
+        /// `p4 -ztag hotfiles` on every configured commit server, tagging
+        /// each record with the `ServerID` of the connection it came from,
+        /// preserving the full field set (including server-aggregated rows
+        /// without an accessing user/client), and honoring `commitServer`
+        /// filters.
+        #[tokio::test]
+        async fn list_hotfiles_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_p4("multi-commit-hotfiles"));
+
+            let hotfiles = client.list_hotfiles(None).await.expect("hotfiles");
+            let files: Vec<(&str, &str)> = hotfiles
+                .iter()
+                .map(|hotfile| {
+                    (
+                        hotfile.file.as_deref().unwrap(),
+                        hotfile.commit_server.as_str(),
+                    )
+                })
+                .collect();
+            // Results are re-ordered by configured port index, so commit-a's
+            // records always precede commit-b's regardless of completion
+            // order.
+            assert_eq!(
+                files,
+                vec![
+                    ("//game/main/Source/Engine/TerrainRenderer.cpp", "commit-a"),
+                    ("//game/main/Content/Shared/terrain_atlas.vdb", "commit-a"),
+                    ("//tools/main/Build/Scripts/package_build.py", "commit-b"),
+                ]
+            );
+
+            // The complete `p4 -ztag hotfiles` field set survives parsing.
+            let terrain = hotfiles
+                .iter()
+                .find(|hotfile| {
+                    hotfile.file.as_deref() == Some("//game/main/Source/Engine/TerrainRenderer.cpp")
+                })
+                .expect("TerrainRenderer.cpp");
+            assert_eq!(terrain.user.as_deref(), Some("alice"));
+            assert_eq!(terrain.client.as_deref(), Some("alice_game_ws"));
+            assert_eq!(terrain.count, Some(1_284));
+            // Composite commit-server identity is stamped per connection.
+            assert_eq!(terrain.commit_group, "commit-a");
+            assert_eq!(terrain.server_id, "commit-a");
+
+            // Server-aggregated records omit the accessing user/client.
+            let atlas = hotfiles
+                .iter()
+                .find(|hotfile| {
+                    hotfile.file.as_deref() == Some("//game/main/Content/Shared/terrain_atlas.vdb")
+                })
+                .expect("terrain_atlas.vdb");
+            assert_eq!(atlas.user, None);
+            assert_eq!(atlas.client, None);
+            assert_eq!(atlas.count, Some(4_210));
+
+            // `commitServer` filters narrow the fan-out; an empty filter list
+            // and unknown identifiers match nothing.
+            let filtered = client
+                .list_hotfiles(Some(&filters("commit-b")))
+                .await
+                .expect("filtered hotfiles");
+            let names: Vec<&str> = filtered
+                .iter()
+                .map(|hotfile| hotfile.file.as_deref().unwrap())
+                .collect();
+            assert_eq!(names, vec!["//tools/main/Build/Scripts/package_build.py"]);
+            assert!(client.list_hotfiles(Some(&[])).await.unwrap().is_empty());
+            assert!(client
+                .list_hotfiles(Some(&filters("commit-zzz")))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        /// A commit server that denies `p4 hotfiles` with a permission error
+        /// (protected installation, `super`/`admin`-only restriction) must
+        /// not fail the whole request while other servers succeed: the other
+        /// commit servers' hot files are still returned.
+        #[tokio::test]
+        async fn list_hotfiles_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "hotfiles-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*hotfiles*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... file //game/main/Source/Engine/TerrainRenderer.cpp' '... user alice' '... count 1284' ;;
+  *) echo 'User does not have admin permission for this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let hotfiles = client.list_hotfiles(None).await.expect("hotfiles");
+            let names: Vec<&str> = hotfiles
+                .iter()
+                .map(|hotfile| hotfile.file.as_deref().unwrap())
+                .collect();
+            assert_eq!(names, vec!["//game/main/Source/Engine/TerrainRenderer.cpp"]);
+        }
+
+        /// A fleet-wide permission denial (every selected commit server
+        /// refuses `p4 hotfiles`) must fail the request instead of reporting
+        /// a misleading empty hot-file list.
+        #[tokio::test]
+        async fn list_hotfiles_fails_when_every_server_denies_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "hotfiles-all-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  printf '%s\n' '... serverID commit-a'
+  ;;
+*hotfiles*)
+  echo 'User does not have admin permission for this command.' >&2
+  exit 1
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let err = client.list_hotfiles(None).await.expect_err("all-denied");
+            assert!(
+                err.to_string()
+                    .contains("denied by every selected commit server"),
+                "unexpected error: {err}"
             );
         }
 

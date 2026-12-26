@@ -10,6 +10,7 @@ import {
   formatRole,
   formatTimestamp,
   formatUptime,
+  hotFileMatchesQuery,
   groupMatchesQuery,
   licenseMatchesQuery,
   monitorMatchesQuery,
@@ -24,6 +25,7 @@ import {
 import type {
   Changelist,
   ClientWorkspace,
+  HotFile,
   License,
   MonitorProcess,
   P4Group,
@@ -425,6 +427,43 @@ describe('clientMatchesQuery', () => {
     expect(clientMatchesQuery(sparse, 'alice_game_ws')).toBe(true);
     expect(clientMatchesQuery(sparse, 'alice')).toBe(true);
     expect(clientMatchesQuery(sparse, '//game')).toBe(false);
+  });
+});
+
+describe('hotFileMatchesQuery', () => {
+  const hotFile = (overrides: Partial<HotFile> = {}): HotFile => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    file: '//game/main/Source/Engine/TerrainRenderer.cpp',
+    user: 'alice',
+    client: 'alice_game_ws',
+    count: 1_284,
+    ...overrides,
+  });
+
+  it('matches every hot file when the query is empty or blank', () => {
+    expect(hotFileMatchesQuery(hotFile(), '')).toBe(true);
+    expect(hotFileMatchesQuery(hotFile(), '   ')).toBe(true);
+  });
+
+  it('matches file path, user, and client case-insensitively', () => {
+    const entry = hotFile();
+    expect(hotFileMatchesQuery(entry, 'TERRAINRENDERER')).toBe(true);
+    expect(hotFileMatchesQuery(entry, '//GAME/MAIN')).toBe(true);
+    expect(hotFileMatchesQuery(entry, 'ALICE')).toBe(true);
+    expect(hotFileMatchesQuery(entry, 'GAME_WS')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(hotFileMatchesQuery(hotFile(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates hot files with missing optional fields', () => {
+    // Server-aggregated records omit the accessing user/client.
+    const sparse = hotFile({ user: null, client: null });
+    expect(hotFileMatchesQuery(sparse, 'terrain')).toBe(true);
+    expect(hotFileMatchesQuery(sparse, 'alice')).toBe(false);
   });
 });
 

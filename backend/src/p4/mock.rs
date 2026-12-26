@@ -7,7 +7,7 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
     validate_depot_name, validate_sizes_path, Changelist, ClientWorkspace, Depot, HealthStatus,
-    License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectEntry,
+    HotFile, License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectEntry,
     ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
     UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
@@ -1375,6 +1375,110 @@ fn mock_clients() -> Vec<ClientWorkspace> {
     ]
 }
 
+/// Realistic `p4 -ztag hotfiles` mock dataset: the most frequently accessed
+/// files on both mock commit servers, shaped like verbatim server output.
+///
+/// Most records carry the full `file` / `user` / `client` / `count` field set;
+/// server-aggregated records that report no accessing `user`/`client` (real
+/// servers omit those fields when they aggregate across users) exercise the
+/// optional-field handling end to end.
+fn mock_hotfiles() -> Vec<HotFile> {
+    vec![
+        HotFile {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            file: Some("//game/main/Source/Engine/TerrainRenderer.cpp".into()),
+            user: Some("alice".into()),
+            client: Some("alice_game_ws".into()),
+            count: Some(1_284),
+        },
+        HotFile {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            file: Some("//game/main/Content/Shared/terrain_atlas.vdb".into()),
+            // Server-aggregated record: no single accessing user/client.
+            user: None,
+            client: None,
+            count: Some(4_210),
+        },
+        HotFile {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            file: Some("//engine/main/Source/Core/PhysicsScene.cpp".into()),
+            user: Some("bob".into()),
+            client: Some("bob_engine_ws".into()),
+            count: Some(976),
+        },
+        HotFile {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            file: Some("//game/main/Config/Levels/terran_skies.ini".into()),
+            user: Some("alice".into()),
+            client: Some("alice_game_ws".into()),
+            count: Some(512),
+        },
+        HotFile {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            file: Some("//game/main/Content/Build/AssetCache.bin".into()),
+            user: Some("build-service".into()),
+            client: Some("build-service".into()),
+            count: Some(289),
+        },
+        HotFile {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            file: Some("//tools/main/Build/Scripts/package_build.py".into()),
+            user: Some("franz".into()),
+            client: Some("franz_tools_ws".into()),
+            count: Some(833),
+        },
+        HotFile {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            file: Some("//tools/main/Build/Cache/distiller_cache.bin".into()),
+            user: Some("ci-runner".into()),
+            client: Some("ci-runner".into()),
+            count: Some(388),
+        },
+        HotFile {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            file: Some("//tools/integration/Config/tools_common.ini".into()),
+            user: Some("carol".into()),
+            client: Some("carol_tools_ws".into()),
+            count: Some(421),
+        },
+        HotFile {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            file: Some("//docs/main/StyleGuide.md".into()),
+            user: Some("lena".into()),
+            client: Some("lena_spec_ws".into()),
+            count: Some(97),
+        },
+        HotFile {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            file: Some("//tools/main/License/LICENSE".into()),
+            // Server-aggregated record: no single accessing user/client.
+            user: None,
+            client: None,
+            count: None,
+        },
+    ]
+}
+
 #[async_trait]
 impl P4Client for MockP4Client {
     fn provider_name(&self) -> &'static str {
@@ -1562,13 +1666,27 @@ impl P4Client for MockP4Client {
             .collect())
     }
 
+    async fn list_hotfiles(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<HotFile>, P4Error> {
+        Ok(mock_hotfiles()
+            .into_iter()
+            .filter(|hotfile| self.matches_filter(&hotfile.commit_server, commit_servers))
+            .map(|mut hotfile| {
+                hotfile.commit_group = self.commit_group_for(&hotfile.commit_server);
+                hotfile
+            })
+            .collect())
+    }
+
     async fn list_groups(
         &self,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<P4Group>, P4Error> {
         Ok(mock_groups()
             .into_iter()
-            .filter(|group| mock_commit_server_matches(&group.commit_server, commit_servers))
+            .filter(|group| self.matches_filter(&group.commit_server, commit_servers))
             .collect())
     }
 
@@ -2179,6 +2297,74 @@ mod tests {
         assert!(client.list_clients(Some(&[])).await.unwrap().is_empty());
         assert!(client
             .list_clients(filters(Some("commit-ap-south")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// Every mock hot file is attributed to one of the two mock commit
+    /// servers, carries the full `p4 -ztag hotfiles` field set, and records
+    /// without an accessing user/client (server-aggregated rows) keep their
+    /// optional fields `None`.
+    #[tokio::test]
+    async fn mock_hotfiles_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client::default();
+        let hotfiles = client.list_hotfiles(None).await.expect("hotfiles");
+        assert_eq!(hotfiles.len(), 10);
+        for hotfile in &hotfiles {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == hotfile.commit_server),
+                "unattributed hot file {:?}",
+                hotfile.file
+            );
+            assert_eq!(hotfile.commit_group, hotfile.commit_server);
+            assert_eq!(hotfile.server_id, hotfile.commit_server);
+            assert!(hotfile.file.is_some());
+        }
+
+        // Fully populated records mirror the real `p4 -ztag hotfiles` fields.
+        let alice = hotfiles
+            .iter()
+            .find(|hotfile| {
+                hotfile.file.as_deref() == Some("//game/main/Source/Engine/TerrainRenderer.cpp")
+            })
+            .expect("TerrainRenderer.cpp");
+        assert_eq!(alice.user.as_deref(), Some("alice"));
+        assert_eq!(alice.client.as_deref(), Some("alice_game_ws"));
+        assert_eq!(alice.count, Some(1_284));
+
+        // Server-aggregated rows omit the accessing user/client without
+        // breaking the record.
+        let aggregated = hotfiles
+            .iter()
+            .find(|hotfile| {
+                hotfile.file.as_deref() == Some("//game/main/Content/Shared/terrain_atlas.vdb")
+            })
+            .expect("terrain_atlas.vdb");
+        assert_eq!(aggregated.user, None);
+        assert_eq!(aggregated.client, None);
+        assert_eq!(aggregated.count, Some(4_210));
+
+        // `commitServer` filters accept the ServerID or the p4 server name.
+        let by_name = client
+            .list_hotfiles(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("filtered hotfiles");
+        let by_id = client
+            .list_hotfiles(filters(Some("commit-eu-central")).as_deref())
+            .await
+            .expect("filtered hotfiles");
+        assert_eq!(by_name, by_id);
+        assert_eq!(by_name.len(), 5);
+        assert!(by_name
+            .iter()
+            .all(|hotfile| hotfile.commit_server == COMMIT_EU_CENTRAL));
+
+        assert!(client.list_hotfiles(Some(&[])).await.unwrap().is_empty());
+        assert!(client
+            .list_hotfiles(filters(Some("commit-ap-south")).as_deref())
             .await
             .unwrap()
             .is_empty());
