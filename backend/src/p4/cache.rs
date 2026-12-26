@@ -34,8 +34,8 @@ use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 use super::{
-    Branch, Changelist, Depot, P4Client, P4Error, P4User, SetCommitGroupResult, Stream,
-    TopologySnapshot,
+    Branch, Changelist, ClientWorkspace, Depot, P4Client, P4Error, P4User, SetCommitGroupResult,
+    Stream, TopologySnapshot,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -72,6 +72,7 @@ pub struct CacheTtls {
     pub changes: Duration,
     pub users: Duration,
     pub branches: Duration,
+    pub clients: Duration,
 }
 
 impl Default for CacheTtls {
@@ -82,12 +83,14 @@ impl Default for CacheTtls {
             streams: Duration::from_secs(30),
             changes: Duration::from_secs(10),
             // User accounts change far less frequently than changelists or
-            // streams, so they get the longest default TTL.
+            // streams, so they get the longest default TTL. Client workspaces
+            // share that cadence.
             users: Duration::from_secs(300),
             // Branch specs are created and updated by operators far less
             // often than depots or streams, so they get a long default TTL
             // (but shorter than users, which are nearly static).
             branches: Duration::from_secs(120),
+            clients: Duration::from_secs(300),
         }
     }
 }
@@ -103,6 +106,7 @@ impl CacheTtls {
             changes: env_duration("P4HUB_CACHE_TTL_CHANGES_SECS", 10),
             users: env_duration("P4HUB_CACHE_TTL_USERS_SECS", 300),
             branches: env_duration("P4HUB_CACHE_TTL_BRANCHES_SECS", 120),
+            clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
         }
     }
 }
@@ -1203,8 +1207,22 @@ impl CachedP4Client {
         .await
     }
 
+    pub async fn list_clients_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<ClientWorkspace>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached("clients", &params, self.ttls.clients, refresh, move || {
+            let servers = servers.clone();
+            async move { self.inner.list_clients(servers.as_deref()).await }
+        })
+        .await
+    }
+
     /// Invalidates every cached entry belonging to this provider (topology,
-    /// depots, streams, changes, users, and branches).
+    /// depots, streams, changes, users, branches, and clients).
     pub async fn invalidate_all(&self) {
         let prefix = format!("p4hub:{}:", self.inner.provider_name());
         self.store.invalidate_prefix(&prefix).await;
@@ -1277,6 +1295,15 @@ impl P4Client for CachedP4Client {
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<Branch>, P4Error> {
         self.list_branches_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_clients(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ClientWorkspace>, P4Error> {
+        self.list_clients_cached(commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1380,6 +1407,15 @@ mod tests {
             &self,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<Branch>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_clients(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<ClientWorkspace>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
@@ -2294,6 +2330,14 @@ mod tests {
         let (_, outcome, _) = client.list_users_cached(None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
         assert_eq!(inner.calls(), 4);
+
+        // Clients are keyed by their own endpoint name too.
+        let (_, outcome, _) = client.list_clients_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 5);
+        let (_, outcome, _) = client.list_clients_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 5);
     }
 
     #[tokio::test]
@@ -2413,5 +2457,6 @@ mod tests {
         assert_eq!(ttls.streams, Duration::from_secs(30));
         assert_eq!(ttls.changes, Duration::from_secs(10));
         assert_eq!(ttls.users, Duration::from_secs(300));
+        assert_eq!(ttls.clients, Duration::from_secs(300));
     }
 }

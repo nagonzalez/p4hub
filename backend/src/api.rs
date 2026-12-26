@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
-    normalize_commit_server_filters, Branch, Changelist, Depot, P4Client, P4Error, P4User,
-    SetCommitGroupResult, Stream, TopologySnapshot,
+    normalize_commit_server_filters, Branch, Changelist, ClientWorkspace, Depot, P4Client, P4Error,
+    P4User, SetCommitGroupResult, Stream, TopologySnapshot,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -71,6 +71,7 @@ pub struct CacheTtlResponse {
     pub changes_secs: u64,
     pub users_secs: u64,
     pub branches_secs: u64,
+    pub clients_secs: u64,
 }
 
 #[derive(Serialize)]
@@ -94,6 +95,7 @@ fn cache_status(client: &CachedP4Client) -> CacheStatusResponse {
             changes_secs: ttls.changes.as_secs(),
             users_secs: ttls.users.as_secs(),
             branches_secs: ttls.branches.as_secs(),
+            clients_secs: ttls.clients.as_secs(),
         },
     }
 }
@@ -299,6 +301,36 @@ pub async fn branches(
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })?;
     Ok((cache_headers(outcome, backend), Json(branches)))
+}
+
+/// Lists Perforce client workspaces across every configured commit server.
+///
+/// Strictly read-only (`p4 -ztag clients`): never invokes interactive or
+/// mutating flags. Supports the shared `?commitServer=` / `?commitGroup=`
+/// filters and `?refresh=true` cache bypass like every other cached GET
+/// endpoint. A commit server that denies `p4 clients` with a permission
+/// error (insufficient permissions, e.g. a `super`/`admin`-only installation)
+/// is skipped by the provider while other commit servers succeed; genuine
+/// failures (unreachable server, auth error) propagate as 502 instead of
+/// being masked as an empty list.
+pub async fn clients(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<ClientWorkspace>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (clients, outcome, backend) = state
+        .p4
+        .list_clients_cached(commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(clients)))
 }
 
 #[derive(Debug, Deserialize)]

@@ -1,4 +1,11 @@
-import type { Branch, Changelist, P4User, ServerRole, Stream } from './types';
+import type {
+  Branch,
+  Changelist,
+  ClientWorkspace,
+  P4User,
+  ServerRole,
+  Stream,
+} from './types';
 
 export function formatUptime(seconds: number): string {
   if (seconds <= 0) return '0m';
@@ -73,6 +80,21 @@ export function branchMatchesQuery(branch: Branch, query: string): boolean {
     branch.branch.toLowerCase().includes(needle) ||
     branch.owner.toLowerCase().includes(needle) ||
     branch.description.toLowerCase().includes(needle)
+  );
+}
+
+/** Case-insensitive client workspace search across name, owner, host, root, stream, and description. */
+export function clientMatchesQuery(client: ClientWorkspace, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    client.client.toLowerCase().includes(needle) ||
+    client.owner.toLowerCase().includes(needle) ||
+    (client.host?.toLowerCase().includes(needle) ?? false) ||
+    (client.root?.toLowerCase().includes(needle) ?? false) ||
+    (client.stream?.toLowerCase().includes(needle) ?? false) ||
+    client.description.toLowerCase().includes(needle)
   );
 }
 
