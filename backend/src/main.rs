@@ -33,6 +33,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/users", get(api::users))
         .route("/api/v1/clients", get(api::clients))
         .route("/api/v1/groups", get(api::groups))
+        .route("/api/v1/properties", get(api::properties))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -153,6 +154,7 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["usersSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["clientsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["groupsSecs"], 300);
+        assert_eq!(json["cache"]["ttls"]["propertiesSecs"], 300);
     }
 
     #[tokio::test]
@@ -229,6 +231,23 @@ mod tests {
         assert_eq!(res.headers()["x-cache"], "BYPASS");
         // Filtered and unfiltered group queries are distinct cache keys.
         let res = get(app.clone(), "/api/v1/groups?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+
+        // Properties carry the same cache semantics, including
+        // ?refresh=true (the read-only `p4 property -l` surface).
+        let res = get(app.clone(), "/api/v1/properties").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/properties").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/properties?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        // Filtered and unfiltered property queries are distinct cache keys.
+        let res = get(
+            app.clone(),
+            "/api/v1/properties?commitServer=commit-us-west",
+        )
+        .await;
         assert_eq!(res.headers()["x-cache"], "MISS");
     }
 
@@ -427,6 +446,14 @@ mod tests {
         assert!(groups
             .iter()
             .all(|group| group["commitGroup"] == "commit-us-west"));
+
+        // The properties endpoint filters identically.
+        let properties = get_json("/api/v1/properties?commitGroup=p4-commit-01").await;
+        let properties = properties.as_array().unwrap();
+        assert!(!properties.is_empty());
+        assert!(properties
+            .iter()
+            .all(|property| property["commitGroup"] == "commit-us-west"));
     }
 
     #[tokio::test]
@@ -443,7 +470,7 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 10);
 
         let call_req = Request::builder()
             .method("POST")
@@ -1089,6 +1116,9 @@ mod tests {
             ("p4_list_groups", json!({ "commitServer": 123 })),
             ("p4_list_groups", json!({ "commitGroup": ["commit-a"] })),
             ("p4_list_groups", json!({ "commitServer": null })),
+            ("p4_list_properties", json!({ "commitServer": 123 })),
+            ("p4_list_properties", json!({ "commitGroup": ["commit-a"] })),
+            ("p4_list_properties", json!({ "commitServer": null })),
         ] {
             let req = Request::builder()
                 .method("POST")
@@ -1191,6 +1221,7 @@ mod tests {
             "p4_list_users",
             "p4_list_clients",
             "p4_list_groups",
+            "p4_list_properties",
         ] {
             let tool = tools
                 .iter()
@@ -1761,6 +1792,157 @@ mod tests {
             .map(|group| group["group"].as_str().unwrap())
             .collect();
         assert_eq!(names, vec!["gamedevs", "release-managers", "ci-runners"]);
+
+        let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
+        let text = unknown["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    /// `GET /api/v1/properties` exposes every mock property with the
+    /// complete `p4 -ztag property -l` field set and commit server
+    /// attribution.
+    #[tokio::test]
+    async fn properties_endpoint_returns_mock_properties_with_full_field_set() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/properties")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let properties = json.as_array().unwrap();
+        // The mock dataset has 3 properties per commit server.
+        assert_eq!(properties.len(), 6);
+
+        let ldap_server = properties
+            .iter()
+            .find(|property| {
+                property["name"] == "p4.ldap.server" && property["commitServer"] == "commit-us-west"
+            })
+            .expect("p4.ldap.server on commit-us-west");
+        assert_eq!(ldap_server["value"], "ldaps://ldap-us-west.example.com:636");
+        assert_eq!(ldap_server["sequence"], 7);
+        assert_eq!(ldap_server["time"], 1_735_689_600);
+        assert_eq!(ldap_server["modified"], 1_740_000_000);
+        assert_eq!(ldap_server["modifiedBy"], "super");
+        assert!(ldap_server["scope"].is_null());
+        assert!(ldap_server["scopeName"].is_null());
+        assert_eq!(ldap_server["commitServer"], "commit-us-west");
+        assert_eq!(ldap_server["commitGroup"], "commit-us-west");
+        assert_eq!(ldap_server["serverId"], "commit-us-west");
+
+        // Scoped properties carry `scope`/`scopeName` without breaking the
+        // record.
+        let scoped = properties
+            .iter()
+            .find(|property| property["scopeName"] == "build-service")
+            .expect("scoped property");
+        assert_eq!(scoped["name"], "p4.ldap.server");
+        assert_eq!(scoped["scope"], "service");
+        assert_eq!(scoped["commitServer"], "commit-eu-central");
+
+        // Properties without modification tags serialize them as null.
+        let trusted = properties
+            .iter()
+            .find(|property| property["name"] == "p4.trusted")
+            .expect("p4.trusted");
+        assert!(trusted["time"].is_null());
+        assert!(trusted["modified"].is_null());
+        assert!(trusted["modifiedBy"].is_null());
+    }
+
+    /// `?commitServer=` / `?commitGroup=` narrow the property list to the
+    /// requested commit servers; unknown identifiers match nothing.
+    #[tokio::test]
+    async fn properties_endpoint_supports_commit_server_filter() {
+        async fn get_json(uri: &str) -> Value {
+            let res = test_app()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        // Either spelling of the commit server identifier is accepted.
+        let by_id = get_json("/api/v1/properties?commitServer=commit-eu-central").await;
+        let by_name = get_json("/api/v1/properties?commitServer=p4-commit-02").await;
+        assert_eq!(by_id, by_name);
+        let names: Vec<&str> = by_id
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|property| property["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), 3);
+
+        // Comma-separated filters aggregate both commit servers.
+        let combined =
+            get_json("/api/v1/properties?commitServer=commit-us-west,commit-eu-central").await;
+        assert_eq!(combined.as_array().unwrap().len(), 6);
+
+        let unknown = get_json("/api/v1/properties?commitServer=commit-nowhere").await;
+        assert_eq!(unknown.as_array().unwrap().len(), 0);
+    }
+
+    /// The `p4_list_properties` MCP tool returns the full property field set
+    /// and honors the shared `commitServer` / `commitGroup` filters.
+    #[tokio::test]
+    async fn mcp_p4_list_properties_tool_works() {
+        async fn call(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_list_properties", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let all = call(json!({})).await;
+        assert!(all["error"].is_null(), "{all:?}");
+        let text = all["result"]["content"][0]["text"].as_str().unwrap();
+        let properties: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(properties.as_array().unwrap().len(), 6);
+        assert!(text.contains("p4.ldap.server"));
+        assert!(text.contains("p4.ldap.configuration"));
+
+        let filtered = call(json!({ "commitServer": "commit-eu-central" })).await;
+        assert!(filtered["error"].is_null(), "{filtered:?}");
+        let text = filtered["result"]["content"][0]["text"].as_str().unwrap();
+        let properties: Value = serde_json::from_str(text).unwrap();
+        let names: Vec<&str> = properties
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|property| property["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), 3);
+        assert!(names.contains(&"p4.ldap.configuration"));
 
         let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
         let text = unknown["result"]["content"][0]["text"].as_str().unwrap();

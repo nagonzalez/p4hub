@@ -254,3 +254,28 @@ export interface P4Group {
   user: string | null;
 }
 
+export interface P4Property {
+  /** Identifier of the commit server that reported this property (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this property's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server that reported this property. */
+  serverId: string;
+  /** Property name reported by `p4 -ztag property -l`. */
+  name: string;
+  /** Property value reported by `p4 -ztag property -l` (multiline-safe). */
+  value: string;
+  /** Property sequence number; `null` when not reported. */
+  sequence: number | null;
+  /** Epoch seconds when the property was first set; `null` when not reported. */
+  time: number | null;
+  /** Epoch seconds when the property was last modified; `null` when not reported. */
+  modified: number | null;
+  /** User who last modified the property; `null` when not reported. */
+  modifiedBy: string | null;
+  /** Scope of a scoped property (e.g. `service`, `form`, `user`, `group`); `null` for global properties. */
+  scope: string | null;
+  /** Name of the scope target for scoped properties; `null` for global properties. */
+  scopeName: string | null;
+}
+
