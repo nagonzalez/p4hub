@@ -288,6 +288,19 @@ Because the review gates auto-merge, when `FACTORY_REVIEW_ENABLED` is true the o
 | `FACTORY_REVIEW_ENABLED` | `"true"` | Set `"false"`/`"0"` to bypass the review loop and merge immediately. |
 | `FACTORY_REVIEW_MODEL` | `"gemini-4-neon-medium"` | Antigravity model used for the isolated reviewer (Gemini pool preferred). |
 | `FACTORY_CLAUDE_REVIEW_MODEL` | `"claude-opus-5-5-medium"` | Claude fallback reviewer used when the Gemini quota pool is exhausted or in cooldown. |
+| `FACTORY_BASALT_REVIEW_ENABLED` | `"true"` | Fall back to local Basalt (`BASALT_REVIEW_MODEL`) for PR reviews when both cloud quota pools are depleted. |
+| `BASALT_REVIEW_MODEL` | `"deepseek-review"` | Basalt OpenAI-compatible `"model"` ID used for local PR reviews (workers always pass `BASALT_MODEL`, default `"qwen4"`). |
+
+### Local Basalt Fallback Reviewer & Single-Model GPU Batching
+
+When both Gemini and Claude cloud quota pools are below their safety floor (or in cooldown), the factory falls back to **local Basalt (`deepseek-review`)** via direct OpenAI-compatible HTTP `POST ${BASALT_OPENAI_BASE_URL}/chat/completions` with `"model": "deepseek-review"`.
+
+Because Basalt keeps **one model loaded on the GPU at a time**, local fallback reviews use **single-model GPU batching** to avoid model thrashing:
+1. **Drain `qwen4` first:** while any `qwen4` work is running or queued (`ready` issues, CI fixes, `DIRTY` conflict resolution, or deferred `REQUEST_CHANGES` fixes), Basalt stays on `qwen4` and defers local reviews.
+2. **Switch to `deepseek-review`:** once the `qwen4` queue is empty and all `qwen4` workers are idle, Basalt switches to `deepseek-review` and reviews **all** pending CI-green PRs in one batch (recording `REQUEST_CHANGES` findings as deferred fixes instead of spawning `qwen4` mid-batch, and holding new `qwen4` ticks while `basalt-review` locks are active).
+3. **Switch back to `qwen4`:** once all pending reviews finish, `qwen4` drains all accumulated `REQUEST_CHANGES` fixes (and any new issues) together in the next batch.
+
+When cloud quota *is* available, cloud reviews do not touch Basalt's GPU and continue running in parallel with `qwen4` workers.
 | `FACTORY_MAX_REVIEW_ROUNDS` | `"2"` | Max REQUEST_CHANGES fix rounds before escalating to `needs-human`. |
 | `FACTORY_REVIEW_CONCURRENCY` | `"3"` | Max open PRs under review concurrently across all overlapping ticks (each guarded by its own `review`-tagged `pr-<N>.lock`; per-tick dispatch is capped by the live count). |
 | `FACTORY_REVIEW_STATE_FILE` | `"/tmp/p4hub-pr-reviews.json"` | Per-PR round counters and approved/reviewed head SHAs. |
