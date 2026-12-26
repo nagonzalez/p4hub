@@ -201,6 +201,31 @@ failed (a healthy server reporting zero steps returns an empty list).
 Non-string `commitServer` or `commitGroup` arguments are rejected with JSON-RPC
 error `-32602` (invalid params).
 
+### `p4_list_journals`
+
+List checkpoint/journal history (strictly read-only `p4 -ztag journals`)
+across every configured commit server with commit server attribution, journal
+file name, checkpoint number, raw state, and the optional unix epoch `time`
+tag plus the optional `firstChange`/`lastChange` changelist range. The command
+only reports journal entries; it never creates, rotates, or mutates journals.
+Each server's entries keep the server's reported history order across commit
+servers. `p4 journals` requires `super`/`admin` access: commit servers that
+refuse it are skipped individually so the other servers' results survive; the
+tool only fails when every configured commit server failed (a healthy server
+reporting zero journals returns an empty list).
+
+- **Input schema:**
+
+  | Argument | Type | Required | Description |
+  | --- | --- | --- | --- |
+  | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit journals to those commit servers. |
+  | `commitGroup` | string | no | Optional commit group identifier(s) (comma-separated for several) matching an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+
+- **Output:** JSON array of journal entries, each with `commitServer`, `commitGroup` (commit root `ServerID`), `serverId` (the reporting commit server's `ServerID`), `journal` (journal file name; not unique across commit servers), `checkpoint` (checkpoint number; `null` when not reported), `state` (raw state as reported by p4: `current`, `pending`, `partial`, ...; `null` when not reported), `time` (unix epoch seconds when the journal was written/rotated; `null` when not reported), `firstChange` (first changelist covered by the journal; `null` when no range is reported), and `lastChange` (last changelist covered by the journal; `null` when no range is reported).
+
+Non-string `commitServer` or `commitGroup` arguments are rejected with JSON-RPC
+error `-32602` (invalid params).
+
 ### `p4_get_license`
 
 Read Perforce license details across every configured commit server as one

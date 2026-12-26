@@ -509,6 +509,52 @@ pub struct UpgradeStep {
     pub finished: Option<i64>,
 }
 
+/// One journal/checkpoint history entry as reported by the strictly
+/// read-only `p4 -ztag journals` command.
+///
+/// The fields mirror the real Helix Core `p4 journals` ztag schema: `journal`
+/// (the journal file name), `checkpoint` (the checkpoint number the journal
+/// starts at), `state` (`current`, `pending`, `partial`, ...), `time` (unix
+/// epoch seconds), and the `firstChange`/`lastChange` changelist range the
+/// journal covers. Servers omit some tags for some entries (e.g. a journal
+/// without a recorded range), so those stay optional. Records without a
+/// `journal` name are skipped.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalEntry {
+    /// Identifier of the commit server reporting this journal entry
+    /// (`ServerID`).
+    ///
+    /// p4hub is multi-commit-server first: every Perforce entity carries the
+    /// originating commit server so list views can show and filter by it.
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this journal entry's commit
+    /// server belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server reporting this journal entry.
+    pub server_id: String,
+    /// Journal file name reported by `p4 -ztag journals` (`journal`). Journal
+    /// names are unique per commit server, so consumers must not key rows by
+    /// journal name alone across servers.
+    pub journal: String,
+    /// Checkpoint number reported by p4 (`checkpoint`); optional when the
+    /// server does not report one for the entry.
+    pub checkpoint: Option<u64>,
+    /// Raw state as reported by p4 (`state`): `current`, `pending`,
+    /// `partial`, ... Keep the raw value; UI layers map known states to
+    /// labels/badges.
+    pub state: Option<String>,
+    /// Unix epoch seconds when the journal was written/rotated (`time`);
+    /// optional when the server omits it.
+    pub time: Option<i64>,
+    /// First changelist covered by the journal (`firstChange`); optional when
+    /// the server does not report a range.
+    pub first_change: Option<u64>,
+    /// Last changelist covered by the journal (`lastChange`); optional when
+    /// the server does not report a range.
+    pub last_change: Option<u64>,
+}
+
 /// A Perforce user as reported by `p4 -ztag users`, tagged with the commit
 /// server that reported it.
 ///
@@ -1028,6 +1074,16 @@ pub trait P4Client: Send + Sync {
         &self,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<MonitorProcess>, P4Error>;
+    /// Lists checkpoint/journal history (`p4 -ztag journals`, strictly
+    /// read-only) across every configured commit server, each entry attributed
+    /// to the commit server that reported it.
+    ///
+    /// `commit_servers` optionally limits the fan-out to the given commit
+    /// server identifiers; `None` queries every configured server.
+    async fn list_journals(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<JournalEntry>, P4Error>;
     /// Lists Perforce server upgrade steps (`p4 -ztag upgrades`, strictly
     /// read-only) across every configured commit server, each attributed to
     /// the commit server that reported it.

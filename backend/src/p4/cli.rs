@@ -5,9 +5,9 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
     validate_commit_group_label, validate_depot_name, validate_sizes_path, Changelist,
-    ClientWorkspace, Depot, HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult,
-    Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
+    ClientWorkspace, Depot, HealthStatus, JournalEntry, License, MonitorProcess, P4Client, P4Error,
+    P4Group, P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole,
+    SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -1335,6 +1335,35 @@ pub fn upgrade_from_record(record: &HashMap<String, String>) -> Option<UpgradeSt
     })
 }
 
+/// Maps one `p4 -ztag journals` record onto a typed [`JournalEntry`],
+/// preserving every field reported by real `p4 -ztag journals` output:
+/// `journal` (the journal file name), `checkpoint`, `state`, `time` (unix
+/// epoch seconds), and the `firstChange`/`lastChange` changelist range.
+///
+/// Servers omit some tags for some entries (e.g. a journal without a
+/// recorded range), so those stay optional. Records without a `journal` name
+/// are skipped. [`JournalEntry::commit_server`] is stamped by the
+/// multi-commit fan-out in [`P4Client::list_journals`](super::P4Client::list_journals).
+pub fn journal_from_record(record: &HashMap<String, String>) -> Option<JournalEntry> {
+    // Real `p4 -ztag journals` emits the journal file name under the
+    // `journal` key; the remaining spellings are tolerated for robustness.
+    let journal = ztag_field(record, &["journal", "Journal", "name", "Name"])?.to_string();
+    Some(JournalEntry {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        journal,
+        checkpoint: ztag_field(record, &["checkpoint", "Checkpoint"])
+            .and_then(|value| value.parse::<u64>().ok()),
+        state: ztag_field(record, &["state", "State"]).map(str::to_string),
+        time: ztag_field(record, &["time", "Time"]).and_then(|value| value.parse::<i64>().ok()),
+        first_change: ztag_field(record, &["firstChange", "FirstChange", "first", "First"])
+            .and_then(|value| value.parse::<u64>().ok()),
+        last_change: ztag_field(record, &["lastChange", "LastChange", "last", "Last"])
+            .and_then(|value| value.parse::<u64>().ok()),
+    })
+}
+
 /// Maps one `p4 -ztag users` record onto a typed [`P4User`], preserving
 /// every field reported by real `p4 -ztag users` output.
 ///
@@ -2038,6 +2067,95 @@ impl P4Client for CliP4Client {
         Ok(monitors)
     }
 
+    /// Runs `p4 -ztag journals` concurrently across every configured commit
+    /// server (Parallelize-First) and merges the results, tagging each entry
+    /// with the `ServerID` and commit group of the connection it came from.
+    ///
+    /// A server that connects successfully but denies `p4 journals` (protected
+    /// installations, `super`/`admin`-only restrictions) is logged and skipped
+    /// so it never breaks the other servers' results. Only when **every**
+    /// configured commit server failed does the first failure propagate — a
+    /// healthy server reporting zero journals is a valid empty result.
+    /// Strictly read-only: the query is plain `p4 -ztag journals` and never
+    /// invokes interactive or mutating flags.
+    async fn list_journals(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<JournalEntry>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected = Self::selected_targets(&targets, commit_servers);
+
+        // Parallelize-First: fan the read-only journals query out to every
+        // selected commit server concurrently instead of awaiting each server
+        // sequentially. Completion order is arbitrary, so results are
+        // re-ordered by target index to keep merged output deterministic.
+        let mut probes = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            let port = target.port.clone();
+            let id = target.id.clone();
+            let commit_group = target.commit_group.clone();
+            probes.spawn(async move {
+                // Strictly read-only: `p4 journals` only lists journal /
+                // checkpoint history; it never mutates journal state.
+                let result = client.run_ztag(port.as_deref(), &["journals"]).await;
+                (index, id, commit_group, result)
+            });
+        }
+        let mut ordered: Vec<(
+            usize,
+            String,
+            String,
+            Result<Vec<HashMap<String, String>>, P4Error>,
+        )> = Vec::with_capacity(probes.len());
+        while let Some(probed) = probes.join_next().await {
+            ordered.push(probed.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 journals probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _, _, _)| *index);
+
+        let mut journals = Vec::new();
+        let mut first_error: Option<P4Error> = None;
+        let mut succeeded = 0;
+        let mut failed = 0;
+        for (_, id, commit_group, result) in ordered {
+            match result {
+                Ok(records) => {
+                    succeeded += 1;
+                    for record in &records {
+                        let Some(mut entry) = journal_from_record(record) else {
+                            continue;
+                        };
+                        entry.commit_server.clone_from(&id);
+                        entry.commit_group.clone_from(&commit_group);
+                        entry.server_id.clone_from(&id);
+                        journals.push(entry);
+                    }
+                }
+                Err(err) => {
+                    failed += 1;
+                    tracing::warn!(
+                        commit_server = %id,
+                        %err,
+                        "p4 -ztag journals failed; skipping commit server"
+                    );
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        if succeeded == 0 && failed > 0 {
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+        }
+
+        // Journal order is meaningful (each server reports its history
+        // oldest-first), so the merged list keeps the per-server order with
+        // commit servers concatenated in configured order.
+        Ok(journals)
+    }
+
     /// Runs `p4 -ztag upgrades` concurrently across every configured commit
     /// server (Parallelize-First) and merges the results in each server's
     /// reported upgrade order, tagging every step with the `ServerID` and
@@ -2483,12 +2601,12 @@ mod tests {
     use super::{
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
         depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
-        license_from_record, merge_licenses, monitor_from_record, node_from_info,
-        parse_protect_entry, parse_ztag, path_size_from_record, protect_table_from_record,
-        resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
-        server_role_from_services, server_role_from_type, stream_from_record, trigger_from_entry,
-        triggers_from_record, upgrade_from_record, user_from_record, CommitServerTarget,
-        HealthStatus, ServerRole,
+        journal_from_record, license_from_record, merge_licenses, monitor_from_record,
+        node_from_info, parse_protect_entry, parse_ztag, path_size_from_record,
+        protect_table_from_record, resolve_commit_group_target, server_node_from_record,
+        server_role_from_service_token, server_role_from_services, server_role_from_type,
+        stream_from_record, trigger_from_entry, triggers_from_record, upgrade_from_record,
+        user_from_record, CommitServerTarget, HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -3432,6 +3550,86 @@ Reviewed-by: QA. Fixes #4812.
         assert_eq!(sync.id, 22107);
         assert_eq!(sync.prog, "p4");
         assert_eq!(sync.args, None);
+    }
+
+    /// Realistic `p4 -ztag journals` fixture shaped like verbatim Helix Core
+    /// server output: a fully populated current journal, a partial journal
+    /// that omits the change range, and a rotated entry that only reports
+    /// `journal` plus `state`.
+    const JOURNALS_FIXTURE: &str = "\
+... journal journal-journal-00000000000000000001-00000000000000000045
+... checkpoint 1
+... state current
+... time 1740086400
+... firstChange 1
+... lastChange 48231
+
+... journal journal-journal-00000000000000000046-00000000000000000048
+... checkpoint 2
+... state pending
+... time 1740172800
+
+... journal journal-journal-00000000000000000000-00000000000000000000
+... state partial
+";
+
+    #[test]
+    fn parse_ztag_journals_fixture_keeps_full_field_set() {
+        let records = parse_ztag(JOURNALS_FIXTURE);
+        assert_eq!(
+            records.len(),
+            3,
+            "blank lines must not split journal records"
+        );
+
+        // Fully populated record: every real tag maps through.
+        let current = journal_from_record(&records[0]).expect("current journal");
+        assert_eq!(
+            current.journal,
+            "journal-journal-00000000000000000001-00000000000000000045"
+        );
+        assert_eq!(current.checkpoint, Some(1));
+        assert_eq!(current.state.as_deref(), Some("current"));
+        assert_eq!(current.time, Some(1_740_086_400));
+        assert_eq!(current.first_change, Some(1));
+        assert_eq!(current.last_change, Some(48_231));
+
+        // A pending journal keeps `checkpoint`/`time` but omits the range.
+        let pending = journal_from_record(&records[1]).expect("pending journal");
+        assert_eq!(pending.checkpoint, Some(2));
+        assert_eq!(pending.state.as_deref(), Some("pending"));
+        assert_eq!(pending.first_change, None);
+        assert_eq!(pending.last_change, None);
+
+        // A rotated entry that only reports `journal` plus `state` keeps every
+        // other field optional.
+        let partial = journal_from_record(&records[2]).expect("partial journal");
+        assert_eq!(
+            partial.journal,
+            "journal-journal-00000000000000000000-00000000000000000000"
+        );
+        assert_eq!(partial.state.as_deref(), Some("partial"));
+        assert_eq!(partial.checkpoint, None);
+        assert_eq!(partial.time, None);
+    }
+
+    #[test]
+    fn journal_from_record_maps_missing_optional_fields_and_skips_records_without_name() {
+        // A minimal record keeps checkpoint/time/range optional; a non-numeric
+        // timestamp stays `None` instead of failing the record.
+        let record = HashMap::from([
+            ("journal".to_string(), "journal-a".to_string()),
+            ("checkpoint".to_string(), "not-a-number".to_string()),
+            ("time".to_string(), "not-a-number".to_string()),
+        ]);
+        let entry = journal_from_record(&record).expect("minimal journal");
+        assert_eq!(entry.journal, "journal-a");
+        assert_eq!(entry.checkpoint, None);
+        assert_eq!(entry.time, None);
+
+        // Records without a `journal` name are skipped.
+        let nameless = HashMap::from([("state".to_string(), "current".to_string())]);
+        assert!(journal_from_record(&nameless).is_none());
     }
 
     /// Realistic `p4 -ztag upgrades` fixture shaped like verbatim Helix Core
@@ -6429,6 +6627,144 @@ esac"#,
             let client = multi_commit_client(binary);
             assert!(matches!(
                 client.list_upgrades(None).await,
+                Err(P4Error::CommandFailed(_))
+            ));
+        }
+
+        /// `p4 journals` fans out strictly read-only across every configured
+        /// commit server concurrently, preserves each server's reported
+        /// journal history order, and stamps `commitServer`/`commitGroup`/
+        /// `serverId` attribution on every entry.
+        #[tokio::test]
+        async fn list_journals_fans_out_read_only_and_preserves_server_order() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let args_file = std::env::temp_dir().join("p4hub-fake-p4-journals-args.txt");
+            let _ = std::fs::remove_file(&args_file);
+            // Quoted so temp paths with spaces cannot break the shell command.
+            let args_path = args_file.to_string_lossy();
+            let binary = write_fake_p4(
+                "journals-fan-out",
+                &format!(
+                    r#"printf '%s\n' "$*" >> '{args_path}'
+case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*journals*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... journal journal-a-0001-0045' \
+    '... checkpoint 1' \
+    '... state current' \
+    '... time 1740086400' \
+    '... firstChange 1' \
+    '... lastChange 48231' ;;
+  *) printf '%s\n' \
+    '... journal journal-b-0001' \
+    '... state partial' ;;
+  esac ;;
+esac"#,
+                ),
+            );
+            let client = multi_commit_client(binary);
+
+            let journals = client.list_journals(None).await.expect("journals");
+            let attributed: Vec<(&str, &str)> = journals
+                .iter()
+                .map(|entry| (entry.commit_server.as_str(), entry.journal.as_str()))
+                .collect();
+            // Per-server journal order is preserved and commit servers are
+            // concatenated in configured order (commit-a's entries first).
+            assert_eq!(
+                attributed,
+                vec![
+                    ("commit-a", "journal-a-0001-0045"),
+                    ("commit-b", "journal-b-0001"),
+                ]
+            );
+            for entry in &journals {
+                assert_eq!(entry.commit_group, entry.commit_server);
+                assert_eq!(entry.server_id, entry.commit_server);
+            }
+            // The fully populated entry maps every tag; entries the server
+            // reports sparsely keep the remaining fields `None`.
+            assert_eq!(journals[0].state.as_deref(), Some("current"));
+            assert_eq!(journals[0].checkpoint, Some(1));
+            assert_eq!(journals[0].time, Some(1_740_086_400));
+            assert_eq!(journals[0].first_change, Some(1));
+            assert_eq!(journals[0].last_change, Some(48_231));
+            assert_eq!(journals[1].state.as_deref(), Some("partial"));
+            assert_eq!(journals[1].checkpoint, None);
+            assert_eq!(journals[1].time, None);
+
+            // The query is strictly read-only and identical on every server.
+            let args = std::fs::read_to_string(&args_file).expect("read captured args");
+            let journal_calls: Vec<&str> = args
+                .lines()
+                .filter(|line| line.contains("journals"))
+                .collect();
+            assert_eq!(journal_calls.len(), 2, "captured args: {args}");
+            for call in &journal_calls {
+                assert!(
+                    call.ends_with("-ztag journals"),
+                    "journals call must be read-only: {call}"
+                );
+            }
+
+            // `commitServer` filters narrow the fan-out like every other list.
+            let filtered = client
+                .list_journals(Some(&filters(" commit-b ")))
+                .await
+                .expect("filtered journals");
+            assert_eq!(filtered.len(), 1);
+            assert!(filtered
+                .iter()
+                .all(|entry| entry.commit_server == "commit-b"));
+
+            let _ = std::fs::remove_file(&args_file);
+        }
+
+        /// A commit server that refuses `p4 journals` (`super`/`admin` access
+        /// is required) is skipped with a warning so the other commit
+        /// servers' results survive; only when every server refuses does the
+        /// failure propagate.
+        #[tokio::test]
+        async fn list_journals_tolerates_permission_denied_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "journals-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*journals*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... journal journal-a-0001' \
+    '... state current' ;;
+  *)
+    echo 'User not authorized to run "p4 journals".' >&2
+    exit 1 ;;
+  esac ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            // The refused commit server is skipped; commit-a's entries still
+            // come back cleanly.
+            let journals = client.list_journals(None).await.expect("journals");
+            assert_eq!(journals.len(), 1);
+            assert_eq!(journals[0].commit_server, "commit-a");
+            assert_eq!(journals[0].journal, "journal-a-0001");
+
+            // A filter selecting only the refusing server has nothing to
+            // return: the single failure propagates instead of an empty 200.
+            assert!(matches!(
+                client.list_journals(Some(&filters("commit-b"))).await,
                 Err(P4Error::CommandFailed(_))
             ));
         }

@@ -34,9 +34,9 @@ use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 use super::{
-    Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep,
+    Changelist, ClientWorkspace, Depot, JournalEntry, License, MonitorProcess, P4Client, P4Error,
+    P4Group, P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot,
+    Trigger, UpgradeStep,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -76,6 +76,7 @@ pub struct CacheTtls {
     pub clients: Duration,
     pub groups: Duration,
     pub upgrades: Duration,
+    pub journals: Duration,
 }
 
 impl Default for CacheTtls {
@@ -95,6 +96,9 @@ impl Default for CacheTtls {
             // Server upgrade steps change only around server upgrades, so
             // they are slow-moving data like users/clients/groups.
             upgrades: Duration::from_secs(300),
+            // Journal/checkpoint history is append-only and changes only
+            // around checkpoints, so it is slow-moving data too.
+            journals: Duration::from_secs(300),
         }
     }
 }
@@ -113,6 +117,7 @@ impl CacheTtls {
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
             groups: env_duration("P4HUB_CACHE_TTL_GROUPS_SECS", 300),
             upgrades: env_duration("P4HUB_CACHE_TTL_UPGRADES_SECS", 300),
+            journals: env_duration("P4HUB_CACHE_TTL_JOURNALS_SECS", 300),
         }
     }
 }
@@ -1241,6 +1246,30 @@ impl CachedP4Client {
         .await
     }
 
+    /// Cached `p4 -ztag journals` fan-out across every configured commit
+    /// server. Journal/checkpoint history is append-only and changes only
+    /// around checkpoints, so this is slow-moving data keyed by the optional
+    /// commit server filter.
+    pub async fn list_journals_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<JournalEntry>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached(
+            "journals",
+            &params,
+            self.ttls.journals,
+            refresh,
+            move || {
+                let servers = servers.clone();
+                async move { self.inner.list_journals(servers.as_deref()).await }
+            },
+        )
+        .await
+    }
+
     /// Cached `p4 -ztag upgrades` fan-out across every configured commit
     /// server. Upgrade steps change only around server upgrades, so this is
     /// slow-moving data keyed by the optional commit server filter.
@@ -1408,6 +1437,15 @@ impl P4Client for CachedP4Client {
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<UpgradeStep>, P4Error> {
         self.list_upgrades_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_journals(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<JournalEntry>, P4Error> {
+        self.list_journals_cached(commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1579,6 +1617,14 @@ mod tests {
             &self,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<UpgradeStep>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![])
+        }
+
+        async fn list_journals(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<JournalEntry>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(vec![])
         }
@@ -2511,6 +2557,31 @@ mod tests {
         let (_, outcome, _) = client.list_upgrades_cached(None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
         assert_eq!(inner.calls(), 8);
+
+        // Journal history is keyed by its own endpoint name too: the first
+        // load misses, an identical filter set hits, and a different
+        // `commitServer` filter is a different cache key.
+        let (_, outcome, _) = client.list_journals_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 9);
+        let (_, outcome, _) = client.list_journals_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 9);
+        let (_, outcome, _) = client
+            .list_journals_cached(Some(&filtered), false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 10);
+
+        // `?refresh=true` bypasses the cached journals read (BYPASS) while
+        // still refreshing the entry for subsequent normal loads.
+        let (_, outcome, _) = client.list_journals_cached(None, true).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Bypass);
+        assert_eq!(inner.calls(), 11);
+        let (_, outcome, _) = client.list_journals_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 11);
     }
 
     #[tokio::test]
@@ -2633,5 +2704,7 @@ mod tests {
         assert_eq!(ttls.users, Duration::from_secs(300));
         assert_eq!(ttls.clients, Duration::from_secs(300));
         assert_eq!(ttls.groups, Duration::from_secs(300));
+        assert_eq!(ttls.upgrades, Duration::from_secs(300));
+        assert_eq!(ttls.journals, Duration::from_secs(300));
     }
 }

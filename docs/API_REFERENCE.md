@@ -738,6 +738,86 @@ curl "http://localhost:8080/api/v1/upgrades?refresh=true"
 
 ---
 
+## `GET /api/v1/journals`
+
+Lists checkpoint/journal history (backed by the strictly read-only
+`p4 -ztag journals`) across every configured commit server. The command only
+reports journal entries; it never creates, rotates, or mutates journals. Each
+entry is attributed to the commit server that reported it, and each server's
+entries keep the server's reported history order (commit servers are
+concatenated in configured order).
+
+`p4 journals` requires `super`/`admin` access. Commit servers that refuse the
+command are logged and skipped individually, so one restricted server never
+hides the results of the others. The endpoint only fails with `502` when
+**every** configured commit server failed — a healthy server reporting zero
+journals returns `200 []`.
+
+Like every other cached GET endpoint, responses carry `X-Cache`
+(`HIT`/`MISS`/`BYPASS`) and `X-Cache-Backend` (`valkey`/`moka`) headers, and
+`?refresh=true` bypasses the cache read while refreshing the entry.
+
+**Query parameters**
+
+| Parameter      | Type   | Required | Description                                                              |
+|----------------|--------|----------|--------------------------------------------------------------------------|
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
+| `commitGroup`  | string | no       | Commit group filter matching an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+| `refresh`      | string | no       | `true`/`1`/`yes` bypasses the cache read and refreshes the entry.        |
+
+**Example request**
+
+```bash
+curl http://localhost:8080/api/v1/journals
+curl "http://localhost:8080/api/v1/journals?commitServer=commit-eu-central"
+curl "http://localhost:8080/api/v1/journals?refresh=true"
+```
+
+**Example response** — `200 OK`
+
+```json
+[
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "journal": "journal-journal-00000000000000000001-00000000000000000045",
+    "checkpoint": 1,
+    "state": "current",
+    "time": 1740086400,
+    "firstChange": 1,
+    "lastChange": 48231
+  },
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "journal": "journal-journal-00000000000000000000-00000000000000000000",
+    "checkpoint": null,
+    "state": "partial",
+    "time": null,
+    "firstChange": null,
+    "lastChange": null
+  }
+]
+```
+
+`JournalEntry` fields (mirroring the real `p4 -ztag journals` field set):
+
+| Field         | Type            | Description                                                        |
+|---------------|-----------------|---------------------------------------------------------------------|
+| `commitServer`| string          | Identifier of the commit server reporting the journal entry.         |
+| `commitGroup` | string          | Commit group (commit root `ServerID`) the commit server belongs to. |
+| `serverId`    | string          | `ServerID` of the reporting commit server.                          |
+| `journal`     | string          | Journal file name reported by p4 (`journal`); not unique across commit servers. |
+| `checkpoint`  | integer \| null | Checkpoint number reported by p4 (`checkpoint`); `null` when the server omits it. |
+| `state`       | string \| null  | Raw state as reported by p4 (`state`): `current`, `pending`, `partial`, ...; `null` when omitted. |
+| `time`        | integer \| null | Unix epoch seconds when the journal was written/rotated (`time`); `null` when omitted. |
+| `firstChange` | integer \| null | First changelist covered by the journal (`firstChange`); `null` when no range is reported. |
+| `lastChange`  | integer \| null | Last changelist covered by the journal (`lastChange`); `null` when no range is reported. |
+
+---
+
 ## Endpoint summary
 
 | Method | Path                 | Description                                  |
@@ -751,3 +831,4 @@ curl "http://localhost:8080/api/v1/upgrades?refresh=true"
 | GET    | `/api/v1/license`    | Read-only merged license spec and usage per commit server, with `?commitServer=` filter. |
 | GET    | `/api/v1/monitor`    | Monitored server processes (read-only `p4 monitor show`), with `?commitServer=` filter. |
 | GET    | `/api/v1/upgrades`   | Server upgrade steps (read-only `p4 upgrades`), with `?commitServer=` and `?refresh=` support. |
+| GET    | `/api/v1/journals`   | Checkpoint/journal history (read-only `p4 journals`), with `?commitServer=` and `?refresh=` support. |
