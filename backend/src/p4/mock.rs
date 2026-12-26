@@ -7,7 +7,7 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
     validate_depot_name, validate_sizes_path, Changelist, ClientWorkspace, Depot, HealthStatus,
-    License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectEntry,
+    License, MonitorProcess, P4Client, P4Error, P4Group, P4Job, P4User, PathSize, ProtectEntry,
     ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
     UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
@@ -1042,6 +1042,109 @@ fn mock_groups() -> Vec<P4Group> {
     ]
 }
 
+/// Realistic Perforce tracked jobs spanning both mock commit servers,
+/// mirroring the complete `p4 -ztag jobs` field set. Open jobs match the
+/// changelist authors above; the `4810` job omits the conditional
+/// `Platform`/`FixedInCL` tags the way some server versions/configurations
+/// do, and the closed `4680` job reports `FixedInCL`.
+fn mock_jobs() -> Vec<P4Job> {
+    vec![
+        P4Job {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            job: "4722".into(),
+            status: "Open".into(),
+            job_type: Some("Bug".into()),
+            priority: Some(2),
+            description: "Crash on loading save slot 3:\nindex out of bounds in SaveGame::Load\n\nRepro: load slot 3 on a build >= 2025.2.".into(),
+            modify_time: Some(1_738_150_000),
+            modify_user: Some("alice".into()),
+            modify_host: Some("alice_game_ws".into()),
+            opened: Some(1_738_063_600),
+            opened_by: Some("alice".into()),
+            opened_host: Some("alice_game_ws".into()),
+            platform: Some("all".into()),
+            fixed_in_cl: None,
+        },
+        P4Job {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            job: "4810".into(),
+            status: "Open".into(),
+            job_type: Some("Task".into()),
+            priority: Some(3),
+            description: "Add Steam Deck controller presets to the launcher.".into(),
+            modify_time: Some(1_738_236_400),
+            modify_user: Some("bob".into()),
+            modify_host: Some("bob_game_ws".into()),
+            opened: Some(1_738_150_000),
+            opened_by: Some("bob".into()),
+            opened_host: Some("bob_game_ws".into()),
+            // The conditional Platform tag stays None the way some server
+            // versions/configurations omit it.
+            platform: None,
+            fixed_in_cl: None,
+        },
+        P4Job {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            // A fixed job exercises the FixedInCL tag open jobs omit.
+            job: "4680".into(),
+            status: "Closed".into(),
+            job_type: Some("Defect".into()),
+            priority: Some(1),
+            description: "Audio dropout on level transition.".into(),
+            modify_time: Some(1_737_977_200),
+            modify_user: Some("carol".into()),
+            modify_host: Some("carol_engine_ws".into()),
+            opened: Some(1_737_890_800),
+            opened_by: Some("carol".into()),
+            opened_host: Some("carol_engine_ws".into()),
+            platform: Some("Windows".into()),
+            fixed_in_cl: Some(48_123),
+        },
+        P4Job {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            job: "915".into(),
+            status: "Open".into(),
+            job_type: Some("Bug".into()),
+            priority: Some(2),
+            description: "//tools build fails after the 2025.2 upgrade.".into(),
+            modify_time: Some(1_740_000_000),
+            modify_user: Some("franz".into()),
+            modify_host: Some("franz_tools_ws".into()),
+            opened: Some(1_739_913_600),
+            opened_by: Some("franz".into()),
+            opened_host: Some("franz_tools_ws".into()),
+            platform: Some("all".into()),
+            fixed_in_cl: None,
+        },
+        P4Job {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            job: "921".into(),
+            status: "Open".into(),
+            job_type: Some("Task".into()),
+            priority: Some(4),
+            description: "Mirror the EU asset CDN in the Frankfurt region.".into(),
+            modify_time: Some(1_740_086_400),
+            modify_user: Some("dieter".into()),
+            modify_host: Some("dieter_tools_ws".into()),
+            opened: Some(1_740_000_000),
+            opened_by: Some("dieter".into()),
+            opened_host: Some("dieter_tools_ws".into()),
+            platform: Some("Linux".into()),
+            fixed_in_cl: None,
+        },
+    ]
+}
+
 /// Realistic Perforce users spanning both mock commit servers, mirroring the
 /// complete `p4 -ztag users` field set. Human users match the changelist
 /// authors above; service/monitor accounts omit the optional `email` and
@@ -1572,6 +1675,13 @@ impl P4Client for MockP4Client {
             .collect())
     }
 
+    async fn list_jobs(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4Job>, P4Error> {
+        Ok(mock_jobs()
+            .into_iter()
+            .filter(|job| mock_commit_server_matches(&job.commit_server, commit_servers))
+            .collect())
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -1987,6 +2097,93 @@ mod tests {
         assert!(runners.max_memory.is_none());
         assert!(runners.user.is_none());
         assert_eq!(runners.is_owner, Some(false));
+    }
+
+    /// Every mock job is attributed to one of the two mock commit servers,
+    /// carries the full `p4 -ztag jobs` field set (including the conditional
+    /// `Platform`/`FixedInCL` tags open jobs omit and fixed jobs report), and
+    /// answers to `commitServer` filters spelled either as the `ServerID` or
+    /// the `p4` server name.
+    #[tokio::test]
+    async fn mock_jobs_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client::default();
+        let jobs = client.list_jobs(None).await.expect("jobs");
+        assert_eq!(jobs.len(), 5);
+        for job in &jobs {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == job.commit_server),
+                "unattributed job {}",
+                job.job
+            );
+            assert_eq!(job.commit_group, job.commit_server);
+            assert_eq!(job.server_id, job.commit_server);
+        }
+
+        // Fully populated open jobs keep every reported field, including the
+        // multiline description.
+        let crash = jobs.iter().find(|job| job.job == "4722").expect("job 4722");
+        assert_eq!(crash.status, "Open");
+        assert_eq!(crash.job_type.as_deref(), Some("Bug"));
+        assert_eq!(crash.priority, Some(2));
+        assert_eq!(crash.modify_time, Some(1_738_150_000));
+        assert_eq!(crash.modify_user.as_deref(), Some("alice"));
+        assert_eq!(crash.opened, Some(1_738_063_600));
+        assert_eq!(crash.opened_by.as_deref(), Some("alice"));
+        assert_eq!(crash.platform.as_deref(), Some("all"));
+        assert!(crash.description.contains('\n'));
+        // Open jobs omit the FixedInCL tag.
+        assert_eq!(crash.fixed_in_cl, None);
+
+        // Jobs whose server omits the conditional Platform tag keep it None
+        // instead of failing the record.
+        let presets = jobs.iter().find(|job| job.job == "4810").expect("job 4810");
+        assert_eq!(presets.platform, None);
+
+        // Fixed jobs report FixedInCL.
+        let fixed = jobs.iter().find(|job| job.job == "4680").expect("job 4680");
+        assert_eq!(fixed.status, "Closed");
+        assert_eq!(fixed.fixed_in_cl, Some(48_123));
+    }
+
+    /// `commitServer` filters narrow the mock jobs to the matching commit
+    /// servers (filters arrive normalized upstream, like every other endpoint);
+    /// unknown or empty filters match nothing.
+    #[tokio::test]
+    async fn mock_jobs_filter_by_commit_server() {
+        let client = MockP4Client::default();
+        let eu = client
+            .list_jobs(filters(Some("commit-eu-central")).as_deref())
+            .await
+            .expect("filtered jobs");
+        assert_eq!(eu.len(), 2);
+        assert!(eu
+            .iter()
+            .all(|job| job.commit_server == "commit-eu-central"));
+
+        // The p4 server-name spelling matches the same servers.
+        let by_name = client
+            .list_jobs(filters(Some("p4-commit-01")).as_deref())
+            .await
+            .expect("filtered jobs");
+        assert_eq!(by_name.len(), 3);
+
+        // Comma-joined filters are split into multiple servers.
+        let both = client
+            .list_jobs(filters(Some("commit-us-west,commit-eu-central")).as_deref())
+            .await
+            .expect("filtered jobs");
+        assert_eq!(both.len(), 5);
+
+        // Unknown identifiers match nothing.
+        assert!(client
+            .list_jobs(filters(Some("nowhere")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+        // An empty filter list matches nothing.
+        assert!(client.list_jobs(Some(&[])).await.unwrap().is_empty());
     }
 
     /// `commitServer` filters narrow the mock groups to the matching commit

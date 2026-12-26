@@ -738,6 +738,86 @@ curl "http://localhost:8080/api/v1/upgrades?refresh=true"
 
 ---
 
+## `GET /api/v1/jobs`
+
+Lists Perforce tracked jobs (backed by the strictly read-only
+`p4 -ztag jobs`) across every configured commit server. The command never
+opens, changes, or deletes a job; it only reports existing tracked jobs. Each
+job is attributed to the commit server that reported it.
+
+`p4 jobs` is often restricted on protected installations. Commit servers that
+refuse the command (e.g. a `super`/`admin`-only restriction) are logged and
+skipped individually, so one restricted server never hides the results of the
+others.
+
+Like every other cached GET endpoint, responses carry `X-Cache`
+(`HIT`/`MISS`/`BYPASS`) and `X-Cache-Backend` (`valkey`/`moka`) headers, and
+`?refresh=true` bypasses the cache read while refreshing the entry.
+
+**Query parameters**
+
+| Parameter      | Type   | Required | Description                                                              |
+|----------------|--------|----------|--------------------------------------------------------------------------|
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
+| `commitGroup`  | string | no       | Commit group filter matching an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+| `refresh`      | string | no       | `true`/`1`/`yes` bypasses the cache read and refreshes the entry.        |
+
+**Example request**
+
+```bash
+curl http://localhost:8080/api/v1/jobs
+curl "http://localhost:8080/api/v1/jobs?commitServer=commit-eu-central"
+curl "http://localhost:8080/api/v1/jobs?refresh=true"
+```
+
+**Example response** — `200 OK`
+
+```json
+[
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "job": "4722",
+    "status": "Open",
+    "jobType": "Bug",
+    "priority": 2,
+    "description": "Crash on loading save slot 3:\nindex out of bounds in SaveGame::Load.",
+    "modifyTime": 1738150000,
+    "modifyUser": "alice",
+    "modifyHost": "alice_ws",
+    "opened": 1738063600,
+    "openedBy": "alice",
+    "openedHost": "alice_ws",
+    "platform": "all",
+    "fixedInCl": null
+  }
+]
+```
+
+`P4Job` fields (mirroring the real `p4 -ztag jobs` field set):
+
+| Field         | Type            | Description                                                        |
+|---------------|-----------------|--------------------------------------------------------------------|
+| `commitServer`| string          | Identifier of the commit server reporting the job.                  |
+| `commitGroup` | string          | Commit group (commit root `ServerID`) the commit server belongs to. |
+| `serverId`    | string          | `ServerID` of the reporting commit server.                          |
+| `job`         | string          | Job name (`job`, e.g. `4722`).                                       |
+| `status`      | string          | Raw job status as reported by p4 (`Open`, `Closed`, or a site-configured state). |
+| `jobType`     | string \| null  | Job type (`type`, e.g. `Bug`, `Task`, `Defect`); `null` when not reported. |
+| `priority`    | integer \| null | Job priority (`priority`); lower numbers are more urgent; `null` when not reported. |
+| `description` | string          | Multiline-safe job description (`ModifyDescription`).               |
+| `modifyTime`  | integer \| null | Unix epoch seconds of the last job spec update (`ModifyTime`).       |
+| `modifyUser`  | string \| null  | User who last updated the job spec (`ModifyUser`).                   |
+| `modifyHost`  | string \| null  | Client host of the last job spec update (`ModifyHost`).              |
+| `opened`      | integer \| null | Unix epoch seconds the job was opened (`Opened`); `null` for legacy jobs. |
+| `openedBy`    | string \| null  | User who opened the job (`OpenedBy`).                                |
+| `openedHost`  | string \| null  | Client host the job was opened from (`OpenedHost`).                  |
+| `platform`    | string \| null  | Platform tag (`Platform`, e.g. `all`); only some server versions/configurations report it. |
+| `fixedInCl`   | integer \| null | Changelist the job was fixed in (`FixedInCL`); `null` for jobs that are not fixed yet. |
+
+---
+
 ## Endpoint summary
 
 | Method | Path                 | Description                                  |
@@ -751,3 +831,4 @@ curl "http://localhost:8080/api/v1/upgrades?refresh=true"
 | GET    | `/api/v1/license`    | Read-only merged license spec and usage per commit server, with `?commitServer=` filter. |
 | GET    | `/api/v1/monitor`    | Monitored server processes (read-only `p4 monitor show`), with `?commitServer=` filter. |
 | GET    | `/api/v1/upgrades`   | Server upgrade steps (read-only `p4 upgrades`), with `?commitServer=` and `?refresh=` support. |
+| GET    | `/api/v1/jobs`       | Tracked jobs (read-only `p4 jobs`), with `?commitServer=`, `?commitGroup=`, and `?refresh=` support. |

@@ -4,6 +4,7 @@ import type {
   License,
   MonitorProcess,
   P4Group,
+  P4Job,
   P4User,
   PathSize,
   ProtectEntry,
@@ -218,6 +219,25 @@ export function groupMatchesQuery(group: P4Group, query: string): boolean {
   return (
     group.group.toLowerCase().includes(needle) ||
     (group.user?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/**
+ * Case-insensitive tracked-job search across the job name, status, type,
+ * description, priority, and the opened/modified user tags.
+ */
+export function jobMatchesQuery(job: P4Job, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    job.job.toLowerCase().includes(needle) ||
+    job.status.toLowerCase().includes(needle) ||
+    (job.jobType?.toLowerCase().includes(needle) ?? false) ||
+    job.description.toLowerCase().includes(needle) ||
+    (job.priority === null ? false : String(job.priority).includes(needle)) ||
+    (job.openedBy?.toLowerCase().includes(needle) ?? false) ||
+    (job.modifyUser?.toLowerCase().includes(needle) ?? false)
   );
 }
 

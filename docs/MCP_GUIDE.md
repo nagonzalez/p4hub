@@ -201,6 +201,32 @@ failed (a healthy server reporting zero steps returns an empty list).
 Non-string `commitServer` or `commitGroup` arguments are rejected with JSON-RPC
 error `-32602` (invalid params).
 
+### `p4_list_jobs`
+
+List Perforce tracked jobs (strictly read-only `p4 -ztag jobs`) across every
+configured commit server with commit server attribution, job name, status,
+type, priority, multiline description, last modify time/user/host, opened
+time/user/host, and the optional `platform` tag and `fixedInCl` changelist
+number some servers only report for configured platforms and fixed jobs. The
+command never opens, changes, or deletes a job; it only reports existing
+tracked jobs. `p4 jobs` is often restricted on protected installations:
+commit servers that refuse it (e.g. without `super`/`admin` privileges) are
+skipped individually so the other servers' results survive; the tool only
+fails when every configured commit server failed (a healthy server reporting
+zero jobs returns an empty list).
+
+- **Input schema:**
+
+  | Argument | Type | Required | Description |
+  | --- | --- | --- | --- |
+  | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit jobs to those commit servers. |
+  | `commitGroup` | string | no | Optional commit group identifier(s) (comma-separated for several) matching an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+
+- **Output:** JSON array of tracked jobs, each with `commitServer`, `commitGroup` (commit root `ServerID`), `serverId` (the reporting commit server's `ServerID`), `job` (job name, e.g. `4722`), `status` (raw status: `Open`, `Closed`, or a site-configured state), `jobType` (e.g. `Bug`, `Task`, `Defect`; `null` when not reported), `priority` (integer, lower is more urgent; `null` when not reported), `description` (multiline-safe `ModifyDescription`), `modifyTime` / `modifyUser` / `modifyHost` (last job spec update; `null` when not reported), `opened` / `openedBy` / `openedHost` (job opened at/by/from where; `null` for legacy jobs), `platform` (`null` when the server does not report it), and `fixedInCl` (changelist the job was fixed in; `null` until fixed).
+
+Non-string `commitServer` or `commitGroup` arguments are rejected with JSON-RPC
+error `-32602` (invalid params).
+
 ### `p4_get_license`
 
 Read Perforce license details across every configured commit server as one
@@ -451,6 +477,35 @@ curl -s http://localhost:3001/mcp \
     "method": "tools/call",
     "params": {
       "name": "p4_list_upgrades",
+      "arguments": { "commitServer": "commit-eu-central" }
+    }
+  }'
+```
+
+### Call `p4_list_jobs`
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 15,
+    "method": "tools/call",
+    "params": { "name": "p4_list_jobs", "arguments": {} }
+  }'
+```
+
+### Call `p4_list_jobs` (filtered by commit server)
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 16,
+    "method": "tools/call",
+    "params": {
+      "name": "p4_list_jobs",
       "arguments": { "commitServer": "commit-eu-central" }
     }
   }'
