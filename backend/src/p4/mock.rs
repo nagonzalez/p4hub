@@ -7,9 +7,9 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
     validate_depot_name, validate_sizes_path, Changelist, ClientWorkspace, Depot, HealthStatus,
-    License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectEntry,
-    ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep, COMMIT_GROUP_PROPERTY,
+    License, MonitorProcess, P4Client, P4Error, P4Group, P4Property, P4User, PathSize,
+    ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream,
+    TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -1042,6 +1042,96 @@ fn mock_groups() -> Vec<P4Group> {
     ]
 }
 
+/// Realistic Perforce server properties spanning both mock commit servers,
+/// mirroring the complete `p4 -ztag property -l` field set: names, values,
+/// sequences, modification timestamps, and the `scope`/`scopeName` tags only
+/// scoped properties report. The `p4.trusted` property omits the
+/// `time`/`modified`/`modifiedBy` tags the way some server
+/// versions/configurations do.
+fn mock_properties() -> Vec<P4Property> {
+    vec![
+        P4Property {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            name: "p4hub.commitGroup".into(),
+            value: COMMIT_US_WEST.into(),
+            sequence: Some(2),
+            time: Some(1_735_689_600),
+            modified: Some(1_738_108_800),
+            modified_by: Some("p4admin".into()),
+            scope: None,
+            scope_name: None,
+        },
+        P4Property {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            name: "p4.ldap.server".into(),
+            value: "ldaps://ldap-us-west.example.com:636".into(),
+            sequence: Some(7),
+            time: Some(1_735_689_600),
+            modified: Some(1_740_000_000),
+            modified_by: Some("super".into()),
+            scope: None,
+            scope_name: None,
+        },
+        P4Property {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            name: "p4.trusted".into(),
+            value: "p4service:us-west-runner".into(),
+            sequence: Some(1),
+            time: None,
+            modified: None,
+            modified_by: None,
+            scope: None,
+            scope_name: None,
+        },
+        P4Property {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            name: "p4hub.commitGroup".into(),
+            value: COMMIT_EU_CENTRAL.into(),
+            sequence: Some(3),
+            time: Some(1_736_208_000),
+            modified: Some(1_739_049_600),
+            modified_by: Some("p4admin".into()),
+            scope: None,
+            scope_name: None,
+        },
+        P4Property {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            name: "p4.ldap.configuration".into(),
+            value: "{\n    \"Server\": \"ldaps://ldap-eu-central.example.com:636\",\n    \"Base\": \"dc=eu.example,dc=com\"\n}"
+                .into(),
+            sequence: Some(5),
+            time: Some(1_736_208_000),
+            modified: Some(1_739_913_600),
+            modified_by: Some("franz".into()),
+            scope: None,
+            scope_name: None,
+        },
+        P4Property {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            name: "p4.ldap.server".into(),
+            value: "ldaps://ldap-eu-central.example.com:636".into(),
+            sequence: Some(4),
+            time: None,
+            modified: None,
+            modified_by: None,
+            scope: Some("service".into()),
+            scope_name: Some("build-service".into()),
+        },
+    ]
+}
+
 /// Realistic Perforce users spanning both mock commit servers, mirroring the
 /// complete `p4 -ztag users` field set. Human users match the changelist
 /// authors above; service/monitor accounts omit the optional `email` and
@@ -1572,6 +1662,16 @@ impl P4Client for MockP4Client {
             .collect())
     }
 
+    async fn list_properties(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<P4Property>, P4Error> {
+        Ok(mock_properties()
+            .into_iter()
+            .filter(|property| mock_commit_server_matches(&property.commit_server, commit_servers))
+            .collect())
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -2026,6 +2126,103 @@ mod tests {
             .is_empty());
         // An empty filter list matches nothing.
         assert!(client.list_groups(Some(&[])).await.unwrap().is_empty());
+    }
+
+    /// Every mock property is attributed to one of the two mock commit
+    /// servers, carries the full `p4 -ztag property -l` field set (including
+    /// the `scope`/`scopeName` tags scoped properties report and the
+    /// modification timestamps some servers omit), and answers to
+    /// `commitServer` filters spelled either as the `ServerID` or the `p4`
+    /// server name.
+    #[tokio::test]
+    async fn mock_properties_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client::default();
+        let properties = client.list_properties(None).await.expect("properties");
+        assert_eq!(properties.len(), 6);
+        for property in &properties {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == property.commit_server),
+                "unattributed property {}",
+                property.name
+            );
+            assert_eq!(property.commit_group, property.commit_server);
+            assert_eq!(property.server_id, property.commit_server);
+        }
+
+        // Fully populated global properties keep every reported field.
+        let configuration = properties
+            .iter()
+            .find(|property| property.name == "p4.ldap.configuration")
+            .expect("p4.ldap.configuration");
+        assert_eq!(
+            configuration.value,
+            "{\n    \"Server\": \"ldaps://ldap-eu-central.example.com:636\",\n    \"Base\": \"dc=eu.example,dc=com\"\n}"
+        );
+        assert_eq!(configuration.sequence, Some(5));
+        assert_eq!(configuration.time, Some(1_736_208_000));
+        assert_eq!(configuration.modified, Some(1_739_913_600));
+        assert_eq!(configuration.modified_by.as_deref(), Some("franz"));
+        assert!(configuration.scope.is_none());
+        assert!(configuration.scope_name.is_none());
+
+        // Scoped properties keep `scope`/`scopeName`; the same property name
+        // on another commit server stays distinct.
+        let scoped = properties
+            .iter()
+            .find(|property| property.scope_name.as_deref() == Some("build-service"))
+            .expect("scoped property");
+        assert_eq!(scoped.name, "p4.ldap.server");
+        assert_eq!(scoped.scope.as_deref(), Some("service"));
+        assert_eq!(scoped.commit_server, "commit-eu-central");
+
+        // Properties without modification tags serialize them as null.
+        let trusted = properties
+            .iter()
+            .find(|property| property.name == "p4.trusted")
+            .expect("p4.trusted");
+        assert!(trusted.time.is_none());
+        assert!(trusted.modified.is_none());
+        assert!(trusted.modified_by.is_none());
+    }
+
+    /// `commitServer` filters narrow the mock properties to the matching
+    /// commit servers; unknown or empty filters match nothing.
+    #[tokio::test]
+    async fn mock_properties_filter_by_commit_server() {
+        let client = MockP4Client::default();
+        let eu = client
+            .list_properties(filters(Some("commit-eu-central")).as_deref())
+            .await
+            .expect("filtered properties");
+        assert_eq!(eu.len(), 3);
+        assert!(eu
+            .iter()
+            .all(|property| property.commit_server == "commit-eu-central"));
+
+        // The p4 server-name spelling matches the same servers.
+        let by_name = client
+            .list_properties(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("filtered properties");
+        assert_eq!(by_name.len(), 3);
+
+        // Comma-joined filters are split into multiple servers.
+        let both = client
+            .list_properties(filters(Some("commit-us-west,commit-eu-central")).as_deref())
+            .await
+            .expect("filtered properties");
+        assert_eq!(both.len(), 6);
+
+        // Unknown identifiers match nothing.
+        assert!(client
+            .list_properties(filters(Some("nowhere")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+        // An empty filter list matches nothing.
+        assert!(client.list_properties(Some(&[])).await.unwrap().is_empty());
     }
 
     /// Every mock user is attributed to one of the two mock commit servers,

@@ -6,8 +6,8 @@ use super::{
     sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
     validate_commit_group_label, validate_depot_name, validate_sizes_path, Changelist,
     ClientWorkspace, Depot, HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult,
-    Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
+    P4Property, P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole,
+    SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -1469,6 +1469,37 @@ pub fn group_from_record(record: &HashMap<String, String>) -> Option<P4Group> {
     })
 }
 
+/// Maps one `p4 -ztag property -l` record onto a typed [`P4Property`],
+/// mirroring the complete field set real `p4 -ztag property -l` output
+/// reports: `name`, `value`, `sequence`, `time`, `modified`, `modifiedBy`,
+/// plus `scope`/`scopeName` which only appear for scoped properties. Some
+/// server versions/configurations omit the modification timestamps, so those
+/// stay optional. Records without a `name` are skipped.
+/// [`P4Property::commit_server`] is stamped by the multi-commit fan-out in
+/// [`P4Client::list_properties`](super::P4Client::list_properties).
+pub fn property_from_record(record: &HashMap<String, String>) -> Option<P4Property> {
+    let name = ztag_field(record, &["name", "Name"])?.to_string();
+    Some(P4Property {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        name,
+        value: ztag_field(record, &["value", "Value"])
+            .unwrap_or_default()
+            .to_string(),
+        sequence: ztag_field(record, &["sequence", "Sequence"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        time: ztag_field(record, &["time", "Time"]).and_then(|value| value.parse::<i64>().ok()),
+        modified: ztag_field(record, &["modified", "Modified"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        modified_by: ztag_field(record, &["modifiedBy", "modifiedby", "ModifiedBy"])
+            .map(str::to_string),
+        scope: ztag_field(record, &["scope", "Scope"]).map(str::to_string),
+        scope_name: ztag_field(record, &["scopeName", "scopeName", "ScopeName"])
+            .map(str::to_string),
+    })
+}
+
 /// True when `version` carries a real server version rather than the
 /// `"unknown"` placeholder (or an empty value) reported before a
 /// `p4 -ztag info` enrichment ran.
@@ -2379,6 +2410,115 @@ impl P4Client for CliP4Client {
         Ok(groups)
     }
 
+    /// Runs `p4 -ztag property -l` concurrently across every configured
+    /// commit server (Parallelize-First) and merges the results, tagging each
+    /// server property with the `ServerID` of the connection it came from.
+    ///
+    /// Strictly read-only: the invocation is plain `p4 -ztag property -l`
+    /// with no interactive or mutating flags. `p4 property` listings are a
+    /// `super`/`admin`-privileged command on many installations, so a server
+    /// that denies the command with a permission error is logged and skipped
+    /// **only while other commit servers succeed**, and an all-denied fan-out
+    /// fails rather than reporting a false empty result. Any non-permission
+    /// failure (unreachable `p4d`, missing `p4` binary, authentication
+    /// failure) propagates to the caller instead of being silently masked as
+    /// an empty property list.
+    async fn list_properties(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<P4Property>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            queries.spawn(async move {
+                let outcome = client
+                    .run_ztag(target.port.as_deref(), &["property", "-l"])
+                    .await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(joined.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 property probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut properties = Vec::new();
+        // One server can legitimately report the same property name under
+        // different scopes, so de-duplication is keyed by the composite
+        // (commit server, name, scope, scope name).
+        let mut seen: HashSet<(String, String, Option<String>, Option<String>)> = HashSet::new();
+        let mut succeeded = 0usize;
+        let mut denied = 0usize;
+        for (_, target, outcome) in ordered {
+            let records = match outcome {
+                Ok(records) => {
+                    succeeded += 1;
+                    records
+                }
+                Err(err) if is_permission_error(&err) => {
+                    // A permission denial only justifies skipping while other
+                    // commit servers succeed; the all-denied case fails below.
+                    denied += 1;
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag property -l denied (insufficient permissions); \
+                         skipping this commit server"
+                    );
+                    continue;
+                }
+                // Non-permission failures (unreachable server, missing
+                // binary, auth failure) must surface instead of being masked
+                // as an empty, cached property list.
+                Err(err) => {
+                    return Err(P4Error::CommandFailed(format!(
+                        "p4 -ztag property -l failed on commit server {}: {err}",
+                        target.id
+                    )));
+                }
+            };
+            for record in &records {
+                let Some(mut property) = property_from_record(record) else {
+                    continue;
+                };
+                property.commit_server.clone_from(&target.id);
+                property.commit_group.clone_from(&target.commit_group);
+                property.server_id.clone_from(&target.id);
+                if seen.insert((
+                    target.id.clone(),
+                    property.name.clone(),
+                    property.scope.clone(),
+                    property.scope_name.clone(),
+                )) {
+                    properties.push(property);
+                }
+            }
+        }
+        if succeeded == 0 && denied > 0 {
+            // Every selected commit server denied the command: reporting an
+            // empty list would mask a fleet-wide permission misconfiguration.
+            return Err(P4Error::CommandFailed(
+                "p4 -ztag property -l was denied by every selected commit server".to_string(),
+            ));
+        }
+        Ok(properties)
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -2484,11 +2624,11 @@ mod tests {
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
         depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
         license_from_record, merge_licenses, monitor_from_record, node_from_info,
-        parse_protect_entry, parse_ztag, path_size_from_record, protect_table_from_record,
-        resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
-        server_role_from_services, server_role_from_type, stream_from_record, trigger_from_entry,
-        triggers_from_record, upgrade_from_record, user_from_record, CommitServerTarget,
-        HealthStatus, ServerRole,
+        parse_protect_entry, parse_ztag, path_size_from_record, property_from_record,
+        protect_table_from_record, resolve_commit_group_target, server_node_from_record,
+        server_role_from_service_token, server_role_from_services, server_role_from_type,
+        stream_from_record, trigger_from_entry, triggers_from_record, upgrade_from_record,
+        user_from_record, CommitServerTarget, HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -3752,6 +3892,80 @@ Reviewed-by: QA. Fixes #4812.
         assert!(group_from_record(&record).is_none());
     }
 
+    /// Realistic `p4 -ztag property -l` fixture: one fully populated global
+    /// property (including a multiline value, shaped like verbatim server
+    /// output), one service-scoped property, and one global property omitting
+    /// the `time`/`modified`/`modifiedBy` tags some server
+    /// versions/configurations do not report.
+    const PROPERTIES_FIXTURE: &str = "\
+... name p4.ldap.configuration
+... value {
+\"Server\": \"ldaps://ldap-us-west.example.com:636\",
+\"Base\": \"dc=example,dc=com\"
+}
+... sequence 7
+... time 1735689600
+... modified 1738108800
+... modifiedBy p4admin
+
+... name p4.ldap.server
+... value ldaps://ldap-us-west.example.com:636
+... sequence 3
+... scope service
+... scopeName build-service
+
+... name p4.trusted
+... value p4service:us-west-runner
+... sequence 2
+";
+
+    #[test]
+    fn parses_ztag_property_records() {
+        let records = parse_ztag(PROPERTIES_FIXTURE);
+        assert_eq!(records.len(), 3);
+
+        // Fully populated global property: every reported field survives,
+        // including the multiline `value` made multiline-safe by `parse_ztag`.
+        let configuration = property_from_record(&records[0]).expect("p4.ldap.configuration");
+        assert_eq!(configuration.name, "p4.ldap.configuration");
+        assert_eq!(
+            configuration.value,
+            "{\n\"Server\": \"ldaps://ldap-us-west.example.com:636\",\n\"Base\": \"dc=example,dc=com\"\n}"
+        );
+        assert_eq!(configuration.sequence, Some(7));
+        assert_eq!(configuration.time, Some(1_735_689_600));
+        assert_eq!(configuration.modified, Some(1_738_108_800));
+        assert_eq!(configuration.modified_by.as_deref(), Some("p4admin"));
+        assert_eq!(configuration.scope, None);
+        assert_eq!(configuration.scope_name, None);
+
+        // Scoped property keeps `scope`/`scopeName` but no modification tags.
+        let scoped = property_from_record(&records[1]).expect("scoped p4.ldap.server");
+        assert_eq!(scoped.name, "p4.ldap.server");
+        assert_eq!(scoped.value, "ldaps://ldap-us-west.example.com:636");
+        assert_eq!(scoped.sequence, Some(3));
+        assert_eq!(scoped.scope.as_deref(), Some("service"));
+        assert_eq!(scoped.scope_name.as_deref(), Some("build-service"));
+        assert_eq!(scoped.time, None);
+        assert_eq!(scoped.modified, None);
+        assert_eq!(scoped.modified_by, None);
+
+        // Optional tags some servers omit for other properties stay `None`
+        // instead of failing the record.
+        let trusted = property_from_record(&records[2]).expect("p4.trusted");
+        assert_eq!(trusted.name, "p4.trusted");
+        assert_eq!(trusted.sequence, Some(2));
+        assert_eq!(trusted.time, None);
+        assert_eq!(trusted.modified, None);
+        assert_eq!(trusted.modified_by, None);
+    }
+
+    #[test]
+    fn property_from_record_skips_records_without_a_name() {
+        let record = HashMap::from([("value".to_string(), "x".to_string())]);
+        assert!(property_from_record(&record).is_none());
+    }
+
     /// Realistic `p4 -ztag servers` fixture: one commit server, one edge, one
     /// forwarding replica two hops below the edge, and one build replica.
     const SERVERS_FIXTURE: &str = "\
@@ -4977,6 +5191,18 @@ esac"#
     '... isUser false' '... user franz' ;;
   esac
   ;;
+*property*)
+  case "$*" in
+  *"-n p4hub.commitGroup"*) ;;
+  *p4a*) printf '%s\n' \
+    '... name p4.ldap.server' '... value ldaps://ldap-a.example.com:636' \
+    '... sequence 7' '... time 1740000000' '... modified 1740086400' \
+    '... modifiedBy super' ;;
+  *) printf '%s\n' \
+    '... name p4.ldap.server' '... value ldaps://ldap-b.example.com:636' \
+    '... sequence 3' '... scope service' '... scopeName build-service' ;;
+  esac
+  ;;
 esac"#,
             )
         }
@@ -5460,6 +5686,109 @@ esac"#,
             let groups = client.list_groups(None).await.expect("groups");
             let names: Vec<&str> = groups.iter().map(|group| group.group.as_str()).collect();
             assert_eq!(names, vec!["gamedevs"]);
+        }
+
+        /// Server properties are read from every configured commit server via
+        /// `p4 -ztag property -l` (Parallelize-First), each tagged with the
+        /// `ServerID` of the connection it came from. The complete field set
+        /// survives parsing and `commitServer` filters narrow the fan-out.
+        #[tokio::test]
+        async fn list_properties_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_p4("multi-commit-properties"));
+
+            let properties = client.list_properties(None).await.expect("properties");
+            let attributed: Vec<(&str, &str)> = properties
+                .iter()
+                .map(|property| (property.name.as_str(), property.commit_server.as_str()))
+                .collect();
+            // Results are re-ordered by configured port index, so commit-a's
+            // properties always precede commit-b's regardless of completion
+            // order.
+            assert_eq!(
+                attributed,
+                vec![
+                    ("p4.ldap.server", "commit-a"),
+                    ("p4.ldap.server", "commit-b")
+                ]
+            );
+
+            // The complete `p4 -ztag property -l` field set survives parsing.
+            let global = &properties[0];
+            assert_eq!(global.value, "ldaps://ldap-a.example.com:636");
+            assert_eq!(global.sequence, Some(7));
+            assert_eq!(global.time, Some(1_740_000_000));
+            assert_eq!(global.modified, Some(1_740_086_400));
+            assert_eq!(global.modified_by.as_deref(), Some("super"));
+            assert_eq!(global.scope, None);
+            assert_eq!(global.scope_name, None);
+            // Composite commit-server identity is stamped per connection.
+            assert_eq!(global.commit_group, "commit-a");
+            assert_eq!(global.server_id, "commit-a");
+
+            // The same property name under a different scope on another
+            // commit server stays a distinct record.
+            let scoped = &properties[1];
+            assert_eq!(scoped.value, "ldaps://ldap-b.example.com:636");
+            assert_eq!(scoped.scope.as_deref(), Some("service"));
+            assert_eq!(scoped.scope_name.as_deref(), Some("build-service"));
+            assert_eq!(scoped.time, None);
+
+            // `commitServer` filters narrow the fan-out; an empty filter list
+            // and unknown identifiers match nothing.
+            let filtered = client
+                .list_properties(Some(&filters("commit-b")))
+                .await
+                .expect("filtered properties");
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].commit_server, "commit-b");
+            assert!(client.list_properties(Some(&[])).await.unwrap().is_empty());
+            assert!(client
+                .list_properties(Some(&filters("commit-zzz")))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        /// A commit server that denies `p4 property` with a permission error
+        /// (protected installation, `super`/`admin`-only restriction) must
+        /// not fail the whole request while other servers succeed: the other
+        /// commit servers' properties are still returned. A fan-out narrowed
+        /// to only the denying server fails instead of reporting a misleading
+        /// empty property list.
+        #[tokio::test]
+        async fn list_properties_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "properties-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*property*)
+  case "$*" in
+  *"-n p4hub.commitGroup"*) ;;
+  *p4a*) printf '%s\n' '... name p4.ldap.server' '... value ldaps://ldap-a.example.com:636' ;;
+  *) echo 'User not authorized to run this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let properties = client.list_properties(None).await.expect("properties");
+            assert_eq!(properties.len(), 1);
+            assert_eq!(properties[0].commit_server, "commit-a");
+
+            // Narrowing the fan-out to the denying server alone fails.
+            let denied = client.list_properties(Some(&filters("commit-b"))).await;
+            assert!(
+                matches!(denied, Err(P4Error::CommandFailed(_))),
+                "{denied:?}"
+            );
         }
 
         /// Changelists from independent commit servers are merged newest-first

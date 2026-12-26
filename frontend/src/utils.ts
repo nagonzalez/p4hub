@@ -4,6 +4,7 @@ import type {
   License,
   MonitorProcess,
   P4Group,
+  P4Property,
   P4User,
   PathSize,
   ProtectEntry,
@@ -218,6 +219,23 @@ export function groupMatchesQuery(group: P4Group, query: string): boolean {
   return (
     group.group.toLowerCase().includes(needle) ||
     (group.user?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/**
+ * Case-insensitive server-property search across the property name, value,
+ * scope, scope name, and the optional modifying user.
+ */
+export function propertyMatchesQuery(property: P4Property, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    property.name.toLowerCase().includes(needle) ||
+    property.value.toLowerCase().includes(needle) ||
+    (property.scope?.toLowerCase().includes(needle) ?? false) ||
+    (property.scopeName?.toLowerCase().includes(needle) ?? false) ||
+    (property.modifiedBy?.toLowerCase().includes(needle) ?? false)
   );
 }
 

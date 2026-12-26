@@ -12,6 +12,7 @@ import {
   formatUptime,
   groupMatchesQuery,
   licenseMatchesQuery,
+  propertyMatchesQuery,
   monitorMatchesQuery,
   protectEntryMatchesQuery,
   sizeMatchesQuery,
@@ -27,6 +28,7 @@ import type {
   License,
   MonitorProcess,
   P4Group,
+  P4Property,
   P4User,
   PathSize,
   ProtectEntry,
@@ -468,6 +470,49 @@ describe('groupMatchesQuery', () => {
     const sparse = group({ user: null, maxMemory: null, isOwner: null });
     expect(groupMatchesQuery(sparse, 'gamedevs')).toBe(true);
     expect(groupMatchesQuery(sparse, 'gamedevs-owner')).toBe(false);
+  });
+});
+
+describe('propertyMatchesQuery', () => {
+  const property = (overrides: Partial<P4Property> = {}): P4Property => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    name: 'p4.ldap.server',
+    value: 'ldaps://ldap-us-west.example.com:636',
+    sequence: 7,
+    time: 1_735_689_600,
+    modified: 1_740_000_000,
+    modifiedBy: 'super',
+    scope: null,
+    scopeName: null,
+    ...overrides,
+  });
+
+  it('matches every property when the query is empty or blank', () => {
+    expect(propertyMatchesQuery(property(), '')).toBe(true);
+    expect(propertyMatchesQuery(property(), '   ')).toBe(true);
+  });
+
+  it('matches name, value, scope, scope name, and modifying user case-insensitively', () => {
+    const entry = property();
+    expect(propertyMatchesQuery(entry, 'P4.LDAP')).toBe(true);
+    expect(propertyMatchesQuery(entry, 'LDAP-US-WEST')).toBe(true);
+    expect(propertyMatchesQuery(entry, 'SUPER')).toBe(true);
+
+    const scoped = property({ scope: 'service', scopeName: 'build-service' });
+    expect(propertyMatchesQuery(scoped, 'service')).toBe(true);
+    expect(propertyMatchesQuery(scoped, 'BUILD-SERVICE')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(propertyMatchesQuery(property(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates properties with missing optional fields', () => {
+    const sparse = property({ modifiedBy: null, scope: null, scopeName: null });
+    expect(propertyMatchesQuery(sparse, 'p4.ldap')).toBe(true);
+    expect(propertyMatchesQuery(sparse, 'super')).toBe(false);
   });
 });
 

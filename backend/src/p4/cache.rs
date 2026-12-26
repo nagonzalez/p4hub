@@ -35,8 +35,8 @@ use tracing::warn;
 
 use super::{
     Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep,
+    P4Property, P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot,
+    Trigger, UpgradeStep,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -75,6 +75,7 @@ pub struct CacheTtls {
     pub users: Duration,
     pub clients: Duration,
     pub groups: Duration,
+    pub properties: Duration,
     pub upgrades: Duration,
 }
 
@@ -87,11 +88,13 @@ impl Default for CacheTtls {
             changes: Duration::from_secs(10),
             triggers: Duration::from_secs(30),
             // User accounts change far less frequently than changelists or
-            // streams, so they get the longest default TTL. Client workspaces
-            // and groups are similarly slow-moving data and share the TTL.
+            // streams, so they get the longest default TTL. Client workspaces,
+            // groups, and server properties are similarly slow-moving data
+            // and share the TTL.
             users: Duration::from_secs(300),
             clients: Duration::from_secs(300),
             groups: Duration::from_secs(300),
+            properties: Duration::from_secs(300),
             // Server upgrade steps change only around server upgrades, so
             // they are slow-moving data like users/clients/groups.
             upgrades: Duration::from_secs(300),
@@ -112,6 +115,7 @@ impl CacheTtls {
             users: env_duration("P4HUB_CACHE_TTL_USERS_SECS", 300),
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
             groups: env_duration("P4HUB_CACHE_TTL_GROUPS_SECS", 300),
+            properties: env_duration("P4HUB_CACHE_TTL_PROPERTIES_SECS", 300),
             upgrades: env_duration("P4HUB_CACHE_TTL_UPGRADES_SECS", 300),
         }
     }
@@ -1241,6 +1245,26 @@ impl CachedP4Client {
         .await
     }
 
+    pub async fn list_properties_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<P4Property>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached(
+            "properties",
+            &params,
+            self.ttls.properties,
+            refresh,
+            move || {
+                let servers = servers.clone();
+                async move { self.inner.list_properties(servers.as_deref()).await }
+            },
+        )
+        .await
+    }
+
     /// Cached `p4 -ztag upgrades` fan-out across every configured commit
     /// server. Upgrade steps change only around server upgrades, so this is
     /// slow-moving data keyed by the optional commit server filter.
@@ -1380,6 +1404,15 @@ impl P4Client for CachedP4Client {
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<P4Group>, P4Error> {
         self.list_groups_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_properties(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<P4Property>, P4Error> {
+        self.list_properties_cached(commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1547,6 +1580,15 @@ mod tests {
             &self,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<P4Group>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_properties(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<P4Property>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
@@ -2633,5 +2675,6 @@ mod tests {
         assert_eq!(ttls.users, Duration::from_secs(300));
         assert_eq!(ttls.clients, Duration::from_secs(300));
         assert_eq!(ttls.groups, Duration::from_secs(300));
+        assert_eq!(ttls.properties, Duration::from_secs(300));
     }
 }

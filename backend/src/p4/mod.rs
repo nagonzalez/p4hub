@@ -653,6 +653,47 @@ pub struct P4Group {
     pub user: Option<String>,
 }
 
+/// A Perforce server property as reported by `p4 -ztag property -l`, tagged
+/// with the commit server that reported it.
+///
+/// Mirrors the complete field set real `p4 -ztag property -l` output reports:
+/// `name`, `value`, `sequence`, `time`, `modified`, `modifiedBy`, plus
+/// `scope`/`scopeName` which only appear for scoped properties. The `Option`
+/// fields are those some server versions/configurations omit (properties set
+/// without a recorded modification time report neither `time` nor
+/// `modified`/`modifiedBy`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct P4Property {
+    /// Commit server that reported this property (`ServerID` / commit root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this property's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this property.
+    pub server_id: String,
+    /// Property name reported by `p4 -ztag property -l` (`name`).
+    pub name: String,
+    /// Property value reported by `p4 -ztag property -l` (`value`).
+    pub value: String,
+    /// Property sequence number reported by `p4 -ztag property -l`
+    /// (`sequence`); optional.
+    pub sequence: Option<i64>,
+    /// Epoch seconds when the property was first set (`time`); optional.
+    pub time: Option<i64>,
+    /// Epoch seconds when the property was last modified (`modified`);
+    /// optional.
+    pub modified: Option<i64>,
+    /// User who last modified the property (`modifiedBy`); optional.
+    pub modified_by: Option<String>,
+    /// Scope of a scoped property (`scope`, e.g. `service`, `form`, `user`,
+    /// `group`); `None` for unscoped (global) properties.
+    pub scope: Option<String>,
+    /// Name of the scope target (`scopeName`) for scoped properties; `None`
+    /// for unscoped (global) properties.
+    pub scope_name: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -1064,6 +1105,17 @@ pub trait P4Client: Send + Sync {
     /// server identifiers; `None` queries every configured server.
     async fn list_groups(&self, commit_servers: Option<&[String]>)
         -> Result<Vec<P4Group>, P4Error>;
+    /// Lists Perforce server properties across every configured commit
+    /// server, each attributed to the commit server that reported it.
+    ///
+    /// Strictly read-only (`p4 -ztag property -l`): never invokes interactive
+    /// or mutating flags. `commit_servers` optionally limits the fan-out to
+    /// the given commit server identifiers; `None` queries every configured
+    /// server.
+    async fn list_properties(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<P4Property>, P4Error>;
     /// Persists a new `commitGroup` display label for a commit server via
     /// `p4 property -a -n p4hub.commitGroup -v <new_commit_group>`.
     async fn set_commit_group(

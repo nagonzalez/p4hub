@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
     normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, License, MonitorProcess,
-    P4Client, P4Error, P4Group, P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream,
-    TopologySnapshot, Trigger, UpgradeStep,
+    P4Client, P4Error, P4Group, P4Property, P4User, PathSize, ProtectTable, SetCommitGroupResult,
+    Stream, TopologySnapshot, Trigger, UpgradeStep,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -74,6 +74,7 @@ pub struct CacheTtlResponse {
     pub users_secs: u64,
     pub clients_secs: u64,
     pub groups_secs: u64,
+    pub properties_secs: u64,
     pub upgrades_secs: u64,
 }
 
@@ -100,6 +101,7 @@ fn cache_status(client: &CachedP4Client) -> CacheStatusResponse {
             users_secs: ttls.users.as_secs(),
             clients_secs: ttls.clients.as_secs(),
             groups_secs: ttls.groups.as_secs(),
+            properties_secs: ttls.properties.as_secs(),
             upgrades_secs: ttls.upgrades.as_secs(),
         },
     }
@@ -370,6 +372,36 @@ pub async fn groups(
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })?;
     Ok((cache_headers(outcome, backend), Json(groups)))
+}
+
+/// Lists Perforce server properties across every configured commit server.
+///
+/// Strictly read-only (`p4 -ztag property -l`): never invokes interactive or
+/// mutating flags. Supports the shared `?commitServer=` / `?commitGroup=`
+/// filters and `?refresh=true` cache bypass like every other cached GET
+/// endpoint. A commit server that denies `p4 property` with a permission
+/// error (insufficient permissions, e.g. a `super`/`admin`-only installation)
+/// is skipped by the provider while other commit servers succeed; genuine
+/// failures (unreachable server, auth error) propagate as 502 instead of
+/// being masked as an empty list.
+pub async fn properties(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<P4Property>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (properties, outcome, backend) = state
+        .p4
+        .list_properties_cached(commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(properties)))
 }
 
 /// Lists Perforce server upgrade steps across every configured commit server.
