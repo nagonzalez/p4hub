@@ -16,6 +16,7 @@ import {
   protectEntryMatchesQuery,
   streamKind,
   uniqueCommitServers,
+  upgradeMatchesQuery,
   userMatchesQuery,
 } from './utils';
 import type {
@@ -28,6 +29,7 @@ import type {
   P4User,
   ProtectEntry,
   Stream,
+  UpgradeStep,
 } from './types';
 
 describe('formatters', () => {
@@ -261,6 +263,42 @@ describe('monitorMatchesQuery', () => {
     const sparse = monitor({ time: null, args: null });
     expect(monitorMatchesQuery(sparse, '22652')).toBe(true);
     expect(monitorMatchesQuery(sparse, 'submit')).toBe(false);
+  });
+});
+
+describe('upgradeMatchesQuery', () => {
+  const step = (overrides: Partial<UpgradeStep> = {}): UpgradeStep => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    upgrade: 'SplitInteg',
+    state: 'completed',
+    began: 1_798_248_565,
+    finished: 1_798_248_566,
+    ...overrides,
+  });
+
+  it('matches an empty or whitespace-only query', () => {
+    expect(upgradeMatchesQuery(step(), '')).toBe(true);
+    expect(upgradeMatchesQuery(step(), '   ')).toBe(true);
+  });
+
+  it('matches step name and state case-insensitively', () => {
+    expect(upgradeMatchesQuery(step(), 'split')).toBe(true);
+    expect(upgradeMatchesQuery(step(), 'INTEG')).toBe(true);
+    expect(upgradeMatchesQuery(step(), 'COMPLETED')).toBe(true);
+    expect(upgradeMatchesQuery(step(), 'running')).toBe(false);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(upgradeMatchesQuery(step(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates steps whose optional timestamps were never reported', () => {
+    const sparse = step({ began: null, finished: null, state: 'needed' });
+    expect(upgradeMatchesQuery(sparse, 'split')).toBe(true);
+    expect(upgradeMatchesQuery(sparse, 'needed')).toBe(true);
+    expect(upgradeMatchesQuery(sparse, 'completed')).toBe(false);
   });
 });
 
