@@ -36,7 +36,7 @@ use tracing::warn;
 use super::{
     Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
     P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep,
+    TypemapEntry, UpgradeStep,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -72,6 +72,7 @@ pub struct CacheTtls {
     pub streams: Duration,
     pub changes: Duration,
     pub triggers: Duration,
+    pub typemap: Duration,
     pub users: Duration,
     pub clients: Duration,
     pub groups: Duration,
@@ -86,6 +87,9 @@ impl Default for CacheTtls {
             streams: Duration::from_secs(30),
             changes: Duration::from_secs(10),
             triggers: Duration::from_secs(30),
+            // The typemap is an admin-edited, admin-read config table like
+            // triggers: it shares the same short default TTL.
+            typemap: Duration::from_secs(30),
             // User accounts change far less frequently than changelists or
             // streams, so they get the longest default TTL. Client workspaces
             // and groups are similarly slow-moving data and share the TTL.
@@ -109,6 +113,7 @@ impl CacheTtls {
             streams: env_duration("P4HUB_CACHE_TTL_STREAMS_SECS", 30),
             changes: env_duration("P4HUB_CACHE_TTL_CHANGES_SECS", 10),
             triggers: env_duration("P4HUB_CACHE_TTL_TRIGGERS_SECS", 30),
+            typemap: env_duration("P4HUB_CACHE_TTL_TYPEMAP_SECS", 30),
             users: env_duration("P4HUB_CACHE_TTL_USERS_SECS", 300),
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
             groups: env_duration("P4HUB_CACHE_TTL_GROUPS_SECS", 300),
@@ -1199,6 +1204,24 @@ impl CachedP4Client {
         .await
     }
 
+    /// Cached `p4 -ztag typemap -o` fan-out across every configured commit
+    /// server. The typemap is an admin-edited config table read through the
+    /// admin-only `typemap` command, so it is keyed by the optional commit
+    /// server filter with the same short TTL as the triggers table.
+    pub async fn list_typemap_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<TypemapEntry>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached("typemap", &params, self.ttls.typemap, refresh, move || {
+            let servers = servers.clone();
+            async move { self.inner.list_typemap(servers.as_deref()).await }
+        })
+        .await
+    }
+
     pub async fn list_users_cached(
         &self,
         commit_servers: Option<&[String]>,
@@ -1332,6 +1355,15 @@ impl P4Client for CachedP4Client {
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<Trigger>, P4Error> {
         self.list_triggers_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_typemap(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<TypemapEntry>, P4Error> {
+        self.list_typemap_cached(commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1492,6 +1524,15 @@ mod tests {
             &self,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<Trigger>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_typemap(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<TypemapEntry>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
@@ -2630,6 +2671,7 @@ mod tests {
         assert_eq!(ttls.streams, Duration::from_secs(30));
         assert_eq!(ttls.changes, Duration::from_secs(10));
         assert_eq!(ttls.triggers, Duration::from_secs(30));
+        assert_eq!(ttls.typemap, Duration::from_secs(30));
         assert_eq!(ttls.users, Duration::from_secs(300));
         assert_eq!(ttls.clients, Duration::from_secs(300));
         assert_eq!(ttls.groups, Duration::from_secs(300));

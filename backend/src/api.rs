@@ -11,7 +11,7 @@ use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
     normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, License, MonitorProcess,
     P4Client, P4Error, P4Group, P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream,
-    TopologySnapshot, Trigger, UpgradeStep,
+    TopologySnapshot, Trigger, TypemapEntry, UpgradeStep,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -71,6 +71,7 @@ pub struct CacheTtlResponse {
     pub streams_secs: u64,
     pub changes_secs: u64,
     pub triggers_secs: u64,
+    pub typemap_secs: u64,
     pub users_secs: u64,
     pub clients_secs: u64,
     pub groups_secs: u64,
@@ -97,6 +98,7 @@ fn cache_status(client: &CachedP4Client) -> CacheStatusResponse {
             streams_secs: ttls.streams.as_secs(),
             changes_secs: ttls.changes.as_secs(),
             triggers_secs: ttls.triggers.as_secs(),
+            typemap_secs: ttls.typemap.as_secs(),
             users_secs: ttls.users.as_secs(),
             clients_secs: ttls.clients.as_secs(),
             groups_secs: ttls.groups.as_secs(),
@@ -287,6 +289,39 @@ pub async fn triggers(
         .await
         .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))?;
     Ok((cache_headers(outcome, backend), Json(triggers)))
+}
+
+/// Lists the read-only Perforce typemap (filetype mappings) table across
+/// every configured commit server.
+///
+/// Backed by the strictly read-only `p4 -ztag typemap -o` command: it never
+/// invokes the mutating `typemap -i` flag, it only prints the table. Each
+/// entry carries its originating `commitServer` / `commitGroup` /
+/// `serverId` identity and its `TypeMapN` table index. `p4 typemap` requires
+/// admin access on some deployments: a commit server that refuses it is
+/// logged and skipped by the provider instead of failing the whole request;
+/// only when every configured commit server failed does the request fail.
+///
+/// Supports the shared `?commitServer=` / `?commitGroup=` filters and
+/// `?refresh=true` cache bypass like every other cached GET endpoint.
+pub async fn typemap(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<TypemapEntry>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (entries, outcome, backend) = state
+        .p4
+        .list_typemap_cached(commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(entries)))
 }
 
 /// Lists Perforce users across every configured commit server.

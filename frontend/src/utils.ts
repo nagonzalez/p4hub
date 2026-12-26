@@ -10,6 +10,7 @@ import type {
   ServerRole,
   Stream,
   Trigger,
+  TypemapEntry,
   UpgradeStep,
 } from './types';
 
@@ -100,6 +101,18 @@ export function triggerMatchesQuery(trigger: Trigger, query: string): boolean {
     trigger.path.toLowerCase().includes(needle) ||
     trigger.command.toLowerCase().includes(needle) ||
     trigger.raw.toLowerCase().includes(needle)
+  );
+}
+
+/** Case-insensitive search across a `p4 typemap -o` entry's fields. */
+export function typemapMatchesQuery(entry: TypemapEntry, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    entry.fileType.toLowerCase().includes(needle) ||
+    entry.path.toLowerCase().includes(needle) ||
+    entry.raw.toLowerCase().includes(needle)
   );
 }
 

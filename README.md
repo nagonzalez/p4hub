@@ -62,6 +62,8 @@ Tunable per-endpoint TTLs (seconds; `0` disables caching for that endpoint):
 | `P4HUB_CACHE_TTL_DEPOTS_SECS` | `60` |
 | `P4HUB_CACHE_TTL_STREAMS_SECS` | `30` |
 | `P4HUB_CACHE_TTL_CHANGES_SECS` | `10` |
+| `P4HUB_CACHE_TTL_TRIGGERS_SECS` | `30` |
+| `P4HUB_CACHE_TTL_TYPEMAP_SECS` | `30` |
 | `P4HUB_CACHE_TTL_USERS_SECS` | `300` |
 | `P4HUB_CACHE_TTL_CLIENTS_SECS` | `300` |
 | `P4HUB_CACHE_TTL_GROUPS_SECS` | `300` |

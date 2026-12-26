@@ -480,6 +480,75 @@ curl "http://localhost:8080/api/v1/triggers?refresh=true"
 
 ---
 
+## `GET /api/v1/typemap`
+
+Lists the read-only Perforce typemap (filetype mappings) table (backed by
+`p4 -ztag typemap -o`, never the mutating `typemap -i` flag) across every
+configured commit server, optionally filtered by commit server. Each entry
+is attributed to the commit server it lives on. Entries are preserved in
+table order; a filetype pattern may repeat across entries, and later entries
+override earlier ones when a file matches several patterns. Because `typemap`
+requires admin access on some deployments, a commit server that rejects the
+command is skipped gracefully: the remaining commit servers still report
+their typemap instead of failing the whole request.
+
+**Query parameters**
+
+| Parameter      | Type   | Required | Description                                                              |
+|----------------|--------|----------|--------------------------------------------------------------------------|
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
+| `commitGroup`  | string | no       | Commit group filter (commit root `ServerID`, e.g. `p4-commit-01`). Matches an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+| `refresh`      | string | no       | `refresh=true` bypasses the cache TTL and forces a fresh `p4 -ztag typemap -o` query. |
+
+**Example request**
+
+```bash
+curl http://localhost:8080/api/v1/typemap
+curl "http://localhost:8080/api/v1/typemap?commitServer=commit-eu-central"
+curl "http://localhost:8080/api/v1/typemap?refresh=true"
+```
+
+**Example response** — `200 OK`
+
+```json
+[
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "index": 0,
+    "fileType": "text",
+    "path": "*.c",
+    "raw": "text *.c"
+  },
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "index": 7,
+    "fileType": "ltext",
+    "path": "//depot/docs/My Project/*.pdf",
+    "raw": "ltext \"//depot/docs/My Project/*.pdf\""
+  }
+]
+```
+
+`TypemapEntry` fields (one entry per `TypeMapN` line of the `p4 -ztag
+typemap -o` spec; entries are preserved in table order, so a filetype or
+pattern may repeat and later entries override earlier ones):
+
+| Field         | Type   | Description                                                        |
+|---------------|--------|--------------------------------------------------------------------|
+| `commitServer`| string | Identifier of the commit server the mapping lives on.               |
+| `commitGroup` | string | Commit group (commit root `ServerID`) the mapping's commit server belongs to. |
+| `serverId`    | string | `ServerID` of the commit server the mapping lives on.               |
+| `index`       | number | Position of the entry in the commit server's typemap table (numeric suffix of its `TypeMapN` field). |
+| `fileType`    | string | Official filetype of the mapping (e.g. `text`, `text+x`, `binary+S`, `utf16`, `ltext`). |
+| `path`        | string | Depot/file pattern the filetype applies to; double-quoted on the server when the pattern contains spaces (quotes are stripped in this field, preserved in `raw`). |
+| `raw`         | string | Raw `TypeMapN` spec line the entry was parsed from.                |
+
+---
+
 ## `GET /api/v1/license`
 
 Lists Perforce license details across every configured commit server as one
@@ -748,6 +817,7 @@ curl "http://localhost:8080/api/v1/upgrades?refresh=true"
 | GET    | `/api/v1/streams`    | Streams, with `?depot=` and `?commitServer=` filters. |
 | GET    | `/api/v1/changes`    | Recent changelists, with `?limit=`, `?depot=`, and `?commitServer=` filters. |
 | GET    | `/api/v1/triggers`   | Read-only triggers table, with `?commitServer=`, `?commitGroup=`, and `?refresh=` filters. |
+| GET    | `/api/v1/typemap`    | Read-only typemap (filetype mappings) table, with `?commitServer=`, `?commitGroup=`, and `?refresh=` filters. |
 | GET    | `/api/v1/license`    | Read-only merged license spec and usage per commit server, with `?commitServer=` filter. |
 | GET    | `/api/v1/monitor`    | Monitored server processes (read-only `p4 monitor show`), with `?commitServer=` filter. |
 | GET    | `/api/v1/upgrades`   | Server upgrade steps (read-only `p4 upgrades`), with `?commitServer=` and `?refresh=` support. |

@@ -31,6 +31,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/streams", get(api::streams))
         .route("/api/v1/changes", get(api::changes))
         .route("/api/v1/triggers", get(api::triggers))
+        .route("/api/v1/typemap", get(api::typemap))
         .route("/api/v1/protect", get(api::protect))
         .route("/api/v1/license", get(api::license))
         .route("/api/v1/monitor", get(api::monitor))
@@ -157,6 +158,7 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["streamsSecs"], 30);
         assert_eq!(json["cache"]["ttls"]["changesSecs"], 10);
         assert_eq!(json["cache"]["ttls"]["triggersSecs"], 30);
+        assert_eq!(json["cache"]["ttls"]["typemapSecs"], 30);
         assert_eq!(json["cache"]["ttls"]["usersSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["clientsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["groupsSecs"], 300);
@@ -211,6 +213,18 @@ mod tests {
         assert_eq!(res.headers()["x-cache"], "BYPASS");
         let res = get(app.clone(), "/api/v1/triggers").await;
         assert_eq!(res.headers()["x-cache"], "HIT");
+
+        // Typemap carries the same cache semantics, including ?refresh=true.
+        let res = get(app.clone(), "/api/v1/typemap").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/typemap?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        let res = get(app.clone(), "/api/v1/typemap").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        // Filtered and unfiltered typemap queries are distinct cache keys.
+        let res = get(app.clone(), "/api/v1/typemap?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
 
         // Users carry the same cache semantics, including ?refresh=true.
         let res = get(app.clone(), "/api/v1/users").await;
@@ -430,6 +444,13 @@ mod tests {
             .all(|trigger| trigger["commitGroup"] == "commit-us-west"
                 && trigger["serverId"] == "commit-us-west"));
 
+        let typemap = get_json("/api/v1/typemap?commitGroup=commit-us-west").await;
+        let typemap = typemap.as_array().unwrap();
+        assert!(!typemap.is_empty());
+        assert!(typemap.iter().all(|entry| {
+            entry["commitGroup"] == "commit-us-west" && entry["serverId"] == "commit-us-west"
+        }));
+
         // Combining commitServer and commitGroup keeps the union semantics.
         let combined =
             get_json("/api/v1/depots?commitServer=commit-eu-central&commitGroup=commit-us-west")
@@ -584,9 +605,10 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(tool_names.len(), 15);
+        assert_eq!(tool_names.len(), 16);
         assert!(tool_names.contains(&"p4_get_sizes".to_string()));
         assert!(tool_names.contains(&"p4_get_triggers".to_string()));
+        assert!(tool_names.contains(&"p4_get_typemap".to_string()));
         assert!(tool_names.contains(&"p4_list_upgrades".to_string()));
 
         let call_req = Request::builder()
@@ -673,6 +695,63 @@ mod tests {
         assert_eq!(json["error"]["code"], -32602);
     }
 
+    /// `p4_get_typemap` returns the mock typemap table with commit server
+    /// attribution, and its `commitServer` argument narrows the result.
+    #[tokio::test]
+    async fn mcp_p4_get_typemap_tool_works() {
+        async fn call_typemap(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_get_typemap", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        let json = call_typemap(json!({})).await;
+        assert!(json["error"].is_null(), "unexpected error: {json}");
+        let text = json["result"]["content"][0]["text"].as_str().unwrap();
+        let entries: Value = serde_json::from_str(text).unwrap();
+        let entries = entries.as_array().unwrap();
+        assert_eq!(entries.len(), 7);
+        assert!(entries.iter().all(|entry| {
+            entry["commitServer"]
+                .as_str()
+                .is_some_and(|server| server == "commit-us-west" || server == "commit-eu-central")
+        }));
+        assert!(text.contains("*.c"));
+        // The quoted depot pattern with spaces survives end to end.
+        assert!(text.contains("//depot/docs/My Project/*.pdf"));
+
+        // The commitServer argument narrows the table to one commit server.
+        let json = call_typemap(json!({ "commitServer": "p4-commit-02" })).await;
+        let text = json["result"]["content"][0]["text"].as_str().unwrap();
+        let entries: Value = serde_json::from_str(text).unwrap();
+        let patterns: Vec<&str> = entries
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(patterns, vec!["*.py", "*.txt", "*.gz"]);
+
+        // A non-string commitServer argument is rejected with -32602.
+        let json = call_typemap(json!({ "commitServer": 42 })).await;
+        assert_eq!(json["error"]["code"], -32602);
+    }
+
     /// `GET /api/v1/triggers` returns the mock triggers table with camelCase
     /// fields, commit server attribution, and `?commitServer=` filtering.
     #[tokio::test]
@@ -729,6 +808,65 @@ mod tests {
                 "spec-form-check"
             ]
         );
+    }
+
+    /// `GET /api/v1/typemap` returns the mock typemap table with camelCase
+    /// fields, commit server attribution, and `?commitServer=` filtering.
+    #[tokio::test]
+    async fn typemap_endpoint_returns_mock_typemap() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/typemap")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let entries = json.as_array().unwrap();
+        assert_eq!(entries.len(), 7);
+        let first = &entries[0];
+        assert_eq!(first["fileType"], "text");
+        assert_eq!(first["path"], "*.c");
+        assert_eq!(first["index"], 0);
+        assert_eq!(first["commitServer"], "commit-us-west");
+        assert_eq!(first["commitGroup"], "commit-us-west");
+        assert_eq!(first["serverId"], "commit-us-west");
+        assert_eq!(first["raw"], "text *.c");
+
+        // The quoted depot pattern with spaces is returned unquoted while
+        // `raw` keeps the verbatim server line.
+        let quoted = entries
+            .iter()
+            .find(|entry| entry["fileType"] == "ltext")
+            .expect("quoted typemap entry");
+        assert_eq!(quoted["path"], "//depot/docs/My Project/*.pdf");
+        assert_eq!(quoted["raw"], "ltext \"//depot/docs/My Project/*.pdf\"");
+
+        // `?commitServer=` narrows the table and accepts server names.
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/typemap?commitServer=p4-commit-02")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let patterns: Vec<&str> = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(patterns, vec!["*.py", "*.txt", "*.gz"]);
     }
 
     #[tokio::test]
@@ -1458,6 +1596,7 @@ mod tests {
             "p4_list_changes",
             "p4_get_protect",
             "p4_get_license",
+            "p4_get_typemap",
             "p4_list_monitor",
             "p4_list_upgrades",
             "p4_list_users",

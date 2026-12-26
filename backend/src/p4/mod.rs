@@ -314,6 +314,42 @@ pub struct Trigger {
     pub raw: String,
 }
 
+/// One parsed line from the Perforce typemap (filetype mappings) table of
+/// `p4 -ztag typemap -o`.
+///
+/// `p4 -ztag typemap -o` prints the typemap spec as a single record whose
+/// indexed `TypeMap0`, `TypeMap1`, ... fields each hold one `<filetype>
+/// <path>` table entry. Entries are preserved in table order (later entries
+/// override earlier ones when a file matches several patterns), so entries
+/// carry their `TypeMapN` index.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TypemapEntry {
+    /// Identifier of the commit server this mapping was read from
+    /// (`ServerID`).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this mapping's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server this mapping was read from.
+    pub server_id: String,
+    /// Position of this entry in the commit server's typemap table, parsed
+    /// from the numeric suffix of its `TypeMapN` `-ztag` field. Later
+    /// entries override earlier ones for files matching several patterns.
+    pub index: usize,
+    /// Perforce filetype assigned to files matching `path` (first token of
+    /// the `TypeMapN` entry), e.g. `text`, `text+x`, `utf16`, `binary`,
+    /// `binary+S`, or `ltext`.
+    pub file_type: String,
+    /// Depot file pattern the filetype applies to (second token of the
+    /// entry). Depot patterns containing spaces arrive double-quoted and are
+    /// returned with the quotes stripped.
+    pub path: String,
+    /// Raw `TypeMapN` spec line this entry was parsed from, for display and
+    /// debugging fidelity.
+    pub raw: String,
+}
+
 /// One parsed line from the `Protections` table of `p4 -ztag protect -o`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -997,6 +1033,16 @@ pub trait P4Client: Send + Sync {
         &self,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<Trigger>, P4Error>;
+    /// Lists the read-only Perforce typemap (filetype mappings) table
+    /// (`p4 -ztag typemap -o`) across every configured commit server,
+    /// optionally filtered to a set of commit servers.
+    ///
+    /// Strictly read-only: implementations must never invoke mutating or
+    /// interactive `p4` flags (never `typemap -i`).
+    async fn list_typemap(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<TypemapEntry>, P4Error>;
     /// Reads the protections table (`p4 -ztag protect -o`, strictly read-only)
     /// across every configured commit server, optionally filtered to a set of
     /// commit servers.
