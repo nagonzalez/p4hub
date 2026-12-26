@@ -273,6 +273,29 @@ export interface MonitorProcess {
 }
 
 /**
+ * One Perforce server upgrade step via `GET /api/v1/upgrades`, attributed to
+ * the commit server that reported it. Mirrors the real `p4 -ztag upgrades`
+ * field set (`upgrade`, `state`, plus the optional `began`/`finished`
+ * timestamps servers only report for steps that started or completed).
+ */
+export interface UpgradeStep {
+  /** Identifier of the commit server reporting this step (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this step's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server reporting this step. */
+  serverId: string;
+  /** Upgrade step name (e.g. `SplitInteg`); not unique — deprecated placeholder steps repeat. */
+  upgrade: string;
+  /** Raw state as reported by p4: `needed`, `pending`, `running`, `completed`, `isolated`, or `failed`. */
+  state: string;
+  /** Unix epoch seconds when the step began; `null` when it has not started (or ever ran). */
+  began: number | null;
+  /** Unix epoch seconds when the step finished; `null` until the step completes. */
+  finished: number | null;
+}
+
+/**
  * A Perforce user via `GET /api/v1/users`, attributed to the commit server
  * that reported it.
  */
