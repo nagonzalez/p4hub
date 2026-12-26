@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
-    normalize_commit_server_filters, Changelist, Depot, P4Client, P4Error, Stream,
+    normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, License, MonitorProcess,
+    P4Client, P4Error, P4Group, P4User, ProtectTable, SetCommitGroupResult, Stream,
     TopologySnapshot, Trigger,
 };
 
@@ -70,6 +71,9 @@ pub struct CacheTtlResponse {
     pub streams_secs: u64,
     pub changes_secs: u64,
     pub triggers_secs: u64,
+    pub users_secs: u64,
+    pub clients_secs: u64,
+    pub groups_secs: u64,
 }
 
 #[derive(Serialize)]
@@ -92,6 +96,9 @@ fn cache_status(client: &CachedP4Client) -> CacheStatusResponse {
             streams_secs: ttls.streams.as_secs(),
             changes_secs: ttls.changes.as_secs(),
             triggers_secs: ttls.triggers.as_secs(),
+            users_secs: ttls.users.as_secs(),
+            clients_secs: ttls.clients.as_secs(),
+            groups_secs: ttls.groups.as_secs(),
         },
     }
 }
@@ -171,6 +178,22 @@ pub async fn depots(
         .await
         .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))?;
     Ok((cache_headers(outcome, backend), Json(depots)))
+}
+
+pub async fn protect(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<Json<Vec<ProtectTable>>, (StatusCode, String)> {
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    state
+        .p4
+        .get_protect(commit_servers.as_deref())
+        .await
+        .map(Json)
+        .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))
 }
 
 pub async fn streams(
@@ -262,4 +285,153 @@ pub async fn triggers(
         .await
         .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))?;
     Ok((cache_headers(outcome, backend), Json(triggers)))
+}
+
+/// Lists Perforce users across every configured commit server.
+///
+/// Supports the shared `?commitServer=` / `?commitGroup=` filters and
+/// `?refresh=true` cache bypass like every other cached GET endpoint. A
+/// commit server that denies `p4 users` (insufficient permissions) is
+/// skipped by the provider instead of failing the whole request.
+pub async fn users(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<P4User>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (users, outcome, backend) = state
+        .p4
+        .list_users_cached(commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(users)))
+}
+
+/// Lists Perforce client workspaces across every configured commit server.
+///
+/// Strictly read-only (`p4 -ztag clients`): never invokes interactive or
+/// mutating flags. Supports the shared `?commitServer=` / `?commitGroup=`
+/// filters and `?refresh=true` cache bypass like every other cached GET
+/// endpoint. A commit server that denies `p4 clients` with a permission
+/// error (insufficient permissions, e.g. a `super`/`admin`-only installation)
+/// is skipped by the provider while other commit servers succeed; genuine
+/// failures (unreachable server, auth error) propagate as 502 instead of
+/// being masked as an empty list.
+pub async fn clients(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<ClientWorkspace>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (clients, outcome, backend) = state
+        .p4
+        .list_clients_cached(commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(clients)))
+}
+
+/// Lists Perforce groups across every configured commit server.
+///
+/// Supports the shared `?commitServer=` / `?commitGroup=` filters and
+/// `?refresh=true` cache bypass like every other cached GET endpoint. A
+/// commit server that denies `p4 groups` (insufficient permissions, e.g. a
+/// non-super/admin connection) is skipped by the provider instead of failing
+/// the whole request.
+pub async fn groups(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<P4Group>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (groups, outcome, backend) = state
+        .p4
+        .list_groups_cached(commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(groups)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetCommitGroupRequest {
+    pub server_id: String,
+    #[serde(default)]
+    pub current_commit_group: Option<String>,
+    pub new_commit_group: String,
+}
+
+/// Updates a commit server's `p4hub.commitGroup` label via `p4 property` and
+/// invalidates cached topology, depots, streams, changes, and users views.
+pub async fn set_commit_group(
+    State(state): State<AppState>,
+    Json(body): Json<SetCommitGroupRequest>,
+) -> Result<Json<SetCommitGroupResult>, (StatusCode, String)> {
+    let result = state
+        .p4
+        .set_commit_group_and_invalidate(
+            body.server_id.trim(),
+            body.current_commit_group.as_deref(),
+            &body.new_commit_group,
+        )
+        .await
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            P4Error::PermissionDenied(message) => (StatusCode::FORBIDDEN, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok(Json(result))
+}
+
+pub async fn license(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<Json<Vec<License>>, (StatusCode, String)> {
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    state
+        .p4
+        .list_licenses(commit_servers.as_deref())
+        .await
+        .map(Json)
+        .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))
+}
+
+pub async fn monitor(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<Json<Vec<MonitorProcess>>, (StatusCode, String)> {
+    // Strictly read-only `p4 monitor show` across every configured commit
+    // server; no cache exists for `?refresh=`, so the commit server filters
+    // are the only query parameters.
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    state
+        .p4
+        .list_monitor(commit_servers.as_deref())
+        .await
+        .map(Json)
+        .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))
 }

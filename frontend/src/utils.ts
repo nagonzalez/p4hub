@@ -1,4 +1,15 @@
-import type { Changelist, ServerRole, Stream, Trigger } from './types';
+import type {
+  Changelist,
+  ClientWorkspace,
+  License,
+  MonitorProcess,
+  P4Group,
+  P4User,
+  ProtectEntry,
+  ServerRole,
+  Stream,
+  Trigger,
+} from './types';
 
 export function formatUptime(seconds: number): string {
   if (seconds <= 0) return '0m';
@@ -61,6 +72,113 @@ export function triggerMatchesQuery(trigger: Trigger, query: string): boolean {
     trigger.path.toLowerCase().includes(needle) ||
     trigger.command.toLowerCase().includes(needle) ||
     trigger.raw.toLowerCase().includes(needle)
+  );
+}
+
+/** Case-insensitive search across a `p4 protect -o` entry's fields. */
+export function protectEntryMatchesQuery(entry: ProtectEntry, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    String(entry.index).includes(needle) ||
+    entry.access.toLowerCase().includes(needle) ||
+    entry.kind.toLowerCase().includes(needle) ||
+    entry.name.toLowerCase().includes(needle) ||
+    entry.host.toLowerCase().includes(needle) ||
+    entry.path.toLowerCase().includes(needle) ||
+    entry.raw.toLowerCase().includes(needle)
+  );
+}
+
+/** Case-insensitive license search across the merged `license -o` spec and
+ * `license -u` usage fields (license name, customer, application, platform,
+ * IP address, expirations, capabilities, and usage/limit counts). */
+export function licenseMatchesQuery(license: License, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  const text = [
+    license.license,
+    license.customer,
+    license.application,
+    license.platform,
+    license.ipAddress,
+    license.licenseExpires,
+    license.supportExpires,
+    license.licenseTimeRemaining,
+    license.users,
+    license.clients,
+    license.files,
+    license.isLicensed === null ? null : String(license.isLicensed),
+    license.userCount === null ? null : String(license.userCount),
+    license.userLimit === null ? null : String(license.userLimit),
+    license.clientCount === null ? null : String(license.clientCount),
+    license.clientLimit === null ? null : String(license.clientLimit),
+    license.fileCount === null ? null : String(license.fileCount),
+    license.fileLimit === null ? null : String(license.fileLimit),
+    license.repoCount === null ? null : String(license.repoCount),
+    license.repoLimit === null ? null : String(license.repoLimit),
+    ...license.capabilities,
+  ]
+    .filter((value): value is string => value !== null && value !== '')
+    .join('\u0000')
+    .toLowerCase();
+  return text.includes(needle);
+}
+
+/** Case-insensitive monitor search across PID, status, user, elapsed time, program, and args. */
+export function monitorMatchesQuery(monitor: MonitorProcess, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    String(monitor.id).includes(needle) ||
+    monitor.status.toLowerCase().includes(needle) ||
+    monitor.user.toLowerCase().includes(needle) ||
+    (monitor.time?.toLowerCase().includes(needle) ?? false) ||
+    monitor.prog.toLowerCase().includes(needle) ||
+    (monitor.args?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/** Case-insensitive user search across name, email, full name, type, and auth method. */
+export function userMatchesQuery(user: P4User, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    user.user.toLowerCase().includes(needle) ||
+    (user.email?.toLowerCase().includes(needle) ?? false) ||
+    (user.fullName?.toLowerCase().includes(needle) ?? false) ||
+    (user.userType?.toLowerCase().includes(needle) ?? false) ||
+    (user.authMethod?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/** Case-insensitive client workspace search across name, owner, host, root, stream, and description. */
+export function clientMatchesQuery(client: ClientWorkspace, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    client.client.toLowerCase().includes(needle) ||
+    client.owner.toLowerCase().includes(needle) ||
+    (client.host?.toLowerCase().includes(needle) ?? false) ||
+    (client.root?.toLowerCase().includes(needle) ?? false) ||
+    (client.stream?.toLowerCase().includes(needle) ?? false) ||
+    client.description.toLowerCase().includes(needle)
+  );
+}
+
+/** Case-insensitive group search across the group name and the optional user tag. */
+export function groupMatchesQuery(group: P4Group, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    group.group.toLowerCase().includes(needle) ||
+    (group.user?.toLowerCase().includes(needle) ?? false)
   );
 }
 

@@ -18,6 +18,29 @@ pub enum P4Error {
     /// safe or valid to forward to `p4`; surfaces as HTTP 400 / MCP -32602.
     #[error("invalid request input: {0}")]
     InvalidInput(String),
+    /// Configured `P4USER` lacks required Perforce permissions (e.g. `admin`
+    /// or `super` for `p4 property`); surfaces as HTTP 403 / MCP -32003.
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+}
+
+/// Perforce `p4 property` name storing an operator-edited `commitGroup` label.
+pub const COMMIT_GROUP_PROPERTY: &str = "p4hub.commitGroup";
+/// Maximum allowed length for a `commitGroup` display label.
+pub const MAX_COMMIT_GROUP_LEN: usize = 64;
+
+/// Result returned after updating a commit server's `p4hub.commitGroup` label.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetCommitGroupResult {
+    /// `ServerID` of the commit server whose label was updated.
+    pub server_id: String,
+    /// Previous `commitGroup` label before the update.
+    pub previous_commit_group: String,
+    /// New `commitGroup` label persisted in Perforce.
+    pub commit_group: String,
+    /// Perforce property name written (`p4hub.commitGroup`).
+    pub property: String,
 }
 
 /// Every official Helix Core server/service role reported by `p4 servers`.
@@ -265,6 +288,304 @@ pub struct Trigger {
     pub raw: String,
 }
 
+/// One parsed line from the `Protections` table of `p4 -ztag protect -o`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtectEntry {
+    /// Zero-based entry index from the `p4 -ztag` key (e.g. `Protections0` -> `0`).
+    pub index: usize,
+    /// Access level / permission token (e.g. `list`, `read`, `open`, `write`,
+    /// `admin`, `super`, `review`, `owner`, `=read`, `=open`, `=write`,
+    /// `=branch`).
+    pub access: String,
+    /// Entity kind (`user` or `group`).
+    pub kind: String,
+    /// User name, group name, or `*`.
+    pub name: String,
+    /// Host / IP / CIDR specification (e.g. `*`, `10.0.0.0/8`).
+    pub host: String,
+    /// Depot path pattern (including leading `-` exclusion if present, or
+    /// quoted path with spaces).
+    pub path: String,
+    /// Verbatim raw value reported by `p4 -ztag protect -o` for this entry.
+    pub raw: String,
+}
+
+/// Read-only protections table returned by `p4 -ztag protect -o` for one
+/// commit server.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtectTable {
+    /// Identifier of the commit server this protections table belongs to (`ServerID`).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this commit server belongs to.
+    pub commit_group: String,
+    /// `ServerID` of the commit server this protections table belongs to.
+    pub server_id: String,
+    /// Optional `Update` field reported by `p4 -ztag protect -o`.
+    pub update: Option<String>,
+    /// Optional `Description` field reported by `p4 -ztag protect -o`.
+    pub description: Option<String>,
+    /// Optional `SubProtections` field reported by `p4 -ztag protect -o`.
+    pub sub_protections: Option<String>,
+    /// Parsed `Protections0..N` entries in table order.
+    pub protections: Vec<ProtectEntry>,
+    /// Optional error message when reading this commit server's protections
+    /// table failed (e.g. insufficient `super`/`admin` permissions). Other
+    /// commit servers still return their tables cleanly.
+    pub error: Option<String>,
+}
+
+/// One license entry for a commit server, merging the two strictly
+/// read-only probes `p4 -ztag license -o` (license spec detail) and
+/// `p4 -ztag license -u` (server usage / limit detail).
+///
+/// An unlicensed server fails `license -o` but still answers `license -u`,
+/// so the spec fields stay `None` / [`License::capabilities`] empty while the
+/// usage fields report the free-tier limits. When both probes fail the
+/// commit server contributes no entry at all.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct License {
+    /// Identifier of the commit server reporting this license entry
+    /// (`ServerID`).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this license entry's commit
+    /// server belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server reporting this license entry.
+    pub server_id: String,
+    // --- `p4 -ztag license -o` license spec fields ---
+    /// License name reported by `p4 -ztag license -o` (`License`), e.g.
+    /// `osdc`; `None` when the server is unlicensed or the probe failed.
+    pub license: Option<String>,
+    /// Raw license expiration string as reported by p4 (`License-Expires` /
+    /// `licenseExpires`), e.g. `2027/06/30`; `None` when permanent or omitted.
+    pub license_expires: Option<String>,
+    /// Raw support expiration string as reported by p4 (`Support-Expires` /
+    /// `supportExpires`); `None` when omitted.
+    pub support_expires: Option<String>,
+    /// Customer name reported by p4 (`Customer`).
+    pub customer: Option<String>,
+    /// Application name reported by p4 (`Application`).
+    pub application: Option<String>,
+    /// Licensed IP address reported by p4 (`IPaddress`), e.g. `any`.
+    pub ip_address: Option<String>,
+    /// Licensed platform reported by p4 (`Platform`), e.g. `linux-x64`.
+    pub platform: Option<String>,
+    /// Raw licensed user count reported by p4 (`Users`).
+    pub users: Option<String>,
+    /// Raw licensed client count reported by p4 (`Clients`).
+    pub clients: Option<String>,
+    /// Raw licensed file count reported by p4 (`Files`).
+    pub files: Option<String>,
+    /// Licensed capabilities reported by p4 (`Capabilities*`), ordered by
+    /// capability key; empty when unlicensed or not reported.
+    pub capabilities: Vec<String>,
+    // --- `p4 -ztag license -u` usage / limit fields ---
+    /// Whether the server is licensed, as reported by `p4 -ztag license -u`
+    /// (`isLicensed`); `None` when the probe failed or omitted the field.
+    pub is_licensed: Option<bool>,
+    /// Current user count reported by p4 (`userCount`).
+    pub user_count: Option<i64>,
+    /// User limit reported by p4 (`userLimit`).
+    pub user_limit: Option<i64>,
+    /// Current client workspace count reported by p4 (`clientCount`).
+    pub client_count: Option<i64>,
+    /// Client workspace limit reported by p4 (`clientLimit`).
+    pub client_limit: Option<i64>,
+    /// Current filed file count reported by p4 (`fileCount`).
+    pub file_count: Option<i64>,
+    /// File limit reported by p4 (`fileLimit`).
+    pub file_limit: Option<i64>,
+    /// Current repository count reported by p4 (`repoCount`).
+    pub repo_count: Option<i64>,
+    /// Repository limit reported by p4 (`repoLimit`).
+    pub repo_limit: Option<i64>,
+    /// Raw license time remaining string as reported by p4
+    /// (`licenseTimeRemaining`); `None` when omitted.
+    pub license_time_remaining: Option<String>,
+}
+
+/// One monitored Perforce server process, as reported by the read-only
+/// `p4 -ztag monitor show -a -l` command. The fields mirror the real Helix
+/// Core `p4 monitor show` ztag schema: `id` (PID), `status`, `user`, `time`
+/// (elapsed `HH:MM:SS` duration), `prog`, and `args` (reported by `-a`).
+/// Fields like `client`/`host` require `-e` and are therefore not reported.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorProcess {
+    /// Identifier of the commit server reporting this process (`ServerID`).
+    ///
+    /// p4hub is multi-commit-server first: every Perforce entity carries the
+    /// originating commit server so list views can show and filter by it.
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this process's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server reporting this process.
+    pub server_id: String,
+    /// Process identifier reported by `p4 monitor show` (`id`, the PID).
+    pub id: u64,
+    /// Raw status character as reported by p4 (`status`): `R`, `I`, `B`,
+    /// `T`, `P`, ... Keep the raw value; UI layers map known codes to labels.
+    pub status: String,
+    /// User who started the monitored process (`user`).
+    pub user: String,
+    /// Elapsed run time reported by `p4 monitor show` (`time`), formatted as
+    /// `HH:MM:SS`; optional when the server omits it.
+    pub time: Option<String>,
+    /// Program of the monitored process (`prog`, e.g. `p4`).
+    pub prog: String,
+    /// Command arguments reported by `-a` (`args`, e.g. `submit -c 48233`);
+    /// optional when the process has no arguments or the server omits them.
+    pub args: Option<String>,
+}
+
+/// A Perforce user as reported by `p4 -ztag users`, tagged with the commit
+/// server that reported it.
+///
+/// Mirrors the complete field set real `p4 -ztag users` output can report.
+/// `Option` fields are those real servers omit for some users (service
+/// accounts commonly have no `email` or `FullName`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct P4User {
+    /// Commit server that reported this user (`ServerID` / commit root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this user's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this user.
+    pub server_id: String,
+    /// User name reported by `p4 -ztag users` (`User`).
+    pub user: String,
+    /// Email address reported by `p4 -ztag users` (`email`); optional.
+    pub email: Option<String>,
+    /// Full name reported by `p4 -ztag users` (`FullName`); optional.
+    pub full_name: Option<String>,
+    /// Epoch seconds when the user object was last updated (`Update`).
+    pub update: Option<i64>,
+    /// Epoch seconds of the user's last server access (`Access`).
+    pub access: Option<i64>,
+    /// Number of times the user has accessed the server (`AccessCount`).
+    pub access_count: Option<u64>,
+    /// User type reported by `p4 -ztag users` (`Type`: `regular`, `service`,
+    /// `monitor`, ...); optional.
+    pub user_type: Option<String>,
+    /// Authentication method reported by `p4 -ztag users` (`AuthMethod`:
+    /// `perforce`, `ldap`, `winid`, `sso`, `none`, ...); optional.
+    pub auth_method: Option<String>,
+}
+
+/// A Perforce client workspace as reported by `p4 -ztag clients`, tagged with
+/// the commit server that reported it.
+///
+/// Mirrors the complete field set real `p4 -ztag clients` output can report.
+/// `Option` fields are those real servers omit for some clients: CI/service
+/// workspaces commonly have no `Stream`, `Description`, or `Root`, and
+/// `Type`, `StreamAtChange`, `Backup`, and the client-bound `ServerID` only
+/// appear under some conditions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientWorkspace {
+    /// Commit server that reported this workspace (`ServerID` / commit root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this workspace's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this workspace.
+    pub server_id: String,
+    /// Client workspace name reported by `p4 -ztag clients` (`client`).
+    pub client: String,
+    /// Owner reported by `p4 -ztag clients` (`Owner`).
+    pub owner: String,
+    /// Client host reported by `p4 -ztag clients` (`Host`); optional.
+    pub host: Option<String>,
+    /// Client root path reported by `p4 -ztag clients` (`Root`); optional.
+    pub root: Option<String>,
+    /// Stream spec-feeding path for stream clients (`Stream`); `null` for
+    /// non-stream (View-based) clients.
+    pub stream: Option<String>,
+    /// Workspace description, mapped from the multiline `Description` field
+    /// and made multiline-safe by [`parse_ztag`](crate::p4::cli::parse_ztag).
+    pub description: String,
+    /// Space-separated client options reported by `p4 -ztag clients`
+    /// (`Options`: `noallwrite`, `noclobber`, `nocompress`, `unlocked`,
+    /// `nomodtime`, `normdir`, ...).
+    pub options: Option<String>,
+    /// Submit options reported by `p4 -ztag clients` (`SubmitOptions`:
+    /// `submitunchanged`, `submitready`, `submit+flush`, ...).
+    pub submit_options: Option<String>,
+    /// Line-ending policy reported by `p4 -ztag clients` (`LineEnd`: `local`,
+    /// `unicode`, `same`).
+    pub line_end: Option<String>,
+    /// Client type reported by `p4 -ztag clients` (`Type`: `writeable`,
+    /// `readonly`, `partitioned`, or `graph`); optional, omitted by real
+    /// servers for many clients.
+    pub client_type: Option<String>,
+    /// Change the stream client is synced at (`StreamAtChange`); optional,
+    /// only reported under some conditions.
+    pub stream_at_change: Option<i64>,
+    /// Backup flag reported by `p4 -ztag clients` (`Backup`: `enable` or
+    /// `disable`); optional.
+    pub backup: Option<String>,
+    /// Client-bound `ServerID` reported by `p4 -ztag clients`: the server the
+    /// client spec is bound to, which can differ from the commit server that
+    /// reported this record; optional.
+    pub client_server_id: Option<String>,
+    /// Epoch seconds when the workspace spec was last updated (`Update`).
+    pub update: Option<i64>,
+    /// Epoch seconds of the workspace's last access (`Access`).
+    pub access: Option<i64>,
+}
+
+/// A Perforce group as reported by `p4 -ztag groups`, tagged with the commit
+/// server that reported it.
+///
+/// Mirrors the complete field set real `p4 -ztag groups` output reports:
+/// `group`, `maxResults`, `maxScanRows`, `maxLockTime`, `maxOpenFiles`,
+/// `timeout`, `passwordTimeout`, `isSubGroup`, `isOwner`, and `isUser`. The
+/// `Option` fields (`maxMemory`, `user`, ...) are those only some server
+/// versions/configurations (e.g. LDAP-backed groups) report.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct P4Group {
+    /// Commit server that reported this group (`ServerID` / commit root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this group's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this group.
+    pub server_id: String,
+    /// Group name reported by `p4 -ztag groups` (`group`).
+    pub group: String,
+    /// Maximum results reported for this group (`maxResults`); optional.
+    pub max_results: Option<i64>,
+    /// Maximum scan rows reported for this group (`maxScanRows`); optional.
+    pub max_scan_rows: Option<i64>,
+    /// Maximum lock time in seconds (`maxLockTime`); optional.
+    pub max_lock_time: Option<i64>,
+    /// Maximum open files reported for this group (`maxOpenFiles`); optional.
+    pub max_open_files: Option<i64>,
+    /// Idle timeout in seconds (`timeout`); optional.
+    pub timeout: Option<i64>,
+    /// Password timeout in hours (`passwordTimeout`); optional.
+    pub password_timeout: Option<i64>,
+    /// Whether this group is a subgroup (`isSubGroup`); optional.
+    pub is_sub_group: Option<bool>,
+    /// Owner role flag reported by the server (`isOwner`); optional.
+    pub is_owner: Option<bool>,
+    /// User role flag reported by the server (`isUser`); optional.
+    pub is_user: Option<bool>,
+    /// Maximum memory reported for this group (`maxMemory`); only reported by
+    /// some server versions/configurations.
+    pub max_memory: Option<i64>,
+    /// User associated with this group (`user`, e.g. an LDAP-bound account);
+    /// only reported by some server versions/configurations.
+    pub user: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -490,6 +811,41 @@ pub fn validate_depot_name(raw: &str) -> Result<String, P4Error> {
     }
 }
 
+/// Validates a `commitGroup` display label before writing it via `p4 property`.
+///
+/// Labels are trimmed, must be non-empty, at most [`MAX_COMMIT_GROUP_LEN`]
+/// characters, contain only ASCII letters, digits, hyphens, underscores, or
+/// dots, must not start with `-` (so they cannot be parsed as CLI flags), and
+/// must not contain `..`.
+pub fn validate_commit_group_label(raw: &str) -> Result<String, P4Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(P4Error::InvalidInput(
+            "commitGroup label must not be empty".to_string(),
+        ));
+    }
+    if trimmed.len() > MAX_COMMIT_GROUP_LEN {
+        return Err(P4Error::InvalidInput(format!(
+            "commitGroup label must be at most {MAX_COMMIT_GROUP_LEN} characters"
+        )));
+    }
+    if trimmed.starts_with('-') {
+        return Err(P4Error::InvalidInput(
+            "commitGroup label must not start with '-'".to_string(),
+        ));
+    }
+    if trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(P4Error::InvalidInput(format!(
+            "invalid commitGroup label {raw:?}: use only letters, digits, '-', '_', or '.' (no '..')"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 #[async_trait]
 pub trait P4Client: Send + Sync {
     fn provider_name(&self) -> &'static str;
@@ -524,6 +880,68 @@ pub trait P4Client: Send + Sync {
         &self,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<Trigger>, P4Error>;
+    /// Reads the protections table (`p4 -ztag protect -o`, strictly read-only)
+    /// across every configured commit server, optionally filtered to a set of
+    /// commit servers.
+    async fn get_protect(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ProtectTable>, P4Error>;
+
+    /// Lists one merged license entry per commit server, combining the
+    /// license spec detail (`p4 -ztag license -o`) with the server usage /
+    /// limit detail (`p4 -ztag license -u`), each entry attributed to its
+    /// commit server.
+    ///
+    /// Both commands are strictly read-only. An unlicensed server fails
+    /// `license -o` but still reports its `license -u` usage, so only a
+    /// server where **both** probes fail (e.g. the connected user lacks
+    /// `super`/`admin` permission) contributes no entry, and it never
+    /// breaks the rest of the fan-out.
+    /// `commit_servers` optionally limits the fan-out to the given commit
+    /// server identifiers; `None` queries every configured server.
+    async fn list_licenses(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<License>, P4Error>;
+    /// Lists monitored server processes (`p4 -ztag monitor show -a -l`,
+    /// strictly read-only) across every configured commit server, merged
+    /// newest-first, optionally filtered by commit server.
+    async fn list_monitor(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<MonitorProcess>, P4Error>;
+    /// Lists Perforce users across every configured commit server, each
+    /// attributed to the commit server that reported it.
+    ///
+    /// `commit_servers` optionally limits the fan-out to the given commit
+    /// server identifiers; `None` queries every configured server.
+    async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error>;
+    /// Lists Perforce client workspaces across every configured commit server,
+    /// each attributed to the commit server that reported it.
+    ///
+    /// Strictly read-only (`p4 -ztag clients`): never invokes interactive or
+    /// mutating flags. `commit_servers` optionally limits the fan-out to the
+    /// given commit server identifiers; `None` queries every configured server.
+    async fn list_clients(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ClientWorkspace>, P4Error>;
+    /// Lists Perforce groups across every configured commit server, each
+    /// attributed to the commit server that reported it.
+    ///
+    /// `commit_servers` optionally limits the fan-out to the given commit
+    /// server identifiers; `None` queries every configured server.
+    async fn list_groups(&self, commit_servers: Option<&[String]>)
+        -> Result<Vec<P4Group>, P4Error>;
+    /// Persists a new `commitGroup` display label for a commit server via
+    /// `p4 property -a -n p4hub.commitGroup -v <new_commit_group>`.
+    async fn set_commit_group(
+        &self,
+        server_id: &str,
+        current_commit_group: Option<&str>,
+        new_commit_group: &str,
+    ) -> Result<SetCommitGroupResult, P4Error>;
 }
 
 /// Normalizes and de-duplicates an optional commit server filter.
@@ -613,6 +1031,21 @@ pub fn sort_changelists_newest_first(changes: &mut [Changelist]) {
             .unwrap_or(i64::MIN)
             .cmp(&left.time.unwrap_or(i64::MIN))
             .then_with(|| right.change.cmp(&left.change))
+    });
+}
+
+/// Sorts merged monitor processes newest-first by process identifier, with a
+/// deterministic commit-server tie-break.
+///
+/// PIDs are independent per commit server, so the merged cross-server list
+/// is re-sorted here: larger PIDs (newer processes) first, ties broken by
+/// commit server identifier so the merged order stays deterministic.
+pub fn sort_monitors_newest_first(monitors: &mut [MonitorProcess]) {
+    monitors.sort_by(|left, right| {
+        right
+            .id
+            .cmp(&left.id)
+            .then_with(|| left.commit_server.cmp(&right.commit_server))
     });
 }
 
@@ -1209,6 +1642,48 @@ mod tests {
                 (150, "commit-a"),
                 // Changelists without a reported time sort last.
                 (300, "commit-b"),
+            ]
+        );
+    }
+
+    #[test]
+    fn sorts_merged_monitors_newest_first_with_stable_ties() {
+        let process = |server: &str, id: u64| MonitorProcess {
+            commit_server: server.to_string(),
+            commit_group: server.to_string(),
+            server_id: server.to_string(),
+            id,
+            status: "R".into(),
+            user: "alice".into(),
+            time: Some("0:00:05".into()),
+            prog: "p4".into(),
+            args: Some("submit".into()),
+        };
+
+        // Two servers report overlapping PIDs; merge order is arbitrary.
+        let mut monitors = vec![
+            process("commit-b", 100),
+            process("commit-a", 200),
+            process("commit-b", 300),
+            process("commit-a", 150),
+            process("commit-b", 150),
+        ];
+        sort_monitors_newest_first(&mut monitors);
+
+        let order: Vec<(u64, &str)> = monitors
+            .iter()
+            .map(|monitor| (monitor.id, monitor.commit_server.as_str()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                // Largest PID (newest process) first.
+                (300, "commit-b"),
+                (200, "commit-a"),
+                // Same PID on different servers: commit server breaks the tie.
+                (150, "commit-a"),
+                (150, "commit-b"),
+                (100, "commit-b"),
             ]
         );
     }

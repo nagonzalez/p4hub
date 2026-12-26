@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::{
-    routing::{get, post},
+    routing::{get, post, put},
     Router,
 };
 use tower_http::{cors::CorsLayer, services::ServeDir, trace::TraceLayer};
@@ -26,10 +26,17 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
     let mut app = Router::new()
         .route("/api/v1/health", get(api::health))
         .route("/api/v1/topology", get(api::topology))
+        .route("/api/v1/topology/commit-group", put(api::set_commit_group))
         .route("/api/v1/depots", get(api::depots))
         .route("/api/v1/streams", get(api::streams))
         .route("/api/v1/changes", get(api::changes))
         .route("/api/v1/triggers", get(api::triggers))
+        .route("/api/v1/protect", get(api::protect))
+        .route("/api/v1/license", get(api::license))
+        .route("/api/v1/monitor", get(api::monitor))
+        .route("/api/v1/users", get(api::users))
+        .route("/api/v1/clients", get(api::clients))
+        .route("/api/v1/groups", get(api::groups))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -48,7 +55,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
 async fn build_p4_client() -> Arc<CachedP4Client> {
     let inner: Arc<dyn P4Client> = match std::env::var("P4HUB_PROVIDER").as_deref() {
         Ok("cli") => Arc::new(CliP4Client::from_env()),
-        _ => Arc::new(MockP4Client),
+        _ => Arc::new(MockP4Client::default()),
     };
     let backend = CacheBackend::resolve(
         std::env::var("P4HUB_CACHE_BACKEND").ok().as_deref(),
@@ -108,7 +115,7 @@ mod tests {
     fn test_app() -> Router {
         let state = AppState {
             p4: Arc::new(CachedP4Client::new(
-                Arc::new(MockP4Client),
+                Arc::new(MockP4Client::default()),
                 Arc::new(MokaStore::new()),
                 CacheTtls::default(),
             )),
@@ -148,6 +155,9 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["streamsSecs"], 30);
         assert_eq!(json["cache"]["ttls"]["changesSecs"], 10);
         assert_eq!(json["cache"]["ttls"]["triggersSecs"], 30);
+        assert_eq!(json["cache"]["ttls"]["usersSecs"], 300);
+        assert_eq!(json["cache"]["ttls"]["clientsSecs"], 300);
+        assert_eq!(json["cache"]["ttls"]["groupsSecs"], 300);
     }
 
     #[tokio::test]
@@ -198,6 +208,39 @@ mod tests {
         assert_eq!(res.headers()["x-cache"], "BYPASS");
         let res = get(app.clone(), "/api/v1/triggers").await;
         assert_eq!(res.headers()["x-cache"], "HIT");
+
+        // Users carry the same cache semantics, including ?refresh=true.
+        let res = get(app.clone(), "/api/v1/users").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/users").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/users?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        // Filtered and unfiltered user queries are distinct cache keys.
+        let res = get(app.clone(), "/api/v1/users?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+
+        // Clients carry the same cache semantics, including ?refresh=true.
+        let res = get(app.clone(), "/api/v1/clients").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/clients").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/clients?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        // Filtered and unfiltered client queries are distinct cache keys.
+        let res = get(app.clone(), "/api/v1/clients?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+
+        // Groups carry the same cache semantics, including ?refresh=true.
+        let res = get(app.clone(), "/api/v1/groups").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/groups").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/groups?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        // Filtered and unfiltered group queries are distinct cache keys.
+        let res = get(app.clone(), "/api/v1/groups?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
     }
 
     #[tokio::test]
@@ -380,6 +423,29 @@ mod tests {
 
         let unknown = get_json("/api/v1/depots?commitGroup=commit-nowhere").await;
         assert_eq!(unknown.as_array().unwrap().len(), 0);
+
+        // The users, clients, and groups endpoints filter identically.
+        let users = get_json("/api/v1/users?commitGroup=p4-commit-01").await;
+        let users = users.as_array().unwrap();
+        assert!(!users.is_empty());
+        assert!(users
+            .iter()
+            .all(|user| user["commitGroup"] == "commit-us-west"));
+
+        let clients = get_json("/api/v1/clients?commitGroup=commit-eu-central").await;
+        let clients = clients.as_array().unwrap();
+        assert!(!clients.is_empty());
+        assert!(clients.iter().all(|client| {
+            client["commitGroup"] == "commit-eu-central"
+                && client["serverId"] == "commit-eu-central"
+        }));
+
+        let groups = get_json("/api/v1/groups?commitGroup=p4-commit-01").await;
+        let groups = groups.as_array().unwrap();
+        assert!(!groups.is_empty());
+        assert!(groups
+            .iter()
+            .all(|group| group["commitGroup"] == "commit-us-west"));
     }
 
     #[tokio::test]
@@ -396,14 +462,14 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 6);
-        let tool_names: Vec<&str> = list_json["result"]["tools"]
+        let tool_names: Vec<String> = list_json["result"]["tools"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|tool| tool["name"].as_str().unwrap())
+            .map(|tool| tool["name"].as_str().unwrap().to_string())
             .collect();
-        assert!(tool_names.contains(&"p4_get_triggers"));
+        assert_eq!(tool_names.len(), 13);
+        assert!(tool_names.contains(&"p4_get_triggers".to_string()));
 
         let call_req = Request::builder()
             .method("POST")
@@ -1160,6 +1226,17 @@ mod tests {
                 "p4_list_changes",
                 json!({ "limit": 5, "commitGroup": true }),
             ),
+            ("p4_list_monitor", json!({ "commitServer": 123 })),
+            ("p4_list_monitor", json!({ "commitGroup": ["commit-a"] })),
+            ("p4_list_users", json!({ "commitServer": 123 })),
+            ("p4_list_users", json!({ "commitGroup": ["commit-a"] })),
+            ("p4_list_users", json!({ "commitServer": null })),
+            ("p4_list_clients", json!({ "commitServer": 123 })),
+            ("p4_list_clients", json!({ "commitGroup": ["commit-a"] })),
+            ("p4_list_clients", json!({ "commitServer": null })),
+            ("p4_list_groups", json!({ "commitServer": 123 })),
+            ("p4_list_groups", json!({ "commitGroup": ["commit-a"] })),
+            ("p4_list_groups", json!({ "commitServer": null })),
         ] {
             let req = Request::builder()
                 .method("POST")
@@ -1255,7 +1332,17 @@ mod tests {
         let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
         let body_json: Value = serde_json::from_slice(&body).unwrap();
         let tools = body_json["result"]["tools"].as_array().unwrap();
-        for name in ["p4_list_depots", "p4_list_streams", "p4_list_changes"] {
+        for name in [
+            "p4_list_depots",
+            "p4_list_streams",
+            "p4_list_changes",
+            "p4_get_protect",
+            "p4_get_license",
+            "p4_list_monitor",
+            "p4_list_users",
+            "p4_list_clients",
+            "p4_list_groups",
+        ] {
             let tool = tools
                 .iter()
                 .find(|tool| tool["name"] == name)
@@ -1269,5 +1356,953 @@ mod tests {
                 "{name} must advertise the commitGroup filter"
             );
         }
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool["name"] == "p4_set_commit_group"),
+            "tools/list must advertise p4_set_commit_group"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_commit_group_endpoint_updates_and_invalidates_cache() {
+        let app = test_app();
+
+        // Warm topology cache before relabeling.
+        let warm = get(app.clone(), "/api/v1/topology").await;
+        assert_eq!(warm.status(), StatusCode::OK);
+        assert_eq!(warm.headers().get("x-cache").unwrap(), "MISS");
+
+        let hit = get(app.clone(), "/api/v1/topology").await;
+        assert_eq!(hit.headers().get("x-cache").unwrap(), "HIT");
+
+        // Relabel via PUT /api/v1/topology/commit-group.
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/api/v1/topology/commit-group")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "serverId": "commit-us-west",
+                    "currentCommitGroup": "commit-us-west",
+                    "newCommitGroup": "studio-us-west"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["serverId"], "commit-us-west");
+        assert_eq!(payload["previousCommitGroup"], "commit-us-west");
+        assert_eq!(payload["commitGroup"], "studio-us-west");
+        assert_eq!(payload["property"], "p4hub.commitGroup");
+
+        // Topology cache was invalidated immediately and shows the new label.
+        let after = get(app, "/api/v1/topology").await;
+        assert_eq!(after.headers().get("x-cache").unwrap(), "MISS");
+        let body = to_bytes(after.into_body(), usize::MAX).await.unwrap();
+        let snapshot: Value = serde_json::from_slice(&body).unwrap();
+        let group = snapshot["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["serverId"] == "commit-us-west")
+            .expect("us-west group");
+        assert_eq!(group["commitGroup"], "studio-us-west");
+    }
+
+    #[tokio::test]
+    async fn set_commit_group_endpoint_rejects_invalid_labels() {
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/api/v1/topology/commit-group")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "serverId": "commit-us-west",
+                    "currentCommitGroup": "commit-us-west",
+                    "newCommitGroup": "bad/label"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn mcp_set_commit_group_updates_label() {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_set_commit_group",
+                        "arguments": {
+                            "serverId": "commit-eu-central",
+                            "currentCommitGroup": "commit-eu-central",
+                            "newCommitGroup": "studio-eu"
+                        }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
+        let result: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(result["commitGroup"], "studio-eu");
+        assert_eq!(result["property"], "p4hub.commitGroup");
+    }
+
+    /// `GET /api/v1/users` exposes every mock user with the complete
+    /// `p4 -ztag users` field set and commit server attribution.
+    #[tokio::test]
+    async fn users_endpoint_returns_mock_users_with_full_field_set() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/users")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let users = json.as_array().unwrap();
+        // The mock dataset has 10 users across both commit servers.
+        assert_eq!(users.len(), 10);
+
+        let alice = users
+            .iter()
+            .find(|user| user["user"] == "alice")
+            .expect("alice");
+        assert_eq!(alice["email"], "alice@example.com");
+        assert_eq!(alice["fullName"], "Alice Anderson");
+        assert_eq!(alice["update"], 1_738_150_000);
+        assert_eq!(alice["access"], 1_740_086_400);
+        assert_eq!(alice["accessCount"], 4_521);
+        assert_eq!(alice["userType"], "regular");
+        assert_eq!(alice["authMethod"], "perforce");
+        assert_eq!(alice["commitServer"], "commit-us-west");
+        assert_eq!(alice["commitGroup"], "commit-us-west");
+        assert_eq!(alice["serverId"], "commit-us-west");
+
+        // Service accounts omit the optional email/full name fields without
+        // breaking the record.
+        let service = users
+            .iter()
+            .find(|user| user["user"] == "build-service")
+            .expect("build-service");
+        assert!(service["email"].is_null());
+        assert!(service["fullName"].is_null());
+        assert_eq!(service["userType"], "service");
+    }
+
+    /// `?commitServer=` / `?commitGroup=` narrow the user list to the
+    /// requested commit servers; unknown identifiers match nothing.
+    #[tokio::test]
+    async fn users_endpoint_supports_commit_server_filter() {
+        async fn get_json(uri: &str) -> Value {
+            let res = test_app()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        // Either spelling of the commit server identifier is accepted.
+        let by_id = get_json("/api/v1/users?commitServer=commit-eu-central").await;
+        let by_name = get_json("/api/v1/users?commitServer=p4-commit-02").await;
+        assert_eq!(by_id, by_name);
+        let names: Vec<&str> = by_id
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|user| user["user"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["carol", "ci-runner", "franz", "lena"]);
+
+        // Comma-separated filters aggregate both commit servers.
+        let combined =
+            get_json("/api/v1/users?commitServer=commit-us-west,commit-eu-central").await;
+        assert_eq!(combined.as_array().unwrap().len(), 10);
+
+        let unknown = get_json("/api/v1/users?commitServer=commit-nowhere").await;
+        assert_eq!(unknown.as_array().unwrap().len(), 0);
+    }
+
+    /// The `p4_list_users` MCP tool returns the full user field set and
+    /// honors the shared `commitServer` / `commitGroup` filters.
+    #[tokio::test]
+    async fn mcp_p4_list_users_tool_works() {
+        async fn call(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_list_users", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let all = call(json!({})).await;
+        assert!(all["error"].is_null(), "{all:?}");
+        let text = all["result"]["content"][0]["text"].as_str().unwrap();
+        let users: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(users.as_array().unwrap().len(), 10);
+        assert!(text.contains("alice"));
+        assert!(text.contains("build-service"));
+
+        let filtered = call(json!({ "commitServer": "commit-us-west" })).await;
+        assert!(filtered["error"].is_null(), "{filtered:?}");
+        let text = filtered["result"]["content"][0]["text"].as_str().unwrap();
+        let users: Value = serde_json::from_str(text).unwrap();
+        let names: Vec<&str> = users
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|user| user["user"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["alice", "bob", "build-service", "dave", "erin", "p4monitor"]
+        );
+
+        let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
+        let text = unknown["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn protect_endpoint_returns_tables_and_filters_by_commit_server() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/protect")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let tables: Value = serde_json::from_slice(&body).unwrap();
+        let arr = tables.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["commitServer"], "commit-us-west");
+        assert_eq!(arr[0]["commitGroup"], "commit-us-west");
+        assert_eq!(arr[0]["serverId"], "commit-us-west");
+        assert!(!arr[0]["protections"].as_array().unwrap().is_empty());
+
+        let filtered_res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/protect?commitServer=p4-commit-02")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered_res.status(), StatusCode::OK);
+        let body = to_bytes(filtered_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let filtered: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(filtered.as_array().unwrap().len(), 1);
+        assert_eq!(filtered[0]["commitServer"], "commit-eu-central");
+    }
+
+    #[tokio::test]
+    async fn license_endpoint_returns_mock_licenses_with_full_field_set() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/license")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let licenses = json.as_array().unwrap();
+        // One merged license entry per commit server across both mock servers.
+        assert_eq!(licenses.len(), 2);
+
+        // Licensed server: the merged `p4 -ztag license -o` spec fields and
+        // `p4 -ztag license -u` usage fields both come through.
+        let licensed = licenses
+            .iter()
+            .find(|license| license["commitServer"] == "commit-us-west")
+            .expect("licensed server entry");
+        assert_eq!(licensed["license"], "osdc");
+        assert_eq!(licensed["licenseExpires"], "2027-06-30");
+        assert_eq!(licensed["customer"], "Acme Game Studios");
+        assert!(!licensed["capabilities"].as_array().unwrap().is_empty());
+        assert_eq!(licensed["isLicensed"], true);
+        assert!(licensed["userCount"].is_number());
+        assert!(licensed["userLimit"].is_number());
+        assert_eq!(licensed["commitServer"], "commit-us-west");
+        assert_eq!(licensed["commitGroup"], "commit-us-west");
+        assert_eq!(licensed["serverId"], "commit-us-west");
+
+        // Unlicensed server: `license -o` failed, so the spec fields are
+        // null, but the `license -u` usage fields still report the limits.
+        let unlicensed = licenses
+            .iter()
+            .find(|license| license["commitServer"] == "commit-eu-central")
+            .expect("unlicensed server entry");
+        assert_eq!(unlicensed["isLicensed"], false);
+        assert!(unlicensed["license"].is_null());
+        assert!(unlicensed["licenseExpires"].is_null());
+        assert_eq!(unlicensed["userLimit"], 5);
+        assert!(unlicensed["capabilities"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn license_endpoint_supports_commit_server_filter() {
+        let single = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/license?commitServer=commit-eu-central")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(single.status(), StatusCode::OK);
+        let body = to_bytes(single.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let licenses = json.as_array().unwrap();
+        assert_eq!(licenses.len(), 1);
+        assert!(licenses
+            .iter()
+            .all(|license| license["commitServer"] == "commit-eu-central"));
+
+        // The `commitGroup` parameter filters exactly like `commitServer`.
+        let by_group = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/license?commitGroup=commit-us-west")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = to_bytes(by_group.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let licenses = json.as_array().unwrap();
+        assert_eq!(licenses.len(), 1);
+
+        // An unknown commit server simply matches nothing.
+        let unknown = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/license?commitServer=commit-nowhere")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::OK);
+        let body = to_bytes(unknown.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 0);
+    }
+
+    /// `GET /api/v1/monitor` exposes the read-only `p4 monitor show` view:
+    /// every mock commit server is represented, processes are merged
+    /// newest-first, and each carries full commit server attribution.
+    #[tokio::test]
+    async fn monitor_endpoint_returns_mock_monitor_processes() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/monitor")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let monitors = json.as_array().unwrap();
+        assert_eq!(monitors.len(), 6);
+
+        // Merged newest first across commit servers.
+        let top = &monitors[0];
+        assert_eq!(top["id"], 22652);
+        assert_eq!(top["status"], "R");
+        assert_eq!(top["user"], "alice");
+        assert_eq!(top["time"], "0:02:41");
+        assert_eq!(top["prog"], "p4");
+        assert_eq!(top["args"], "submit -c 48233 //game/main/...");
+        // Multi-commit-server first: full attribution on every entity.
+        for process in monitors {
+            assert_eq!(process["commitGroup"], process["commitServer"]);
+            assert_eq!(process["serverId"], process["commitServer"]);
+        }
+        // Optional fields serialize as null when the server omits them.
+        let bare = monitors
+            .iter()
+            .find(|process| process["user"] == "erin")
+            .expect("bare process");
+        assert!(bare["time"].is_null());
+        assert!(bare["args"].is_null());
+    }
+
+    #[tokio::test]
+    async fn monitor_endpoint_supports_commit_server_filter() {
+        let filtered = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/monitor?commitServer=commit-eu-central")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered.status(), StatusCode::OK);
+        let body = to_bytes(filtered.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let monitors = json.as_array().unwrap();
+        assert_eq!(monitors.len(), 3);
+        assert!(monitors
+            .iter()
+            .all(|process| { process["commitServer"] == "commit-eu-central" }));
+
+        // `commitGroup` filters exactly like `commitServer`.
+        let by_group = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/monitor?commitGroup=p4-commit-01")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_group.status(), StatusCode::OK);
+        let body = to_bytes(by_group.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let monitors = json.as_array().unwrap();
+        assert_eq!(monitors.len(), 3);
+        assert!(monitors
+            .iter()
+            .all(|process| process["commitServer"] == "commit-us-west"));
+
+        let unknown = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/monitor?commitServer=commit-nowhere")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::OK);
+        let body = to_bytes(unknown.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn mcp_p4_get_license_tool_works() {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "p4_get_license", "arguments": {} }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
+        let licenses: Value = serde_json::from_str(text).unwrap();
+        let licenses = licenses.as_array().unwrap();
+        assert_eq!(licenses.len(), 2);
+        assert!(text.contains("osdc"));
+        assert!(text.contains("Acme Game Studios"));
+
+        // A comma-separated commitServer filter aggregates both servers.
+        let filtered_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_get_license",
+                        "arguments": { "commitServer": "commit-eu-central" }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(filtered_req).await.unwrap();
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
+        let licenses: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(licenses.as_array().unwrap().len(), 1);
+
+        // A non-string commitServer must be rejected, not silently dropped.
+        let invalid_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_get_license",
+                        "arguments": { "commitServer": 123 }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(invalid_req).await.unwrap();
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body_json["error"]["code"], -32602);
+        assert!(body_json["result"].is_null());
+    }
+
+    /// The `p4_list_monitor` MCP tool returns the read-only monitor view and
+    /// forwards its commit server filter.
+    #[tokio::test]
+    async fn mcp_p4_list_monitor_tool_works() {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_list_monitor",
+                        "arguments": { "commitServer": "commit-eu-central" }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
+        let monitors: Value = serde_json::from_str(text).unwrap();
+        let ids: Vec<u64> = monitors
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|process| process["id"].as_u64().unwrap())
+            .collect();
+        // EU monitor processes, merged newest-first.
+        assert_eq!(ids, vec![8_831, 8_802, 8_755]);
+        assert!(text.contains("franz"));
+        assert!(text.contains("commit-eu-central"));
+    }
+
+    #[tokio::test]
+    async fn mcp_get_protect_returns_filtered_tables() {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_get_protect",
+                        "arguments": { "commitServer": "commit-us-west" }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
+        let tables: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(tables.as_array().unwrap().len(), 1);
+        assert_eq!(tables[0]["commitServer"], "commit-us-west");
+    }
+
+    /// `GET /api/v1/clients` exposes every mock client workspace with the
+    /// complete `p4 -ztag clients` field set and commit server attribution.
+    #[tokio::test]
+    async fn clients_endpoint_returns_mock_clients_with_full_field_set() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/clients")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let clients = json.as_array().unwrap();
+        // The mock dataset has 9 client workspaces across both commit servers.
+        assert_eq!(clients.len(), 9);
+
+        let alice = clients
+            .iter()
+            .find(|client| client["client"] == "alice_game_ws")
+            .expect("alice_game_ws");
+        assert_eq!(alice["owner"], "alice");
+        assert_eq!(alice["host"], "alice-workstation");
+        assert_eq!(alice["root"], "/Users/alice/depot/game");
+        assert_eq!(alice["stream"], "//game/main");
+        assert_eq!(alice["description"], "Alice's main game workspace.");
+        assert_eq!(
+            alice["options"],
+            "noallwrite noclobber nocompress unlocked nomodtime normdir"
+        );
+        assert_eq!(alice["submitOptions"], "submitunchanged");
+        assert_eq!(alice["lineEnd"], "local");
+        assert_eq!(alice["clientType"], "writeable");
+        assert_eq!(alice["streamAtChange"], 48_100);
+        assert_eq!(alice["backup"], "enable");
+        assert_eq!(alice["clientServerId"], "commit-us-west");
+        assert_eq!(alice["update"], 1_738_150_000);
+        assert_eq!(alice["access"], 1_740_086_400);
+        assert!(alice.get("accessCount").is_none());
+        assert_eq!(alice["commitServer"], "commit-us-west");
+        assert_eq!(alice["commitGroup"], "commit-us-west");
+        assert_eq!(alice["serverId"], "commit-us-west");
+
+        // CI/service clients omit the optional host/root/stream fields
+        // without breaking the record.
+        let ci = clients
+            .iter()
+            .find(|client| client["client"] == "build-service")
+            .expect("build-service");
+        assert!(ci["host"].is_null());
+        assert!(ci["root"].is_null());
+        assert!(ci["stream"].is_null());
+        assert_eq!(ci["description"], "");
+        // Optional conditional fields stay `null` for CI/service clients.
+        assert!(ci["clientType"].is_null());
+        assert!(ci["streamAtChange"].is_null());
+        assert!(ci["backup"].is_null());
+        assert!(ci["clientServerId"].is_null());
+    }
+
+    /// `?commitServer=` / `?commitGroup=` narrow the client workspace list to
+    /// the requested commit servers; unknown identifiers match nothing.
+    #[tokio::test]
+    async fn clients_endpoint_supports_commit_server_filter() {
+        async fn get_json(uri: &str) -> Value {
+            let res = test_app()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        // Either spelling of the commit server identifier is accepted.
+        let by_id = get_json("/api/v1/clients?commitServer=commit-eu-central").await;
+        let by_name = get_json("/api/v1/clients?commitServer=p4-commit-02").await;
+        assert_eq!(by_id, by_name);
+        let names: Vec<&str> = by_id
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|client| client["client"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "franz_tools_ws",
+                "carol_tools_ws",
+                "lena_spec_ws",
+                "ci-runner"
+            ]
+        );
+        let eu = by_id.as_array().unwrap();
+        assert!(eu
+            .iter()
+            .all(|client| client["commitGroup"] == "commit-eu-central"
+                && client["serverId"] == "commit-eu-central"));
+
+        // Comma-separated filters aggregate both commit servers.
+        let combined =
+            get_json("/api/v1/clients?commitServer=commit-us-west,commit-eu-central").await;
+        assert_eq!(combined.as_array().unwrap().len(), 9);
+
+        let unknown = get_json("/api/v1/clients?commitServer=commit-nowhere").await;
+        assert_eq!(unknown.as_array().unwrap().len(), 0);
+    }
+
+    /// The `p4_list_clients` MCP tool returns the full workspace field set
+    /// and honors the shared `commitServer` / `commitGroup` filters.
+    #[tokio::test]
+    async fn mcp_p4_list_clients_tool_works() {
+        async fn call(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_list_clients", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let all = call(json!({})).await;
+        assert!(all["error"].is_null(), "{all:?}");
+        let text = all["result"]["content"][0]["text"].as_str().unwrap();
+        let clients: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(clients.as_array().unwrap().len(), 9);
+        assert!(text.contains("alice_game_ws"));
+        assert!(text.contains("build-service"));
+
+        let filtered = call(json!({ "commitServer": "commit-us-west" })).await;
+        assert!(filtered["error"].is_null(), "{filtered:?}");
+        let text = filtered["result"]["content"][0]["text"].as_str().unwrap();
+        let clients: Value = serde_json::from_str(text).unwrap();
+        let names: Vec<&str> = clients
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|client| client["client"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "alice_game_ws",
+                "bob_engine_ws",
+                "dave_engine_ws",
+                "erin_game_ws",
+                "build-service"
+            ]
+        );
+
+        let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
+        let text = unknown["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    /// `GET /api/v1/groups` exposes every mock group with the complete
+    /// `p4 -ztag groups` field set and commit server attribution.
+    #[tokio::test]
+    async fn groups_endpoint_returns_mock_groups_with_full_field_set() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/groups")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let groups = json.as_array().unwrap();
+        // The mock dataset has 5 groups across both commit servers.
+        assert_eq!(groups.len(), 5);
+
+        let gamedevs = groups
+            .iter()
+            .find(|group| group["group"] == "gamedevs")
+            .expect("gamedevs");
+        assert_eq!(gamedevs["maxResults"], 50_000);
+        assert_eq!(gamedevs["maxScanRows"], 1_000);
+        assert_eq!(gamedevs["maxLockTime"], 120);
+        assert_eq!(gamedevs["maxOpenFiles"], 100);
+        assert_eq!(gamedevs["timeout"], 300);
+        assert_eq!(gamedevs["passwordTimeout"], 0);
+        assert_eq!(gamedevs["isSubGroup"], false);
+        assert_eq!(gamedevs["isOwner"], true);
+        assert_eq!(gamedevs["isUser"], false);
+        assert_eq!(gamedevs["maxMemory"], 0);
+        assert_eq!(gamedevs["user"], "gamedevs-owner");
+        assert_eq!(gamedevs["commitServer"], "commit-us-west");
+        assert_eq!(gamedevs["commitGroup"], "commit-us-west");
+        assert_eq!(gamedevs["serverId"], "commit-us-west");
+
+        // Groups without the optional tags serialize them as null without
+        // breaking the record.
+        let runners = groups
+            .iter()
+            .find(|group| group["group"] == "ci-runners")
+            .expect("ci-runners");
+        assert!(runners["maxMemory"].is_null());
+        assert!(runners["user"].is_null());
+        assert_eq!(runners["isOwner"], false);
+    }
+
+    /// `?commitServer=` / `?commitGroup=` narrow the group list to the
+    /// requested commit servers; unknown identifiers match nothing.
+    #[tokio::test]
+    async fn groups_endpoint_supports_commit_server_filter() {
+        async fn get_json(uri: &str) -> Value {
+            let res = test_app()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        // Either spelling of the commit server identifier is accepted.
+        let by_id = get_json("/api/v1/groups?commitServer=commit-eu-central").await;
+        let by_name = get_json("/api/v1/groups?commitServer=p4-commit-02").await;
+        assert_eq!(by_id, by_name);
+        let names: Vec<&str> = by_id
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|group| group["group"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["eu-devops", "tools-team"]);
+
+        // Comma-separated filters aggregate both commit servers.
+        let combined =
+            get_json("/api/v1/groups?commitServer=commit-us-west,commit-eu-central").await;
+        assert_eq!(combined.as_array().unwrap().len(), 5);
+
+        let unknown = get_json("/api/v1/groups?commitServer=commit-nowhere").await;
+        assert_eq!(unknown.as_array().unwrap().len(), 0);
+    }
+
+    /// The `p4_list_groups` MCP tool returns the full group field set and
+    /// honors the shared `commitServer` / `commitGroup` filters.
+    #[tokio::test]
+    async fn mcp_p4_list_groups_tool_works() {
+        async fn call(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_list_groups", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let all = call(json!({})).await;
+        assert!(all["error"].is_null(), "{all:?}");
+        let text = all["result"]["content"][0]["text"].as_str().unwrap();
+        let groups: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(groups.as_array().unwrap().len(), 5);
+        assert!(text.contains("gamedevs"));
+        assert!(text.contains("eu-devops"));
+
+        let filtered = call(json!({ "commitServer": "commit-us-west" })).await;
+        assert!(filtered["error"].is_null(), "{filtered:?}");
+        let text = filtered["result"]["content"][0]["text"].as_str().unwrap();
+        let groups: Value = serde_json::from_str(text).unwrap();
+        let names: Vec<&str> = groups
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|group| group["group"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["gamedevs", "release-managers", "ci-runners"]);
+
+        let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
+        let text = unknown["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
     }
 }

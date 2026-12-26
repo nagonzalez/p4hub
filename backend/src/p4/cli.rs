@@ -3,8 +3,11 @@ use tokio::process::Command;
 
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
-    stamp_commit_groups, summarize_servers, validate_depot_name, Changelist, Depot, HealthStatus,
-    P4Client, P4Error, ServerNode, ServerRole, Stream, TopologySnapshot, Trigger,
+    sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
+    validate_commit_group_label, validate_depot_name, Changelist, ClientWorkspace, Depot,
+    HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group, P4User, ProtectEntry,
+    ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
+    COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -93,6 +96,76 @@ impl CliP4Client {
         Ok(parse_ztag(&stdout))
     }
 
+    /// Reads the `p4hub.commitGroup` Perforce property on one connection via
+    /// `p4 -ztag property -l -n p4hub.commitGroup`.
+    ///
+    /// Returns `Some((value, sequence))` when a non-empty value is present.
+    /// Any failure (missing permission to read properties, unset property, or
+    /// older server) logs at debug/warn and returns `None` so callers fall back
+    /// cleanly to the commit root's `ServerID`.
+    async fn read_commit_group_property(
+        &self,
+        port: Option<&str>,
+    ) -> Option<(String, Option<String>)> {
+        let records = match self
+            .run_ztag(port, &["property", "-l", "-n", COMMIT_GROUP_PROPERTY])
+            .await
+        {
+            Ok(records) => records,
+            Err(err) => {
+                tracing::debug!(
+                    port = port.unwrap_or("<default>"),
+                    %err,
+                    "p4 -ztag property -l failed; using ServerID as commitGroup"
+                );
+                return None;
+            }
+        };
+        commit_group_from_property_records(&records)
+    }
+
+    /// Writes `p4hub.commitGroup` via `p4 property -a -n p4hub.commitGroup -v
+    /// <value>` (updating `existing_sequence` when present).
+    ///
+    /// Translates Perforce permission errors into [`P4Error::PermissionDenied`]
+    /// so REST callers receive HTTP `403` with guidance explaining that `admin`
+    /// or `super` permission is required.
+    async fn write_commit_group_property(
+        &self,
+        port: Option<&str>,
+        value: &str,
+        existing_sequence: Option<&str>,
+    ) -> Result<(), P4Error> {
+        let mut cmd = Command::new(&self.p4_binary);
+        if let Some(port) = port {
+            cmd.args(["-p", port]);
+        }
+        if let Some(user) = &self.p4_user {
+            cmd.args(["-u", user]);
+        }
+        cmd.args(["property", "-a", "-n", COMMIT_GROUP_PROPERTY, "-v", value]);
+        if let Some(sequence) = existing_sequence.filter(|s| !s.is_empty()) {
+            cmd.args(["-s", sequence]);
+        }
+
+        let output = cmd
+            .output()
+            .await
+            .map_err(|e| P4Error::CommandFailed(e.to_string()))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if is_property_permission_error(&stderr) {
+                return Err(P4Error::PermissionDenied(format!(
+                    "P4USER lacks permission to write p4 property '{COMMIT_GROUP_PROPERTY}'; Perforce 'admin' or 'super' permission is required to persist commitGroup labels ({stderr})"
+                )));
+            }
+            return Err(P4Error::CommandFailed(stderr));
+        }
+
+        Ok(())
+    }
+
     /// Discovers the topology visible from one connection: prefers `p4 -ztag
     /// servers`, falling back to a single-node `p4 -ztag info` view when the
     /// servers list is empty or unavailable (e.g. insufficient permissions).
@@ -110,12 +183,14 @@ impl CliP4Client {
     /// duplicated `ServerID` can never resolve its parent chain through an
     /// identically named node reported by another commit server's port.
     async fn topology_for_port(&self, port: Option<&str>) -> Result<Vec<ServerNode>, P4Error> {
-        // `servers` and `info` are independent probes of the same connection:
-        // fan them out concurrently instead of awaiting them sequentially.
-        let (servers_result, info_result) = tokio::join!(
+        // `servers`, `info`, and the `p4hub.commitGroup` property lookup are
+        // independent probes of the same connection: fan them out concurrently.
+        let (servers_result, info_result, prop_result) = tokio::join!(
             self.run_ztag(port, &["servers"]),
-            self.run_ztag(port, &["info"])
+            self.run_ztag(port, &["info"]),
+            self.read_commit_group_property(port)
         );
+        let commit_group_override = prop_result.map(|(value, _)| value);
 
         let mut nodes = match servers_result {
             Ok(records) => records
@@ -159,7 +234,7 @@ impl CliP4Client {
                 "p4 -ztag servers returned no usable records; falling back to p4 -ztag info"
             );
             match info_record {
-                Some(info) => nodes.push(node_from_info(port, &info)),
+                Some(ref info) => nodes.push(node_from_info(port, info)),
                 // Reuse the first `info` probe's failure instead of re-running
                 // the CLI against a server that already failed; an `info`
                 // probe that succeeded but reported no records is a parse
@@ -167,6 +242,29 @@ impl CliP4Client {
                 None => {
                     return Err(info_failure
                         .unwrap_or_else(|| P4Error::ParseError("empty p4 info output".into())))
+                }
+            }
+        }
+
+        // Apply any persisted `p4hub.commitGroup` property label to this
+        // connection's commit root before stamping so every downstream member
+        // in its tree inherits the operator-chosen label.
+        if let Some(label) = commit_group_override {
+            let root_id = info_record
+                .as_ref()
+                .and_then(|record| ztag_field(record, &["serverID", "ServerID"]))
+                .filter(|s| !s.is_empty());
+            if let Some(root_id) = root_id {
+                for node in &mut nodes {
+                    if node.id == root_id || node.server_id == root_id {
+                        node.commit_group = label.clone();
+                    }
+                }
+            } else {
+                for node in &mut nodes {
+                    if node.parent_id.is_none() && node.role.is_commit_root() {
+                        node.commit_group = label.clone();
+                    }
                 }
             }
         }
@@ -218,7 +316,11 @@ impl CliP4Client {
         &self,
         port: Option<&str>,
     ) -> Result<CommitServerTarget, P4Error> {
-        let records = self.run_ztag(port, &["info"]).await?;
+        let (info_result, prop_result) = tokio::join!(
+            self.run_ztag(port, &["info"]),
+            self.read_commit_group_property(port)
+        );
+        let records = info_result?;
         let info = records.first();
         let id = info
             .and_then(|record| ztag_field(record, &["serverID", "ServerID"]))
@@ -229,11 +331,12 @@ impl CliP4Client {
             .filter(|server_name| !server_name.is_empty())
             .map(String::from);
         let id = id.unwrap_or_else(|| port.unwrap_or("primary").to_string());
+        let commit_group = prop_result
+            .map(|(value, _)| value)
+            .unwrap_or_else(|| id.clone());
         Ok(CommitServerTarget {
             port: port.map(String::from),
-            // A directly configured commit server roots its own commit group:
-            // the group identifier defaults to its `ServerID`.
-            commit_group: id.clone(),
+            commit_group,
             id,
             server_name,
         })
@@ -254,11 +357,53 @@ impl CliP4Client {
                 .iter()
                 .filter(|target| {
                     let identifiers: Vec<&str> = std::iter::once(target.id.as_str())
+                        .chain(std::iter::once(target.commit_group.as_str()))
                         .chain(target.server_name.as_deref())
                         .collect();
                     commit_server_matches(&identifiers, Some(filters))
                 })
                 .collect(),
+        }
+    }
+
+    /// Merges the two strictly read-only license probes for one connection
+    /// into a single license entry: `p4 -ztag license -o` (license spec
+    /// detail) and `p4 -ztag license -u` (server usage / limit detail).
+    ///
+    /// Both commands are independent, so they are probed concurrently
+    /// (Parallelize-First). `p4 license` is `super`/`admin`-gated on most
+    /// servers, and an unlicensed server fails `license -o` outright: a
+    /// failure on either probe is logged and treated as "no fields from this
+    /// probe" instead of failing the whole license fan-out. Only when **both**
+    /// probes fail does the commit server contribute no entry.
+    async fn licenses_for_port(&self, port: Option<&str>) -> Option<License> {
+        let (spec_result, usage_result) = tokio::join!(
+            self.run_ztag(port, &["license", "-o"]),
+            self.run_ztag(port, &["license", "-u"])
+        );
+
+        let probe =
+            |result: Result<Vec<HashMap<String, String>>, P4Error>, command: &str| match result {
+                Ok(records) => records.iter().find_map(license_from_record),
+                Err(err) => {
+                    tracing::warn!(
+                        port = port.unwrap_or("<default>"),
+                        command,
+                        %err,
+                        "p4 -ztag license probe failed; \
+                         merging remaining license fields for this commit server"
+                    );
+                    None
+                }
+            };
+
+        let spec = probe(spec_result, "license -o");
+        let usage = probe(usage_result, "license -u");
+        match (spec, usage) {
+            (Some(spec), Some(usage)) => Some(merge_licenses(spec, usage)),
+            (Some(spec), None) => Some(spec),
+            (None, Some(usage)) => Some(usage),
+            (None, None) => None,
         }
     }
 
@@ -338,6 +483,56 @@ pub fn parse_ztag(input: &str) -> Vec<HashMap<String, String>> {
     records
 }
 
+/// Extracts the global `p4hub.commitGroup` property value and sequence from
+/// `p4 -ztag property -l -n p4hub.commitGroup` records.
+///
+/// Prefers an unscoped (global) record when multiple records are returned.
+/// The returned sequence is `None` unless the picked record is the unscoped
+/// (global) property: `p4 property -a ... -s <sequence>` updates the global
+/// sequence, so a user/group-scoped record's sequence must never be handed to
+/// the write path.
+/// Returns `None` when no record carries a non-empty `value`.
+pub fn commit_group_from_property_records(
+    records: &[HashMap<String, String>],
+) -> Option<(String, Option<String>)> {
+    let is_scoped = |record: &HashMap<String, String>| {
+        ztag_field(record, &["scope", "Scope", "scopeName", "ScopeName"]).is_some()
+    };
+    let pick = |record: &HashMap<String, String>| {
+        let value = ztag_field(record, &["value", "Value"])?;
+        let sequence = if is_scoped(record) {
+            None
+        } else {
+            ztag_field(record, &["sequence", "Sequence"]).map(str::to_string)
+        };
+        Some((value.to_string(), sequence))
+    };
+
+    // Prefer a global (unscoped) property over user/group-scoped overrides.
+    for record in records {
+        if !is_scoped(record) {
+            if let Some(found) = pick(record) {
+                return Some(found);
+            }
+        }
+    }
+
+    records.iter().find_map(pick)
+}
+
+/// Returns `true` when `p4 property` stderr indicates the configured `P4USER`
+/// lacks `admin`/`super` permission to modify properties.
+pub fn is_property_permission_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("you don't have permission")
+        || lower.contains("permission for this operation")
+        || lower.contains("requires super")
+        || lower.contains("requires admin")
+        || lower.contains("access denied")
+        || lower.contains("must have super")
+        || lower.contains("must have admin")
+}
+
 /// Returns the first non-empty value among the given `-ztag` key spellings.
 ///
 /// `p4` spells fields inconsistently across commands and versions (for example
@@ -348,6 +543,25 @@ fn ztag_field<'a>(record: &'a HashMap<String, String>, keys: &[&str]) -> Option<
         .filter_map(|key| record.get(*key).map(String::as_str))
         .map(str::trim)
         .find(|value| !value.is_empty())
+}
+
+/// Returns the first non-empty value among the given `-ztag` keys, matched
+/// case-insensitively.
+///
+/// `p4 -ztag license` reports spec keys in one spelling (`License`,
+/// `License-Expires`, `IPaddress`, ...) and usage keys in another
+/// (`isLicensed`, `userCount`, `licenseExpires`, ...), and the casing is not
+/// stable across p4 versions, so license callers match every known alias
+/// without caring about case.
+fn ztag_field_ci<'a>(record: &'a HashMap<String, String>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        record.iter().find_map(|(record_key, value)| {
+            record_key
+                .eq_ignore_ascii_case(key)
+                .then(|| value.trim())
+                .filter(|value| !value.is_empty())
+        })
+    })
 }
 
 /// Parses a `-ztag` boolean flag (`true`/`false`, case-insensitive).
@@ -398,6 +612,73 @@ pub fn depot_from_record(record: &HashMap<String, String>) -> Depot {
         stream_depth: ztag_field(record, &["streamDepth", "StreamDepth", "streamdepth"])
             .and_then(|depth| depth.parse::<u32>().ok()),
         spec_map: ztag_field(record, &["specMap", "SpecMap"]).map(str::to_string),
+    }
+}
+
+/// Parses one `Protections<N>` line from `p4 -ztag protect -o` into a typed
+/// [`ProtectEntry`], preserving the raw text verbatim.
+///
+/// The first four whitespace-separated tokens are `access`, `kind`, `name`,
+/// and `host`; everything remaining (trimmed) is kept as `path` so quoted
+/// depot paths with spaces and leading `-` exclusions stay intact.
+pub fn parse_protect_entry(index: usize, raw: &str) -> ProtectEntry {
+    let trimmed = raw.trim();
+    let mut parts = Vec::with_capacity(4);
+    let mut rest = trimmed;
+    for _ in 0..4 {
+        rest = rest.trim_start();
+        if let Some(pos) = rest.find(char::is_whitespace) {
+            parts.push(&rest[..pos]);
+            rest = &rest[pos..];
+        } else {
+            parts.push(rest);
+            rest = "";
+            break;
+        }
+    }
+    let path = rest.trim();
+
+    ProtectEntry {
+        index,
+        access: parts.first().copied().unwrap_or_default().to_string(),
+        kind: parts.get(1).copied().unwrap_or_default().to_string(),
+        name: parts.get(2).copied().unwrap_or_default().to_string(),
+        host: parts.get(3).copied().unwrap_or_default().to_string(),
+        path: path.to_string(),
+        raw: trimmed.to_string(),
+    }
+}
+
+/// Maps one `p4 -ztag protect -o` record onto a typed [`ProtectTable`],
+/// preserving every field reported by the server (`Update`, `Description`,
+/// `SubProtections`, and indexed `Protections<N>` entries sorted numerically).
+pub fn protect_table_from_record(record: &HashMap<String, String>) -> ProtectTable {
+    let mut indexed_entries: Vec<(usize, ProtectEntry)> = record
+        .iter()
+        .filter_map(|(key, value)| {
+            let suffix = key
+                .strip_prefix("Protections")
+                .or_else(|| key.strip_prefix("protections"))?;
+            let index = suffix.parse::<usize>().ok()?;
+            Some((index, parse_protect_entry(index, value)))
+        })
+        .collect();
+    indexed_entries.sort_by_key(|(index, _)| *index);
+
+    ProtectTable {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        update: ztag_field(record, &["Update", "update"]).map(str::to_string),
+        description: ztag_field(record, &["Description", "desc", "description"])
+            .map(str::to_string),
+        sub_protections: ztag_field(record, &["SubProtections", "subProtections"])
+            .map(str::to_string),
+        protections: indexed_entries
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .collect(),
+        error: None,
     }
 }
 
@@ -814,6 +1095,322 @@ fn is_permission_denied(err: &P4Error) -> bool {
     }
 }
 
+/// Maps one `p4 -ztag license` record (from either the `license -o` spec
+/// probe or the `license -u` usage probe) onto a typed [`License`],
+/// preserving every field reported by real Perforce output:
+///
+/// - `p4 -ztag license -o`: `License`, `License-Expires`, `Support-Expires`,
+///   `Customer`, `Application`, `IPaddress`, `Platform`, `Users`, `Clients`,
+///   `Files`, and the `Capabilities*` family.
+/// - `p4 -ztag license -u`: `isLicensed`, `userCount`/`userLimit`,
+///   `clientCount`/`clientLimit`, `fileCount`/`fileLimit`,
+///   `repoCount`/`repoLimit`, `licenseExpires`, `licenseTimeRemaining`, and
+///   `supportExpires`.
+///
+/// `p4` spells license fields inconsistently across commands and versions
+/// (case and hyphenation vary), so every known alias is accepted, matched
+/// case-insensitively. A record that reports **no** recognized license field
+/// is skipped. Expiration values stay raw strings (`permanent` licenses omit
+/// them); [`License::commit_server`] is stamped by the multi-commit fan-out
+/// in [`P4Client::list_licenses`](super::P4Client::list_licenses).
+pub fn license_from_record(record: &HashMap<String, String>) -> Option<License> {
+    let field = |keys: &[&str]| ztag_field_ci(record, keys).map(str::to_string);
+    let number = |keys: &[&str]| {
+        ztag_field_ci(record, keys).and_then(|value| value.trim().parse::<i64>().ok())
+    };
+
+    let license = field(&["License"]);
+    let license_expires = field(&["License-Expires", "licenseExpires"]);
+    let support_expires = field(&["Support-Expires", "supportExpires"]);
+    let customer = field(&["Customer"]);
+    let application = field(&["Application"]);
+    let ip_address = field(&["IPaddress", "IPAddress"]);
+    let platform = field(&["Platform"]);
+    let users = field(&["Users"]);
+    let clients = field(&["Clients"]);
+    let files = field(&["Files"]);
+    let is_licensed = ztag_bool(ztag_field_ci(record, &["isLicensed"]));
+    let user_count = number(&["userCount"]);
+    let user_limit = number(&["userLimit"]);
+    let client_count = number(&["clientCount"]);
+    let client_limit = number(&["clientLimit"]);
+    let file_count = number(&["fileCount"]);
+    let file_limit = number(&["fileLimit"]);
+    let repo_count = number(&["repoCount"]);
+    let repo_limit = number(&["repoLimit"]);
+    let license_time_remaining = field(&["licenseTimeRemaining"]);
+
+    // The `Capabilities*` family reports one key per licensed capability
+    // (`Capabilities0`, `Capabilities1`, ...); collect them in key order so
+    // the merged entry is deterministic.
+    let mut capabilities: Vec<(&String, &String)> = record
+        .iter()
+        .filter(|(key, _)| key.to_ascii_lowercase().starts_with("capabilities"))
+        .collect();
+    capabilities.sort_by_key(|(left, _)| *left);
+    let capabilities = capabilities
+        .into_iter()
+        .map(|(_, value)| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<String>>();
+
+    let recognized = license.is_some()
+        || license_expires.is_some()
+        || support_expires.is_some()
+        || customer.is_some()
+        || application.is_some()
+        || ip_address.is_some()
+        || platform.is_some()
+        || users.is_some()
+        || clients.is_some()
+        || files.is_some()
+        || is_licensed.is_some()
+        || user_count.is_some()
+        || user_limit.is_some()
+        || client_count.is_some()
+        || client_limit.is_some()
+        || file_count.is_some()
+        || file_limit.is_some()
+        || repo_count.is_some()
+        || repo_limit.is_some()
+        || license_time_remaining.is_some()
+        || !capabilities.is_empty();
+    if !recognized {
+        return None;
+    }
+
+    Some(License {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        license,
+        license_expires,
+        support_expires,
+        customer,
+        application,
+        ip_address,
+        platform,
+        users,
+        clients,
+        files,
+        capabilities,
+        is_licensed,
+        user_count,
+        user_limit,
+        client_count,
+        client_limit,
+        file_count,
+        file_limit,
+        repo_count,
+        repo_limit,
+        license_time_remaining,
+    })
+}
+
+/// Merges the `p4 -ztag license -o` spec entry and the `p4 -ztag license -u`
+/// usage entry for one commit server into a single [`License`]. Spec fields
+/// win when both probes report the same field; usage fields fill every gap
+/// (e.g. an unlicensed server whose `license -o` probe failed still reports
+/// its `license -u` limits).
+fn merge_licenses(spec: License, usage: License) -> License {
+    License {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        license: spec.license.or(usage.license),
+        license_expires: spec.license_expires.or(usage.license_expires),
+        support_expires: spec.support_expires.or(usage.support_expires),
+        customer: spec.customer.or(usage.customer),
+        application: spec.application.or(usage.application),
+        ip_address: spec.ip_address.or(usage.ip_address),
+        platform: spec.platform.or(usage.platform),
+        users: spec.users.or(usage.users),
+        clients: spec.clients.or(usage.clients),
+        files: spec.files.or(usage.files),
+        capabilities: if spec.capabilities.is_empty() {
+            usage.capabilities
+        } else {
+            spec.capabilities
+        },
+        is_licensed: spec.is_licensed.or(usage.is_licensed),
+        user_count: spec.user_count.or(usage.user_count),
+        user_limit: spec.user_limit.or(usage.user_limit),
+        client_count: spec.client_count.or(usage.client_count),
+        client_limit: spec.client_limit.or(usage.client_limit),
+        file_count: spec.file_count.or(usage.file_count),
+        file_limit: spec.file_limit.or(usage.file_limit),
+        repo_count: spec.repo_count.or(usage.repo_count),
+        repo_limit: spec.repo_limit.or(usage.repo_limit),
+        license_time_remaining: spec.license_time_remaining.or(usage.license_time_remaining),
+    }
+}
+
+/// Maps one `p4 -ztag monitor show -a -l` record onto a typed
+/// [`MonitorProcess`], preserving every field reported by real
+/// `p4 -ztag monitor show` output: `id` (PID), `status`, `user`, `time`
+/// (elapsed `HH:MM:SS` duration), `prog`, and `args` (reported by `-a`).
+/// Fields such as `client`/`host` require `-e`, which this endpoint never
+/// passes.
+///
+/// Records without a numeric `id` are skipped. `time` (not every record
+/// reports an elapsed duration) and `args` (empty when the process has no
+/// arguments) stay optional. [`MonitorProcess::commit_server`] is stamped by
+/// the multi-commit fan-out in [`P4Client::list_monitor`](super::P4Client::list_monitor).
+pub fn monitor_from_record(record: &HashMap<String, String>) -> Option<MonitorProcess> {
+    let id = ztag_field(record, &["id", "Id"])?.parse::<u64>().ok()?;
+    Some(MonitorProcess {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        id,
+        status: ztag_field(record, &["status", "Status"])
+            .unwrap_or_default()
+            .to_string(),
+        user: ztag_field(record, &["user", "User"])
+            .unwrap_or_default()
+            .to_string(),
+        time: ztag_field(record, &["time", "Time"]).map(str::to_string),
+        prog: ztag_field(record, &["prog", "Prog"])
+            .unwrap_or_default()
+            .to_string(),
+        args: ztag_field(record, &["args", "Args"]).map(str::to_string),
+    })
+}
+
+/// Maps one `p4 -ztag users` record onto a typed [`P4User`], preserving
+/// every field reported by real `p4 -ztag users` output.
+///
+/// Real servers omit some fields for some users (service accounts commonly
+/// have no `email` or `FullName`), so those stay optional. Records without a
+/// `User` name are skipped. [`P4User::commit_server`] is stamped by the
+/// multi-commit fan-out in [`P4Client::list_users`](super::P4Client::list_users).
+pub fn user_from_record(record: &HashMap<String, String>) -> Option<P4User> {
+    let user = ztag_field(record, &["User", "user"])?.to_string();
+    Some(P4User {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        user,
+        email: ztag_field(record, &["email", "Email"]).map(str::to_string),
+        full_name: ztag_field(record, &["FullName", "fullName", "fullname"]).map(str::to_string),
+        update: ztag_field(record, &["Update", "update"])
+            .and_then(|update| update.parse::<i64>().ok()),
+        access: ztag_field(record, &["Access", "access"])
+            .and_then(|access| access.parse::<i64>().ok()),
+        access_count: ztag_field(record, &["AccessCount", "accessCount", "accesscount"])
+            .and_then(|count| count.parse::<u64>().ok()),
+        user_type: ztag_field(record, &["Type", "type", "UserType", "userType"])
+            .map(str::to_string),
+        auth_method: ztag_field(record, &["AuthMethod", "authMethod", "authmethod"])
+            .map(str::to_string),
+    })
+}
+
+/// Maps one `p4 -ztag clients` record onto a typed [`ClientWorkspace`],
+/// mirroring the complete field set real `p4 -ztag clients` output reports:
+/// `client`, `Owner`, `Host`, `Root`, `Stream`, `Description`, `Options`,
+/// `SubmitOptions`, `LineEnd`, `Update`, and `Access`, plus the optional
+/// `Type`, `StreamAtChange`, `Backup`, and client-bound `ServerID` fields
+/// real servers only emit under some conditions. Real servers omit some
+/// fields for some clients (CI/service workspaces commonly have no `Stream`,
+/// `Root`, or `Description`), so those stay optional. Records without a
+/// client workspace `client` name are skipped. [`ClientWorkspace::commit_server`]
+/// is stamped by the multi-commit fan-out in
+/// [`P4Client::list_clients`](super::P4Client::list_clients).
+pub fn client_workspace_from_record(record: &HashMap<String, String>) -> Option<ClientWorkspace> {
+    // Real `p4 -ztag clients` emits the workspace name under the `client`
+    // key; the remaining spellings are tolerated for robustness.
+    let client = ztag_field(record, &["client", "Client", "name", "Name"])?.to_string();
+    Some(ClientWorkspace {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        client,
+        owner: ztag_field(record, &["Owner", "owner"])
+            .unwrap_or_default()
+            .to_string(),
+        host: ztag_field(record, &["Host", "host"]).map(str::to_string),
+        root: ztag_field(record, &["Root", "root"]).map(str::to_string),
+        stream: ztag_field(record, &["Stream", "stream"]).map(str::to_string),
+        description: ztag_field(record, &["Description", "desc", "description"])
+            .unwrap_or_default()
+            .to_string(),
+        options: ztag_field(record, &["Options", "options"]).map(str::to_string),
+        submit_options: ztag_field(record, &["SubmitOptions", "submitOptions", "submitoptions"])
+            .map(str::to_string),
+        line_end: ztag_field(record, &["LineEnd", "lineEnd", "lineend"]).map(str::to_string),
+        client_type: ztag_field(record, &["Type", "type"]).map(str::to_string),
+        stream_at_change: ztag_field(
+            record,
+            &["StreamAtChange", "streamAtChange", "streamatchange"],
+        )
+        .and_then(|change| change.parse::<i64>().ok()),
+        backup: ztag_field(record, &["Backup", "backup"]).map(str::to_string),
+        client_server_id: ztag_field(record, &["ServerID", "serverID", "serverId", "serverid"])
+            .map(str::to_string),
+        update: ztag_field(record, &["Update", "update"])
+            .and_then(|update| update.parse::<i64>().ok()),
+        access: ztag_field(record, &["Access", "access"])
+            .and_then(|access| access.parse::<i64>().ok()),
+    })
+}
+
+/// True when a per-server `p4` failure is a permission restriction (a
+/// protected installation or a `super`/`admin`-only command denial) rather
+/// than a connectivity, authentication, or configuration failure.
+///
+/// Permission denials are the only per-server failures [`list_clients`] may
+/// skip (and only while other commit servers succeed); everything else must
+/// surface to the caller instead of being masked as an empty result.
+fn is_permission_error(err: &P4Error) -> bool {
+    let message = err.to_string().to_lowercase();
+    [
+        "not authorized",
+        "not permitted",
+        "permission",
+        "access denied",
+        "privileges",
+        "protected installation",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+/// Maps one `p4 -ztag groups` record onto a typed [`P4Group`], preserving
+/// every field reported by real `p4 -ztag groups` output.
+///
+/// Some tags (`maxMemory`, `user`, ...) are only reported by certain server
+/// versions/configurations, so those stay optional. Records without a `group`
+/// name are skipped. [`P4Group::commit_server`] is stamped by the
+/// multi-commit fan-out in [`P4Client::list_groups`](super::P4Client::list_groups).
+pub fn group_from_record(record: &HashMap<String, String>) -> Option<P4Group> {
+    let group = ztag_field(record, &["group", "Group"])?.to_string();
+    Some(P4Group {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        group,
+        max_results: ztag_field(record, &["maxResults", "MaxResults"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        max_scan_rows: ztag_field(record, &["maxScanRows", "MaxScanRows"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        max_lock_time: ztag_field(record, &["maxLockTime", "MaxLockTime"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        max_open_files: ztag_field(record, &["maxOpenFiles", "MaxOpenFiles"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        timeout: ztag_field(record, &["timeout", "Timeout"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        password_timeout: ztag_field(record, &["passwordTimeout", "PasswordTimeout"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        is_sub_group: ztag_bool(ztag_field(record, &["isSubGroup", "IsSubGroup"])),
+        is_owner: ztag_bool(ztag_field(record, &["isOwner", "IsOwner"])),
+        is_user: ztag_bool(ztag_field(record, &["isUser", "IsUser"])),
+        max_memory: ztag_field(record, &["maxMemory", "MaxMemory"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        user: ztag_field(record, &["user", "User"]).map(str::to_string),
+    })
+}
+
 /// True when `version` carries a real server version rather than the
 /// `"unknown"` placeholder (or an empty value) reported before a
 /// `p4 -ztag info` enrichment ran.
@@ -1107,18 +1704,744 @@ impl P4Client for CliP4Client {
 
         Ok(triggers)
     }
+
+    async fn get_protect(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ProtectTable>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Fan out read-only `p4 -ztag protect -o` queries concurrently across
+        // all selected commit servers (Parallelize-First).
+        let mut join_set = tokio::task::JoinSet::new();
+        for target in selected {
+            let client = self.clone();
+            join_set.spawn(async move {
+                // Strictly read-only: never pass mutating flags such as `-i`.
+                let result = client
+                    .run_ztag(target.port.as_deref(), &["protect", "-o"])
+                    .await;
+                let mut table = match result {
+                    Ok(records) => records
+                        .first()
+                        .map(protect_table_from_record)
+                        .unwrap_or_else(|| ProtectTable {
+                            commit_server: String::new(),
+                            commit_group: String::new(),
+                            server_id: String::new(),
+                            update: None,
+                            description: None,
+                            sub_protections: None,
+                            protections: Vec::new(),
+                            error: None,
+                        }),
+                    Err(err) => {
+                        // Gracefully degrade per server (e.g. insufficient
+                        // `super`/`admin` permissions) without breaking other
+                        // commit servers.
+                        tracing::warn!(
+                            commit_server = %target.id,
+                            %err,
+                            "p4 -ztag protect -o failed; returning per-server error"
+                        );
+                        ProtectTable {
+                            commit_server: String::new(),
+                            commit_group: String::new(),
+                            server_id: String::new(),
+                            update: None,
+                            description: None,
+                            sub_protections: None,
+                            protections: Vec::new(),
+                            error: Some(err.to_string()),
+                        }
+                    }
+                };
+                table.commit_server.clone_from(&target.id);
+                table.commit_group.clone_from(&target.commit_group);
+                table.server_id.clone_from(&target.id);
+                table
+            });
+        }
+
+        let mut tables = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(table) => tables.push(table),
+                Err(err) => return Err(P4Error::CommandFailed(err.to_string())),
+            }
+        }
+        tables.sort_by(|a, b| a.commit_server.cmp(&b.commit_server));
+        Ok(tables)
+    }
+
+    async fn list_licenses(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<License>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected = Self::selected_targets(&targets, commit_servers);
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each port sequentially. Completion order is
+        // arbitrary, so results are re-ordered by target index to keep merged
+        // output deterministic (one merged spec+usage entry per server).
+        let mut probes = tokio::task::JoinSet::new();
+        // Targets are moved into the probes by value so the fan-out never
+        // borrows the resolved target list across await points.
+        for (index, target) in selected.into_iter().cloned().enumerate() {
+            let client = self.clone();
+            probes.spawn(async move {
+                let port = target.port.clone();
+                let mut license = client.licenses_for_port(port.as_deref()).await;
+                if let Some(license) = &mut license {
+                    license.commit_server.clone_from(&target.id);
+                    license.commit_group.clone_from(&target.commit_group);
+                    license.server_id.clone_from(&target.id);
+                }
+                (index, license)
+            });
+        }
+        let mut ordered: Vec<(usize, Option<License>)> = Vec::with_capacity(probes.len());
+        while let Some(probed) = probes.join_next().await {
+            ordered.push(probed.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 license probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _)| *index);
+
+        // A commit server contributes its merged entry only when at least one
+        // of the two probes reported license fields; servers where both
+        // probes failed (or that are unlicensed and gated) are skipped.
+        let licenses = ordered
+            .into_iter()
+            .filter_map(|(_, license)| license)
+            .collect();
+        Ok(licenses)
+    }
+
+    async fn list_monitor(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<MonitorProcess>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected = Self::selected_targets(&targets, commit_servers);
+
+        // Parallelize-First: fan the read-only monitor query out to every
+        // selected commit server concurrently instead of awaiting each server
+        // sequentially. Completion order is arbitrary, so results are
+        // re-ordered by target index to keep merged output deterministic.
+        let mut probes = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            let port = target.port.clone();
+            let id = target.id.clone();
+            let commit_group = target.commit_group.clone();
+            probes.spawn(async move {
+                // Strictly read-only: `p4 monitor show` never invokes the
+                // interactive/mutating `p4 monitor -c`/`-k`/`-r` forms.
+                let result = client
+                    .run_ztag(port.as_deref(), &["monitor", "show", "-a", "-l"])
+                    .await;
+                (index, id, commit_group, result)
+            });
+        }
+        let mut ordered: Vec<(
+            usize,
+            String,
+            String,
+            Result<Vec<HashMap<String, String>>, P4Error>,
+        )> = Vec::with_capacity(probes.len());
+        while let Some(probed) = probes.join_next().await {
+            ordered.push(probed.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 monitor probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _, _, _)| *index);
+
+        // `p4 monitor show` may be restricted on some servers (e.g. missing
+        // `super`/`admin` rights): a refused or failed commit server is logged
+        // and skipped so it never breaks the other servers' results. Only when
+        // every commit server failed does the first failure propagate — a
+        // healthy server reporting zero processes is a valid `200 []`.
+        let mut monitors = Vec::new();
+        let mut first_error: Option<P4Error> = None;
+        let mut succeeded = 0;
+        let mut failed = 0;
+        for (_, id, commit_group, result) in ordered {
+            match result {
+                Ok(records) => {
+                    succeeded += 1;
+                    for record in &records {
+                        let Some(mut process) = monitor_from_record(record) else {
+                            continue;
+                        };
+                        process.commit_server.clone_from(&id);
+                        process.commit_group.clone_from(&commit_group);
+                        process.server_id.clone_from(&id);
+                        monitors.push(process);
+                    }
+                }
+                Err(err) => {
+                    failed += 1;
+                    tracing::warn!(
+                        commit_server = %id,
+                        %err,
+                        "p4 -ztag monitor show failed; skipping commit server"
+                    );
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        if succeeded == 0 && failed > 0 {
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+        }
+
+        // PIDs are independent per commit server, so the merged list is
+        // re-sorted newest-first across servers.
+        sort_monitors_newest_first(&mut monitors);
+        Ok(monitors)
+    }
+
+    /// Runs `p4 -ztag users` concurrently across every configured commit
+    /// server (Parallelize-First) and merges the results, tagging each user
+    /// with the `ServerID` of the connection it came from.
+    ///
+    /// A server that connects successfully but denies `p4 users` (protected
+    /// installations, non-admin connections) is logged and skipped rather
+    /// than failing the whole request, so one server's permission gap never
+    /// hides the other servers' users. `info` probe failures still propagate
+    /// (see [`CliP4Client::commit_server_targets`]) so `?commitServer=`
+    /// filters never silently degrade into empty results.
+    async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            queries.spawn(async move {
+                let outcome = client.run_ztag(target.port.as_deref(), &["users"]).await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(
+                joined.map_err(|err| {
+                    P4Error::CommandFailed(format!("p4 users probe failed: {err}"))
+                })?,
+            );
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut users = Vec::new();
+        let mut seen = HashSet::new();
+        for (_, target, outcome) in ordered {
+            let records = match outcome {
+                Ok(records) => records,
+                Err(err) => {
+                    // Insufficient permissions (or any per-server failure)
+                    // must not break the other commit servers: log and skip.
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag users failed; skipping this commit server"
+                    );
+                    continue;
+                }
+            };
+            for record in &records {
+                let Some(mut user) = user_from_record(record) else {
+                    continue;
+                };
+                user.commit_server.clone_from(&target.id);
+                user.commit_group.clone_from(&target.commit_group);
+                user.server_id.clone_from(&target.id);
+                if seen.insert((target.id.clone(), user.user.clone())) {
+                    users.push(user);
+                }
+            }
+        }
+        Ok(users)
+    }
+
+    /// Runs `p4 -ztag clients` concurrently across every configured commit
+    /// server (Parallelize-First) and merges the results, tagging each client
+    /// workspace with the `ServerID` of the connection it came from.
+    ///
+    /// Strictly read-only: the invocation is plain `p4 -ztag clients` with no
+    /// interactive or mutating flags. A server that denies `p4 clients` with a
+    /// permission error (protected installations, `super`/`admin`-only
+    /// restrictions) is logged and skipped **only while other commit servers
+    /// succeed**, so one server's permission gap never hides the other commit
+    /// servers' workspaces. Any non-permission failure (unreachable `p4d`,
+    /// missing `p4` binary, authentication failure) propagates to the caller
+    /// instead of being silently cached as an empty workspace list, and an
+    /// all-denied fan-out also fails rather than reporting a false empty
+    /// result.
+    async fn list_clients(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ClientWorkspace>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            queries.spawn(async move {
+                let outcome = client.run_ztag(target.port.as_deref(), &["clients"]).await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(joined.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 clients probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut clients = Vec::new();
+        let mut seen = HashSet::new();
+        let mut succeeded = 0usize;
+        let mut denied = 0usize;
+        for (_, target, outcome) in ordered {
+            let records = match outcome {
+                Ok(records) => {
+                    succeeded += 1;
+                    records
+                }
+                Err(err) if is_permission_error(&err) => {
+                    // A permission denial only justifies skipping while other
+                    // commit servers succeed; the all-denied case fails below.
+                    denied += 1;
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag clients denied (insufficient permissions); \
+                         skipping this commit server"
+                    );
+                    continue;
+                }
+                // Non-permission failures (unreachable server, missing
+                // binary, auth failure) must surface instead of being masked
+                // as an empty, cached workspace list.
+                Err(err) => {
+                    return Err(P4Error::CommandFailed(format!(
+                        "p4 -ztag clients failed on commit server {}: {err}",
+                        target.id
+                    )));
+                }
+            };
+            for record in &records {
+                let Some(mut workspace) = client_workspace_from_record(record) else {
+                    continue;
+                };
+                workspace.commit_server.clone_from(&target.id);
+                workspace.commit_group.clone_from(&target.commit_group);
+                workspace.server_id.clone_from(&target.id);
+                // One server can report a client workspace name only once;
+                // other commit servers legitimately report the same name.
+                if seen.insert((target.id.clone(), workspace.client.clone())) {
+                    clients.push(workspace);
+                }
+            }
+        }
+        if succeeded == 0 && denied > 0 {
+            // Every selected commit server denied the command: reporting an
+            // empty list would mask a fleet-wide permission misconfiguration.
+            return Err(P4Error::CommandFailed(
+                "p4 -ztag clients was denied by every selected commit server".to_string(),
+            ));
+        }
+        Ok(clients)
+    }
+
+    /// Runs `p4 -ztag groups` concurrently across every configured commit
+    /// server (Parallelize-First) and merges the results, tagging each group
+    /// with the `ServerID` of the connection it came from.
+    ///
+    /// A server that connects successfully but denies `p4 groups` (protected
+    /// installations, non-super/admin connections) is logged and skipped
+    /// rather than failing the whole request, so one server's permission gap
+    /// never hides the other servers' groups. `info` probe failures still
+    /// propagate (see [`CliP4Client::commit_server_targets`]) so
+    /// `?commitServer=` filters never silently degrade into empty results.
+    async fn list_groups(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<P4Group>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            queries.spawn(async move {
+                let outcome = client.run_ztag(target.port.as_deref(), &["groups"]).await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(
+                joined.map_err(|err| {
+                    P4Error::CommandFailed(format!("p4 groups probe failed: {err}"))
+                })?,
+            );
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut groups = Vec::new();
+        let mut seen = HashSet::new();
+        for (_, target, outcome) in ordered {
+            let records = match outcome {
+                Ok(records) => records,
+                Err(err) => {
+                    // Insufficient permissions (or any per-server failure)
+                    // must not break the other commit servers: log and skip.
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag groups failed; skipping this commit server"
+                    );
+                    continue;
+                }
+            };
+            for record in &records {
+                let Some(mut group) = group_from_record(record) else {
+                    continue;
+                };
+                group.commit_server.clone_from(&target.id);
+                group.commit_group.clone_from(&target.commit_group);
+                group.server_id.clone_from(&target.id);
+                // One server can report a group name only once; other commit
+                // servers legitimately report the same name.
+                if seen.insert((target.id.clone(), group.group.clone())) {
+                    groups.push(group);
+                }
+            }
+        }
+        Ok(groups)
+    }
+
+    async fn set_commit_group(
+        &self,
+        server_id: &str,
+        current_commit_group: Option<&str>,
+        new_commit_group: &str,
+    ) -> Result<SetCommitGroupResult, P4Error> {
+        let new_label = validate_commit_group_label(new_commit_group)?;
+        let targets = self.commit_server_targets().await?;
+        let target = resolve_commit_group_target(&targets, server_id, current_commit_group)?;
+
+        let existing = self
+            .read_commit_group_property(target.port.as_deref())
+            .await;
+        let existing_sequence = existing.as_ref().and_then(|(_, seq)| seq.as_deref());
+        let previous = existing
+            .as_ref()
+            .map(|(value, _)| value.clone())
+            .unwrap_or_else(|| target.commit_group.clone());
+
+        self.write_commit_group_property(target.port.as_deref(), &new_label, existing_sequence)
+            .await?;
+
+        Ok(SetCommitGroupResult {
+            server_id: target.id.clone(),
+            previous_commit_group: previous,
+            commit_group: new_label,
+            property: COMMIT_GROUP_PROPERTY.to_string(),
+        })
+    }
+}
+
+/// Resolves the commit server a `p4hub.commitGroup` relabel targets.
+///
+/// When `current_commit_group` is provided, a target must match **both** the
+/// `server_id` needle and the current commit-group label first: multiple
+/// commit servers may share the same `ServerID` across ports (a case
+/// explicitly supported by [`CliP4Client::topology_for_port`]), so matching
+/// `server_id` alone could silently persist `p4hub.commitGroup` on the wrong
+/// Perforce server. Targets are then matched by `server_id` identifiers,
+/// falling back to the current commit-group label. If the lookup remains
+/// ambiguous across multiple commit servers it is rejected with
+/// [`P4Error::InvalidInput`] instead of silently picking the first match.
+fn resolve_commit_group_target<'a>(
+    targets: &'a [CommitServerTarget],
+    server_id: &str,
+    current_commit_group: Option<&str>,
+) -> Result<&'a CommitServerTarget, P4Error> {
+    let needle = server_id.trim();
+    let current = current_commit_group
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let matches_server_id = |target: &'a CommitServerTarget| {
+        target.id.eq_ignore_ascii_case(needle)
+            || target.commit_group.eq_ignore_ascii_case(needle)
+            || target
+                .server_name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(needle))
+    };
+    let matches_current = |target: &'a CommitServerTarget, current: &str| {
+        target.id.eq_ignore_ascii_case(current) || target.commit_group.eq_ignore_ascii_case(current)
+    };
+
+    let mut candidates: Vec<&'a CommitServerTarget> = Vec::new();
+    match current {
+        Some(current) => {
+            // Disambiguate with both identifiers before consulting either alone.
+            candidates.extend(
+                targets
+                    .iter()
+                    .filter(|target| matches_server_id(target) && matches_current(target, current)),
+            );
+            if candidates.is_empty() {
+                candidates.extend(targets.iter().filter(|target| matches_server_id(target)));
+            }
+            if candidates.is_empty() {
+                candidates.extend(
+                    targets
+                        .iter()
+                        .filter(|target| matches_current(target, current)),
+                );
+            }
+        }
+        None => candidates.extend(targets.iter().filter(|target| matches_server_id(target))),
+    }
+
+    match candidates.len() {
+        1 => Ok(candidates[0]),
+        0 => Err(P4Error::InvalidInput(format!(
+            "unknown commit server {server_id:?}"
+        ))),
+        _ => Err(P4Error::InvalidInput(format!(
+            "ambiguous commit server {server_id:?}: {} commit servers match{}; pass a distinguishing currentCommitGroup",
+            candidates.len(),
+            current.map(|label| format!(" within commit group {label:?}")).unwrap_or_default(),
+        ))),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        changelist_from_record, depot_from_record, node_from_info, parse_ztag,
+        changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
+        depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
+        license_from_record, merge_licenses, monitor_from_record, node_from_info,
+        parse_protect_entry, parse_ztag, protect_table_from_record, resolve_commit_group_target,
         server_node_from_record, server_role_from_service_token, server_role_from_services,
         server_role_from_type, stream_from_record, trigger_from_entry, triggers_from_record,
-        HealthStatus, ServerRole,
+        user_from_record, CommitServerTarget, HealthStatus, ServerRole,
     };
-    use crate::p4::{group_by_commit_server, summarize_servers};
+    use crate::p4::{
+        group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
+    };
     use std::collections::HashMap;
+
+    #[test]
+    fn parses_commit_group_property_records_and_prefers_global() {
+        let sample = "\
+... name p4hub.commitGroup
+... sequence 1
+... value team-override
+... scope user
+... scopeName alice
+
+... name p4hub.commitGroup
+... sequence 2
+... value studio-us-west
+... time 1740000000
+... modified 1740000000
+... modifiedBy p4admin
+";
+        let records = parse_ztag(sample);
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            commit_group_from_property_records(&records),
+            Some(("studio-us-west".into(), Some("2".into())))
+        );
+
+        let empty = parse_ztag("... name p4hub.commitGroup\n... sequence 1\n");
+        assert_eq!(commit_group_from_property_records(&empty), None);
+        assert_eq!(commit_group_from_property_records(&[]), None);
+    }
+
+    #[test]
+    fn drops_scoped_sequence_so_writes_only_use_global_sequences() {
+        // A user/group-scoped record must supply the value but never its
+        // sequence: `p4 property -a ... -s <seq>` updates the global sequence,
+        // so a scoped sequence must not leak into the write path.
+        let scoped_only = parse_ztag(
+            "\
+... name p4hub.commitGroup
+... sequence 7
+... value team-override
+... scope user
+... scopeName alice
+",
+        );
+        assert_eq!(
+            commit_group_from_property_records(&scoped_only),
+            Some(("team-override".into(), None))
+        );
+
+        // When a global record exists alongside scoped records, the global
+        // record's own sequence is returned.
+        let mixed = parse_ztag(
+            "\
+... name p4hub.commitGroup
+... sequence 3
+... value team-override
+... scope group
+... scopeName artists
+
+... name p4hub.commitGroup
+... sequence 9
+... value studio-us-west
+",
+        );
+        assert_eq!(
+            commit_group_from_property_records(&mixed),
+            Some(("studio-us-west".into(), Some("9".into())))
+        );
+    }
+
+    #[test]
+    fn resolves_commit_group_target_across_duplicate_server_ids() {
+        // Two commit servers share the same ServerID on different ports —
+        // a case explicitly supported by `topology_for_port`. Relabeling
+        // must target the server whose commit group matches
+        // `currentCommitGroup`, never the first match by ServerID.
+        let targets = vec![
+            CommitServerTarget {
+                port: Some("ssl:commit-a.internal:1666".into()),
+                id: "commit-shared".into(),
+                commit_group: "group-us-west".into(),
+                server_name: Some("p4-commit-01".into()),
+            },
+            CommitServerTarget {
+                port: Some("ssl:commit-b.internal:1666".into()),
+                id: "commit-shared".into(),
+                commit_group: "group-eu-central".into(),
+                server_name: Some("p4-commit-02".into()),
+            },
+        ];
+
+        // Both identifiers supplied: the pair disambiguates the second server.
+        let resolved =
+            resolve_commit_group_target(&targets, "commit-shared", Some("group-eu-central"))
+                .expect("unambiguous target");
+        assert_eq!(resolved.port.as_deref(), Some("ssl:commit-b.internal:1666"));
+
+        let resolved =
+            resolve_commit_group_target(&targets, "commit-shared", Some("group-us-west"))
+                .expect("unambiguous target");
+        assert_eq!(resolved.port.as_deref(), Some("ssl:commit-a.internal:1666"));
+
+        // Current group matches nothing: falls back to the ServerID match,
+        // which remains ambiguous across two servers and must be rejected.
+        let err = resolve_commit_group_target(&targets, "commit-shared", Some("group-nowhere"))
+            .expect_err("ambiguous lookup must be rejected");
+        assert!(
+            matches!(err, P4Error::InvalidInput(ref message) if message.contains("ambiguous")),
+            "expected InvalidInput, got {err:?}"
+        );
+
+        // Without a current group the ServerID match is likewise ambiguous.
+        let err = resolve_commit_group_target(&targets, "commit-shared", None)
+            .expect_err("ambiguous lookup must be rejected");
+        assert!(matches!(err, P4Error::InvalidInput(_)));
+
+        // A server name resolves exactly one target.
+        let resolved =
+            resolve_commit_group_target(&targets, "p4-commit-02", None).expect("unique target");
+        assert_eq!(resolved.commit_group, "group-eu-central");
+
+        // Unknown identifiers are reported, not guessed.
+        let err = resolve_commit_group_target(&targets, "commit-missing", None)
+            .expect_err("unknown server must be rejected");
+        assert!(matches!(err, P4Error::InvalidInput(_)));
+    }
+
+    #[test]
+    fn detects_property_permission_errors() {
+        assert!(is_property_permission_error(
+            "You don't have permission for this operation."
+        ));
+        assert!(is_property_permission_error(
+            "p4 property requires admin access"
+        ));
+        assert!(is_property_permission_error("Access denied."));
+        assert!(!is_property_permission_error(
+            "Connect to server failed; check $P4PORT."
+        ));
+    }
+
+    #[test]
+    fn validates_commit_group_labels() {
+        assert_eq!(
+            validate_commit_group_label("  studio-us-west_01.prod  ").unwrap(),
+            "studio-us-west_01.prod"
+        );
+        for bad in [
+            "",
+            "   ",
+            "-leading-dash",
+            "has space",
+            "bad/slash",
+            "bad..dots",
+            "bad@rev",
+        ] {
+            assert!(
+                matches!(
+                    validate_commit_group_label(bad),
+                    Err(P4Error::InvalidInput(_))
+                ),
+                "expected {bad:?} to be rejected"
+            );
+        }
+        let too_long = "a".repeat(65);
+        assert!(matches!(
+            validate_commit_group_label(&too_long),
+            Err(P4Error::InvalidInput(_))
+        ));
+    }
 
     #[test]
     fn parses_multiple_ztag_records() {
@@ -1619,6 +2942,486 @@ Reviewed-by: QA. Fixes #4812.
 
         record.insert("change".to_string(), "not-a-number".to_string());
         assert!(changelist_from_record(&record).is_none());
+    }
+
+    /// Realistic `p4 -ztag license -o` reference output: one license spec
+    /// record with the full field set real p4d reports for a licensed
+    /// server, including the `Capabilities*` family and a permanent license
+    /// that omits `License-Expires` entirely.
+    const LICENSE_SPEC_FIXTURE: &str = "\
+... License osdc
+... Support-Expires 2027/06/30
+... Customer Acme Game Studios
+... Application p4d
+... IPaddress any
+... Platform linux-x64 2023/2
+... Users 100
+... Clients 200
+... Files 500000
+... Capabilities0 Perforce
+... Capabilities1 PerforceApplication
+";
+
+    /// Realistic `p4 -ztag license -u` reference output: one server
+    /// usage/limit record with the fields real p4d reports, including an
+    /// expiring license.
+    const LICENSE_USAGE_FIXTURE: &str = "\
+... isLicensed true
+... userCount 4
+... userLimit 100
+... clientCount 12
+... clientLimit 200
+... fileCount 35000
+... fileLimit 500000
+... repoCount 2
+... repoLimit 10
+... licenseExpires 2027/06/30
+... licenseTimeRemaining 2027/06/30
+... supportExpires 2027/06/30
+";
+
+    /// Realistic `p4 -ztag license -u` output for an **unlicensed** server:
+    /// `license -o` fails on such servers, but `license -u` still reports the
+    /// free-tier usage limits.
+    const LICENSE_USAGE_UNLICENSED_FIXTURE: &str = "\
+... isLicensed false
+... userCount 3
+... userLimit 5
+... clientCount 4
+... clientLimit 20
+... fileCount 1200
+... fileLimit 50000
+... repoCount 1
+... repoLimit 1
+";
+
+    #[test]
+    fn parse_ztag_license_fixtures_map_full_field_set() {
+        let spec = parse_ztag(LICENSE_SPEC_FIXTURE);
+        assert_eq!(spec.len(), 1, "one license spec record per server");
+        let spec = license_from_record(&spec[0]).expect("license spec record");
+        assert_eq!(spec.license.as_deref(), Some("osdc"));
+        assert_eq!(spec.support_expires.as_deref(), Some("2027/06/30"));
+        // A permanent license omits `License-Expires` entirely.
+        assert_eq!(spec.license_expires, None);
+        assert_eq!(spec.customer.as_deref(), Some("Acme Game Studios"));
+        assert_eq!(spec.application.as_deref(), Some("p4d"));
+        assert_eq!(spec.ip_address.as_deref(), Some("any"));
+        assert_eq!(spec.platform.as_deref(), Some("linux-x64 2023/2"));
+        assert_eq!(spec.users.as_deref(), Some("100"));
+        assert_eq!(spec.clients.as_deref(), Some("200"));
+        assert_eq!(spec.files.as_deref(), Some("500000"));
+        assert_eq!(
+            spec.capabilities,
+            vec!["Perforce".to_string(), "PerforceApplication".to_string()]
+        );
+        // Spec records carry no usage fields.
+        assert_eq!(spec.is_licensed, None);
+        assert_eq!(spec.user_count, None);
+        // Commit server attribution is stamped by the fan-out, not the record.
+        assert_eq!(spec.commit_server, "");
+        assert_eq!(spec.commit_group, "");
+        assert_eq!(spec.server_id, "");
+
+        let usage = parse_ztag(LICENSE_USAGE_FIXTURE);
+        assert_eq!(usage.len(), 1, "one license usage record per server");
+        let usage = license_from_record(&usage[0]).expect("license usage record");
+        assert_eq!(usage.is_licensed, Some(true));
+        assert_eq!(usage.user_count, Some(4));
+        assert_eq!(usage.user_limit, Some(100));
+        assert_eq!(usage.client_count, Some(12));
+        assert_eq!(usage.client_limit, Some(200));
+        assert_eq!(usage.file_count, Some(35_000));
+        assert_eq!(usage.file_limit, Some(500_000));
+        assert_eq!(usage.repo_count, Some(2));
+        assert_eq!(usage.repo_limit, Some(10));
+        assert_eq!(usage.license_expires.as_deref(), Some("2027/06/30"));
+        assert_eq!(usage.license_time_remaining.as_deref(), Some("2027/06/30"));
+        assert_eq!(usage.support_expires.as_deref(), Some("2027/06/30"));
+        // Usage records carry no spec fields.
+        assert_eq!(usage.license, None);
+        assert!(usage.capabilities.is_empty());
+
+        // Merging the two probes per commit server keeps every spec field and
+        // fills the usage gaps (spec wins on overlapping fields).
+        let merged = merge_licenses(spec, usage);
+        assert_eq!(merged.license.as_deref(), Some("osdc"));
+        assert_eq!(merged.license_expires.as_deref(), Some("2027/06/30"));
+        assert_eq!(merged.support_expires.as_deref(), Some("2027/06/30"));
+        assert_eq!(merged.customer.as_deref(), Some("Acme Game Studios"));
+        assert_eq!(merged.is_licensed, Some(true));
+        assert_eq!(merged.user_count, Some(4));
+        assert_eq!(merged.file_limit, Some(500_000));
+        assert_eq!(merged.license_time_remaining.as_deref(), Some("2027/06/30"));
+
+        // An unlicensed server fails `license -o` but still reports its
+        // `license -u` usage: the merged entry keeps the usage fields and
+        // leaves the spec fields empty.
+        let unlicensed = parse_ztag(LICENSE_USAGE_UNLICENSED_FIXTURE);
+        let unlicensed = license_from_record(&unlicensed[0]).expect("unlicensed usage");
+        assert_eq!(unlicensed.is_licensed, Some(false));
+        assert_eq!(unlicensed.user_limit, Some(5));
+        assert_eq!(unlicensed.client_limit, Some(20));
+        assert_eq!(unlicensed.license, None);
+        assert_eq!(unlicensed.license_expires, None);
+        assert!(unlicensed.capabilities.is_empty());
+    }
+
+    #[test]
+    fn license_from_record_maps_missing_optional_fields_to_none() {
+        // A bare spec record keeps every field other than `License` optional.
+        let record = HashMap::from([("License".to_string(), "osdc".to_string())]);
+        let license = license_from_record(&record).expect("minimal license");
+        assert_eq!(license.license.as_deref(), Some("osdc"));
+        assert_eq!(license.license_expires, None);
+        assert_eq!(license.support_expires, None);
+        assert_eq!(license.customer, None);
+        assert_eq!(license.application, None);
+        assert_eq!(license.ip_address, None);
+        assert_eq!(license.platform, None);
+        assert_eq!(license.users, None);
+        assert_eq!(license.clients, None);
+        assert_eq!(license.files, None);
+        assert!(license.capabilities.is_empty());
+        assert_eq!(license.is_licensed, None);
+        assert_eq!(license.user_count, None);
+        assert_eq!(license.license_time_remaining, None);
+
+        // Unparseable numeric counts stay `None` instead of failing the
+        // record, and key casing variants are accepted.
+        let broken = HashMap::from([
+            ("license".to_string(), "osdc".to_string()),
+            ("userCount".to_string(), "many".to_string()),
+            ("ISLICENSED".to_string(), "true".to_string()),
+        ]);
+        let license = license_from_record(&broken).expect("license with odd counts");
+        assert_eq!(license.license.as_deref(), Some("osdc"));
+        assert_eq!(license.user_count, None);
+        assert_eq!(license.is_licensed, Some(true));
+    }
+
+    #[test]
+    fn license_from_record_skips_records_without_license_fields() {
+        // Neither probe emits changelist-style fields; a record with no
+        // recognized license field is skipped rather than mapped to an empty
+        // entry.
+        let record = HashMap::from([("User".to_string(), "alice".to_string())]);
+        assert!(license_from_record(&record).is_none());
+
+        let mut blank = HashMap::from([("License".to_string(), "  ".to_string())]);
+        blank.insert("Users".to_string(), "1".to_string());
+        assert!(license_from_record(&blank).is_some());
+
+        let blank_only = HashMap::from([("License".to_string(), "  ".to_string())]);
+        assert!(license_from_record(&blank_only).is_none());
+    }
+
+    /// Realistic `p4 -ztag monitor show -a -l` reference output shaped like
+    /// verbatim server output: one fully populated running `submit`, one idle
+    /// `verify`, and one `sync` that omits the optional `args` field (a
+    /// process started without arguments).
+    const MONITOR_FIXTURE: &str = "\
+... id 22652
+... status R
+... user alice
+... time 0:02:41
+... prog p4
+... args submit -c 48233
+
+... id 22410
+... status I
+... user bob
+... time 1:15:03
+... prog p4
+... args verify -p //engine/... //engine/depot/...
+
+... id 22107
+... status R
+... user erin
+... time 0:00:07
+... prog p4
+";
+
+    #[test]
+    fn parse_ztag_monitor_fixture_keeps_full_field_set() {
+        let records = parse_ztag(MONITOR_FIXTURE);
+        assert_eq!(
+            records.len(),
+            3,
+            "blank lines must not split monitor records"
+        );
+
+        let submit = monitor_from_record(&records[0]).expect("running submit");
+        assert_eq!(submit.id, 22652);
+        assert_eq!(submit.status, "R");
+        assert_eq!(submit.user, "alice");
+        assert_eq!(submit.time.as_deref(), Some("0:02:41"));
+        assert_eq!(submit.prog, "p4");
+        assert_eq!(submit.args.as_deref(), Some("submit -c 48233"));
+
+        let verify = monitor_from_record(&records[1]).expect("idle verify");
+        assert_eq!(verify.id, 22410);
+        assert_eq!(verify.status, "I");
+        assert_eq!(verify.time.as_deref(), Some("1:15:03"));
+        assert_eq!(
+            verify.args.as_deref(),
+            Some("verify -p //engine/... //engine/depot/...")
+        );
+
+        // Optional fields stay optional when the server omits them.
+        let sync = monitor_from_record(&records[2]).expect("running sync");
+        assert_eq!(sync.id, 22107);
+        assert_eq!(sync.prog, "p4");
+        assert_eq!(sync.args, None);
+    }
+
+    #[test]
+    fn monitor_from_record_maps_missing_optional_fields_and_skips_records_without_id() {
+        // A minimal record keeps `time` and `args` optional.
+        let record = HashMap::from([
+            ("id".to_string(), "22651".to_string()),
+            ("status".to_string(), "R".to_string()),
+        ]);
+        let process = monitor_from_record(&record).expect("minimal monitor");
+        assert_eq!(process.id, 22651);
+        assert_eq!(process.status, "R");
+        assert_eq!(process.time, None);
+        assert_eq!(process.args, None);
+        assert_eq!(process.user, "");
+        assert_eq!(process.prog, "");
+
+        // Records without a numeric `id` are skipped.
+        let orphanless = HashMap::from([("user".to_string(), "alice".to_string())]);
+        assert!(monitor_from_record(&orphanless).is_none());
+
+        let mut bad_id = HashMap::from([("id".to_string(), "not-a-number".to_string())]);
+        bad_id.insert("status".to_string(), "R".to_string());
+        assert!(monitor_from_record(&bad_id).is_none());
+    }
+
+    /// Realistic `p4 -ztag users` fixture: one fully populated regular user
+    /// and one service account omitting the optional `email`/`FullName`
+    /// fields, shaped like verbatim server output.
+    const USERS_FIXTURE: &str = "\
+... User alice
+... email alice@example.com
+... FullName Alice Anderson
+... Update 1740000000
+... Access 1740086400
+... AccessCount 4521
+... Type regular
+... AuthMethod perforce
+
+... User build-service
+... Update 1736480000
+... Access 1740000000
+... AccessCount 12
+... Type service
+... AuthMethod none
+";
+
+    #[test]
+    fn parses_ztag_user_records() {
+        let records = parse_ztag(USERS_FIXTURE);
+        assert_eq!(records.len(), 2);
+
+        let alice = user_from_record(&records[0]).expect("alice");
+        assert_eq!(alice.user, "alice");
+        assert_eq!(alice.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(alice.full_name.as_deref(), Some("Alice Anderson"));
+        assert_eq!(alice.update, Some(1_740_000_000));
+        assert_eq!(alice.access, Some(1_740_086_400));
+        assert_eq!(alice.access_count, Some(4_521));
+        assert_eq!(alice.user_type.as_deref(), Some("regular"));
+        assert_eq!(alice.auth_method.as_deref(), Some("perforce"));
+
+        // Optional fields real servers omit for service accounts stay `None`
+        // instead of failing the record.
+        let service = user_from_record(&records[1]).expect("build-service");
+        assert_eq!(service.user, "build-service");
+        assert_eq!(service.email, None);
+        assert_eq!(service.full_name, None);
+        assert_eq!(service.access_count, Some(12));
+        assert_eq!(service.user_type.as_deref(), Some("service"));
+        assert_eq!(service.auth_method.as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn user_from_record_skips_records_without_a_user_name() {
+        let record = HashMap::from([("Update".to_string(), "1740000000".to_string())]);
+        assert!(user_from_record(&record).is_none());
+    }
+
+    /// Realistic `p4 -ztag clients` fixture shaped like verbatim server
+    /// output: one fully populated stream-fed workspace (including the
+    /// optional `Type`, `StreamAtChange`, `Backup`, and client-bound
+    /// `ServerID` fields and a multiline `Description` continuation) and one
+    /// CI/service workspace omitting every optional field.
+    const CLIENTS_FIXTURE: &str = "\
+... client alice_game_ws
+... Owner alice
+... Host alice-workstation
+... Description Alice's main game workspace.
+\tUsed for daily terrain work.
+... Root /home/alice/game
+... Options noallwrite noclobber nocompress unlocked nomodtime normdir
+... SubmitOptions submitunchanged
+... LineEnd local
+... Type writeable
+... Update 1740000000
+... Access 1740086400
+... StreamAtChange 48100
+... Stream //game/main
+... Backup enable
+... ServerID commit-a
+
+... client ci_build_ws
+... Owner build-service
+... Description CI build workspace
+... Options nocompress unlocked
+... SubmitOptions submitunchanged+flush
+... LineEnd local
+... Update 1736480000
+... Access 1740000000
+";
+
+    #[test]
+    fn parses_ztag_client_workspace_records() {
+        let records = parse_ztag(CLIENTS_FIXTURE);
+        assert_eq!(records.len(), 2);
+
+        let alice = client_workspace_from_record(&records[0]).expect("alice_game_ws");
+        assert_eq!(alice.client, "alice_game_ws");
+        assert_eq!(alice.owner, "alice");
+        assert_eq!(alice.host.as_deref(), Some("alice-workstation"));
+        assert_eq!(alice.root.as_deref(), Some("/home/alice/game"));
+        assert_eq!(alice.stream.as_deref(), Some("//game/main"));
+        assert_eq!(
+            alice.description,
+            "Alice's main game workspace.\nUsed for daily terrain work."
+        );
+        assert_eq!(
+            alice.options.as_deref(),
+            Some("noallwrite noclobber nocompress unlocked nomodtime normdir")
+        );
+        assert_eq!(alice.submit_options.as_deref(), Some("submitunchanged"));
+        assert_eq!(alice.line_end.as_deref(), Some("local"));
+        assert_eq!(alice.client_type.as_deref(), Some("writeable"));
+        assert_eq!(alice.stream_at_change, Some(48_100));
+        assert_eq!(alice.backup.as_deref(), Some("enable"));
+        assert_eq!(alice.client_server_id.as_deref(), Some("commit-a"));
+        assert_eq!(alice.update, Some(1_740_000_000));
+        assert_eq!(alice.access, Some(1_740_086_400));
+
+        // Optional fields real servers omit for CI/service workspaces stay
+        // `None` instead of failing the record.
+        let ci = client_workspace_from_record(&records[1]).expect("ci_build_ws");
+        assert_eq!(ci.client, "ci_build_ws");
+        assert_eq!(ci.owner, "build-service");
+        assert_eq!(ci.host, None);
+        assert_eq!(ci.root, None);
+        assert_eq!(ci.stream, None);
+        assert_eq!(ci.description, "CI build workspace");
+        assert_eq!(ci.options.as_deref(), Some("nocompress unlocked"));
+        assert_eq!(ci.submit_options.as_deref(), Some("submitunchanged+flush"));
+        assert_eq!(ci.line_end.as_deref(), Some("local"));
+        assert_eq!(ci.client_type, None);
+        assert_eq!(ci.stream_at_change, None);
+        assert_eq!(ci.backup, None);
+        assert_eq!(ci.client_server_id, None);
+        assert_eq!(ci.update, Some(1_736_480_000));
+        assert_eq!(ci.access, Some(1_740_000_000));
+    }
+
+    #[test]
+    fn client_workspace_from_record_skips_records_without_a_client_name() {
+        let record = HashMap::from([("Owner".to_string(), "alice".to_string())]);
+        assert!(client_workspace_from_record(&record).is_none());
+    }
+
+    #[test]
+    fn classifies_permission_denials_as_permission_errors() {
+        use crate::p4::P4Error;
+
+        assert!(is_permission_error(&P4Error::CommandFailed(
+            "Client not authorized to run this command.".to_string()
+        )));
+        assert!(is_permission_error(&P4Error::CommandFailed(
+            "User 'ci' does not have permission to run 'clients'.".to_string()
+        )));
+        // Connectivity / authentication / configuration failures are NOT
+        // permission errors and must propagate.
+        assert!(!is_permission_error(&P4Error::CommandFailed(
+            "Connect to server failed; check P4PORT configuration.".to_string()
+        )));
+        assert!(!is_permission_error(&P4Error::CommandFailed(
+            "p4: Command not found.".to_string()
+        )));
+    }
+
+    /// Realistic `p4 -ztag groups` fixture: one fully populated group and one
+    /// group omitting the optional `maxMemory`/`user` tags some server
+    /// versions/configurations do not report, shaped like verbatim server
+    /// output.
+    const GROUPS_FIXTURE: &str = "\
+... group gamedevs
+... maxResults 50000
+... maxScanRows 1000
+... maxLockTime 120
+... maxOpenFiles 100
+... timeout 300
+... passwordTimeout 0
+... isSubGroup false
+... isOwner true
+... isUser false
+... maxMemory 0
+... user gamedevs-owner
+
+... group ci-builders
+... maxResults 50000
+... maxScanRows 1000
+... maxLockTime 120
+... maxOpenFiles 100
+... timeout 300
+... passwordTimeout 0
+... isSubGroup false
+... isOwner false
+... isUser false
+";
+
+    #[test]
+    fn parses_ztag_group_records() {
+        let records = parse_ztag(GROUPS_FIXTURE);
+        assert_eq!(records.len(), 2);
+
+        let gamedevs = group_from_record(&records[0]).expect("gamedevs");
+        assert_eq!(gamedevs.group, "gamedevs");
+        assert_eq!(gamedevs.max_results, Some(50_000));
+        assert_eq!(gamedevs.max_scan_rows, Some(1_000));
+        assert_eq!(gamedevs.max_lock_time, Some(120));
+        assert_eq!(gamedevs.max_open_files, Some(100));
+        assert_eq!(gamedevs.timeout, Some(300));
+        assert_eq!(gamedevs.password_timeout, Some(0));
+        assert_eq!(gamedevs.is_sub_group, Some(false));
+        assert_eq!(gamedevs.is_owner, Some(true));
+        assert_eq!(gamedevs.is_user, Some(false));
+        assert_eq!(gamedevs.max_memory, Some(0));
+        assert_eq!(gamedevs.user.as_deref(), Some("gamedevs-owner"));
+
+        // Optional tags some servers omit for other groups stay `None`
+        // instead of failing the record.
+        let builders = group_from_record(&records[1]).expect("ci-builders");
+        assert_eq!(builders.group, "ci-builders");
+        assert_eq!(builders.max_results, Some(50_000));
+        assert_eq!(builders.is_owner, Some(false));
+        assert_eq!(builders.max_memory, None);
+        assert_eq!(builders.user, None);
+    }
+
+    #[test]
+    fn group_from_record_skips_records_without_a_group_name() {
+        let record = HashMap::from([("maxResults".to_string(), "50000".to_string())]);
+        assert!(group_from_record(&record).is_none());
     }
 
     /// Realistic `p4 -ztag servers` fixture: one commit server, one edge, one
@@ -2797,6 +4600,55 @@ esac"#
 '     '... change 48200' '... time 1739500000' '... user franz' '... status submitted'     '... desc EU tools'     '... change 48000' '... time 1739000000' '... user lara' '... status pending'     '... desc EU spec' ;;
   esac
   ;;
+*users*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... User alice' '... email alice@example.com' '... FullName Alice Anderson' \
+    '... Update 1740000000' '... Access 1740086400' '... AccessCount 4521' \
+    '... Type regular' '... AuthMethod perforce' \
+    '... User build-service' '... Update 1736480000' '... Access 1740000000' \
+    '... AccessCount 12' '... Type service' '... AuthMethod none' ;;
+  *) printf '%s\n' \
+    '... User franz' '... email franz@example.com' '... FullName Franz Huber' \
+    '... Update 1739500000' '... Access 1740000000' '... AccessCount 812' \
+    '... Type regular' '... AuthMethod ldap' ;;
+  esac
+  ;;
+*clients*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... client alice_game_ws' '... Owner alice' '... Host alice-workstation' \
+    '... Description Alice game workspace' '... Root /home/alice/game' \
+    '... Options noallwrite noclobber nocompress unlocked nomodtime normdir' \
+    '... SubmitOptions submitunchanged' '... LineEnd local' '... Type writeable' \
+    '... Update 1740000000' '... Access 1740086400' '... StreamAtChange 48100' \
+    '... Stream //game/main' '... Backup enable' '... ServerID commit-a' \
+    '... client ci_build_ws' '... Owner build-service' '... Description CI build workspace' \
+    '... Options nocompress unlocked' '... SubmitOptions submitunchanged+flush' '... LineEnd local' \
+    '... Update 1736480000' '... Access 1740000000' ;;
+  *) printf '%s\n' \
+    '... client franz_tools_ws' '... Owner franz' '... Host franz-mbp' \
+    '... Description Franz tools workspace' '... Root /Users/franz/tools' \
+    '... Options noallwrite noclobber nocompress unlocked nomodtime normdir' \
+    '... SubmitOptions submitunchanged' '... LineEnd local' '... Type writeable' \
+    '... Update 1739500000' '... Access 1740000000' \
+    '... Stream //tools/main' '... ServerID commit-b' ;;
+  esac
+  ;;
+*groups*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... group gamedevs' '... maxResults 50000' '... maxScanRows 1000' \
+    '... maxLockTime 120' '... maxOpenFiles 100' '... timeout 300' \
+    '... passwordTimeout 0' '... isSubGroup false' '... isOwner true' \
+    '... isUser false' '... maxMemory 0' ;;
+  *) printf '%s\n' \
+    '... group tools-team' '... maxResults 50000' '... maxScanRows 1000' \
+    '... maxLockTime 120' '... maxOpenFiles 100' '... timeout 300' \
+    '... passwordTimeout 0' '... isSubGroup false' '... isOwner false' \
+    '... isUser false' '... user franz' ;;
+  esac
+  ;;
 esac"#,
             )
         }
@@ -2896,6 +4748,390 @@ esac"#,
                 .await
                 .expect("unknown commit server")
                 .is_empty());
+        }
+
+        /// `list_users` shells out to `p4 -ztag users` on every configured
+        /// commit server, tagging each user with the `ServerID` of the
+        /// connection it came from, preserving the full field set, and
+        /// honoring `commitServer` filters.
+        #[tokio::test]
+        async fn list_users_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_p4("multi-commit-users"));
+
+            let users = client.list_users(None).await.expect("users");
+            let users: Vec<(&str, &str)> = users
+                .iter()
+                .map(|user| (user.user.as_str(), user.commit_server.as_str()))
+                .collect();
+            // Results are re-ordered by configured port index, so commit-a's
+            // users always precede commit-b's regardless of completion order.
+            assert_eq!(
+                users,
+                vec![
+                    ("alice", "commit-a"),
+                    ("build-service", "commit-a"),
+                    ("franz", "commit-b"),
+                ]
+            );
+
+            // The complete `p4 -ztag users` field set survives parsing.
+            let alice = client
+                .list_users(None)
+                .await
+                .expect("users")
+                .into_iter()
+                .find(|user| user.user == "alice")
+                .expect("alice");
+            assert_eq!(alice.email.as_deref(), Some("alice@example.com"));
+            assert_eq!(alice.full_name.as_deref(), Some("Alice Anderson"));
+            assert_eq!(alice.update, Some(1_740_000_000));
+            assert_eq!(alice.access, Some(1_740_086_400));
+            assert_eq!(alice.access_count, Some(4_521));
+            assert_eq!(alice.user_type.as_deref(), Some("regular"));
+            assert_eq!(alice.auth_method.as_deref(), Some("perforce"));
+            // Composite commit-server identity is stamped per connection.
+            assert_eq!(alice.commit_group, "commit-a");
+            assert_eq!(alice.server_id, "commit-a");
+
+            // Optional fields service accounts omit stay `None`.
+            let service = client
+                .list_users(None)
+                .await
+                .expect("users")
+                .into_iter()
+                .find(|user| user.user == "build-service")
+                .expect("build-service");
+            assert_eq!(service.email, None);
+            assert_eq!(service.full_name, None);
+            assert_eq!(service.user_type.as_deref(), Some("service"));
+            assert_eq!(service.auth_method.as_deref(), Some("none"));
+
+            // `commitServer` filters narrow the fan-out; an empty filter list
+            // and unknown identifiers match nothing.
+            let filtered = client
+                .list_users(Some(&filters("commit-b")))
+                .await
+                .expect("filtered users");
+            let names: Vec<&str> = filtered.iter().map(|user| user.user.as_str()).collect();
+            assert_eq!(names, vec!["franz"]);
+            assert!(client.list_users(Some(&[])).await.unwrap().is_empty());
+            assert!(client
+                .list_users(Some(&filters("commit-zzz")))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        /// A commit server that denies `p4 users` (protected installation,
+        /// non-admin connection) must not fail the whole request: the other
+        /// commit servers' users are still returned.
+        #[tokio::test]
+        async fn list_users_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "users-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*users*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... User alice' '... email alice@example.com' ;;
+  *) echo 'User not authorized to run this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let users = client.list_users(None).await.expect("users");
+            let users: Vec<&str> = users.iter().map(|user| user.user.as_str()).collect();
+            assert_eq!(users, vec!["alice"]);
+        }
+
+        /// `list_clients` shells out to `p4 -ztag clients` on every configured
+        /// commit server, tagging each workspace with the `ServerID` of the
+        /// connection it came from, preserving the full field set, and
+        /// honoring `commitServer` filters.
+        #[tokio::test]
+        async fn list_clients_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_p4("multi-commit-clients"));
+
+            let clients = client.list_clients(None).await.expect("clients");
+            let clients: Vec<(&str, &str)> = clients
+                .iter()
+                .map(|workspace| (workspace.client.as_str(), workspace.commit_server.as_str()))
+                .collect();
+            // Results are re-ordered by configured port index, so commit-a's
+            // workspaces always precede commit-b's regardless of completion
+            // order.
+            assert_eq!(
+                clients,
+                vec![
+                    ("alice_game_ws", "commit-a"),
+                    ("ci_build_ws", "commit-a"),
+                    ("franz_tools_ws", "commit-b"),
+                ]
+            );
+
+            // The complete `p4 -ztag clients` field set survives parsing.
+            let alice = client
+                .list_clients(None)
+                .await
+                .expect("clients")
+                .into_iter()
+                .find(|workspace| workspace.client == "alice_game_ws")
+                .expect("alice_game_ws");
+            assert_eq!(alice.owner, "alice");
+            assert_eq!(alice.host.as_deref(), Some("alice-workstation"));
+            assert_eq!(alice.root.as_deref(), Some("/home/alice/game"));
+            assert_eq!(alice.stream.as_deref(), Some("//game/main"));
+            assert_eq!(alice.description, "Alice game workspace");
+            assert_eq!(
+                alice.options.as_deref(),
+                Some("noallwrite noclobber nocompress unlocked nomodtime normdir")
+            );
+            assert_eq!(alice.submit_options.as_deref(), Some("submitunchanged"));
+            assert_eq!(alice.line_end.as_deref(), Some("local"));
+            assert_eq!(alice.client_type.as_deref(), Some("writeable"));
+            assert_eq!(alice.stream_at_change, Some(48_100));
+            assert_eq!(alice.backup.as_deref(), Some("enable"));
+            // The client-bound `ServerID` is distinct from the reporting
+            // commit server attribution stamped below.
+            assert_eq!(alice.client_server_id.as_deref(), Some("commit-a"));
+            assert_eq!(alice.update, Some(1_740_000_000));
+            assert_eq!(alice.access, Some(1_740_086_400));
+            // Composite commit-server identity is stamped per connection.
+            assert_eq!(alice.commit_group, "commit-a");
+            assert_eq!(alice.server_id, "commit-a");
+
+            // Optional fields CI/service workspaces omit stay `None`.
+            let ci = client
+                .list_clients(None)
+                .await
+                .expect("clients")
+                .into_iter()
+                .find(|workspace| workspace.client == "ci_build_ws")
+                .expect("ci_build_ws");
+            assert_eq!(ci.host, None);
+            assert_eq!(ci.root, None);
+            assert_eq!(ci.stream, None);
+            assert_eq!(ci.description, "CI build workspace");
+            assert_eq!(ci.options.as_deref(), Some("nocompress unlocked"));
+            assert_eq!(ci.submit_options.as_deref(), Some("submitunchanged+flush"));
+            assert_eq!(ci.line_end.as_deref(), Some("local"));
+            assert_eq!(ci.client_type, None);
+            assert_eq!(ci.stream_at_change, None);
+            assert_eq!(ci.backup, None);
+            assert_eq!(ci.client_server_id, None);
+
+            // `commitServer` filters narrow the fan-out; an empty filter list
+            // and unknown identifiers match nothing.
+            let filtered = client
+                .list_clients(Some(&filters("commit-b")))
+                .await
+                .expect("filtered clients");
+            let names: Vec<&str> = filtered
+                .iter()
+                .map(|workspace| workspace.client.as_str())
+                .collect();
+            assert_eq!(names, vec!["franz_tools_ws"]);
+            assert!(client.list_clients(Some(&[])).await.unwrap().is_empty());
+            assert!(client
+                .list_clients(Some(&filters("commit-zzz")))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        /// `list_groups` shells out to `p4 -ztag groups` on every configured
+        /// commit server, tagging each group with the `ServerID` of the
+        /// connection it came from, preserving the full field set, and
+        /// honoring `commitServer` filters.
+        #[tokio::test]
+        async fn list_groups_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_p4("multi-commit-groups"));
+
+            let groups = client.list_groups(None).await.expect("groups");
+            let attributed: Vec<(&str, &str)> = groups
+                .iter()
+                .map(|group| (group.group.as_str(), group.commit_server.as_str()))
+                .collect();
+            // Results are re-ordered by configured port index, so commit-a's
+            // groups always precede commit-b's regardless of completion order.
+            assert_eq!(
+                attributed,
+                vec![("gamedevs", "commit-a"), ("tools-team", "commit-b")]
+            );
+
+            // The complete `p4 -ztag groups` field set survives parsing.
+            let gamedevs = &groups[0];
+            assert_eq!(gamedevs.max_results, Some(50_000));
+            assert_eq!(gamedevs.max_scan_rows, Some(1_000));
+            assert_eq!(gamedevs.max_lock_time, Some(120));
+            assert_eq!(gamedevs.max_open_files, Some(100));
+            assert_eq!(gamedevs.timeout, Some(300));
+            assert_eq!(gamedevs.password_timeout, Some(0));
+            assert_eq!(gamedevs.is_sub_group, Some(false));
+            assert_eq!(gamedevs.is_owner, Some(true));
+            assert_eq!(gamedevs.is_user, Some(false));
+            assert_eq!(gamedevs.max_memory, Some(0));
+            assert_eq!(gamedevs.user, None);
+            // Composite commit-server identity is stamped per connection.
+            assert_eq!(gamedevs.commit_group, "commit-a");
+            assert_eq!(gamedevs.server_id, "commit-a");
+
+            // `commitServer` filters narrow the fan-out; an empty filter list
+            // and unknown identifiers match nothing.
+            let filtered = client
+                .list_groups(Some(&filters("commit-b")))
+                .await
+                .expect("filtered groups");
+            let names: Vec<&str> = filtered.iter().map(|group| group.group.as_str()).collect();
+            assert_eq!(names, vec!["tools-team"]);
+            // Optional tags only some servers report parse when present.
+            assert_eq!(filtered[0].user.as_deref(), Some("franz"));
+            assert_eq!(filtered[0].max_memory, None);
+            assert!(client.list_groups(Some(&[])).await.unwrap().is_empty());
+            assert!(client
+                .list_groups(Some(&filters("commit-zzz")))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        /// A commit server that denies `p4 clients` with a permission error
+        /// (protected installation, `super`/`admin`-only restriction) must
+        /// not fail the whole request while other servers succeed: the other
+        /// commit servers' workspaces are still returned.
+        #[tokio::test]
+        async fn list_clients_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "clients-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*clients*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... client alice_game_ws' '... Owner alice' ;;
+  *) echo 'Client not authorized to run this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let clients = client.list_clients(None).await.expect("clients");
+            let names: Vec<&str> = clients
+                .iter()
+                .map(|workspace| workspace.client.as_str())
+                .collect();
+            assert_eq!(names, vec!["alice_game_ws"]);
+        }
+
+        /// A fleet-wide permission denial (every selected commit server
+        /// refuses `p4 clients`) must fail the request instead of reporting a
+        /// misleading empty workspace list.
+        #[tokio::test]
+        async fn list_clients_fails_when_every_server_denies_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "clients-all-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  printf '%s\n' '... serverID commit-a'
+  ;;
+*clients*)
+  echo 'Client not authorized to run this command.' >&2
+  exit 1
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let err = client.list_clients(None).await.expect_err("all-denied");
+            assert!(
+                err.to_string()
+                    .contains("denied by every selected commit server"),
+                "unexpected error: {err}"
+            );
+        }
+
+        /// A non-permission failure (unreachable `p4d`, connection refused)
+        /// must propagate to the caller instead of being silently masked as
+        /// an empty result and cached.
+        #[tokio::test]
+        async fn list_clients_propagates_non_permission_failures() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "clients-unreachable",
+                r#"case "$*" in
+*"-ztag info"*)
+  printf '%s\n' '... serverID commit-a'
+  ;;
+*clients*)
+  echo 'Connect to server failed; check P4PORT configuration.' >&2
+  exit 1
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let err = client
+                .list_clients(None)
+                .await
+                .expect_err("unreachable servers");
+            assert!(
+                err.to_string().contains("Connect to server failed"),
+                "unexpected error: {err}"
+            );
+            assert!(
+                err.to_string().contains("commit-a") || err.to_string().contains("commit-b"),
+                "error should name the failing commit server: {err}"
+            );
+        }
+
+        /// A commit server that denies `p4 groups` (protected installation,
+        /// non-super/admin connection) must not fail the whole request: the
+        /// other commit servers' groups are still returned.
+        #[tokio::test]
+        async fn list_groups_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "groups-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*groups*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... group gamedevs' '... maxResults 50000' '... isSubGroup false' \
+    '... isOwner true' '... isUser false' ;;
+  *) echo 'User not authorized to run this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let groups = client.list_groups(None).await.expect("groups");
+            let names: Vec<&str> = groups.iter().map(|group| group.group.as_str()).collect();
+            assert_eq!(names, vec!["gamedevs"]);
         }
 
         /// Changelists from independent commit servers are merged newest-first
@@ -3323,5 +5559,415 @@ esac"#,
             assert_eq!(triggers.len(), 1);
             assert_eq!(triggers[0].commit_server, "commit-a");
         }
+
+        /// `p4` stub modelling a two-commit-server deployment whose licenses
+        /// are readable on both ports: every connection reports its own
+        /// `ServerID` through `p4 -ztag info`, its own `p4 -ztag license -o`
+        /// license spec detail, and its own `p4 -ztag license -u` server
+        /// usage/limit detail, in the real p4d field spellings.
+        const MULTI_COMMIT_LICENSE_BODY: &str = r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*"-ztag license -o"*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... License osdc' '... License-Expires 2027-06-30' '... Support-Expires 2027-06-30' \
+    '... Customer Acme Game Studios' '... Application p4d' '... IPaddress any' \
+    '... Platform linux-x64 2023/2' '... Users 100' '... Clients 200' '... Files 500000' ;;
+  *) printf '%s\n' \
+    '... License osdc' '... License-Expires 2027/03/31' '... Customer Acme EU GmbH' \
+    '... Application p4d' '... IPaddress any' '... Platform linux-x64 2023/2' \
+    '... Users 50' '... Clients 100' '... Files 250000' ;;
+  esac
+  ;;
+*"-ztag license -u"*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... isLicensed true' '... userCount 4' '... userLimit 100' \
+    '... clientCount 12' '... clientLimit 200' '... fileCount 35000' '... fileLimit 500000' \
+    '... repoCount 2' '... repoLimit 10' '... licenseExpires 2027-06-30' ;;
+  *) printf '%s\n' \
+    '... isLicensed true' '... userCount 3' '... userLimit 50' \
+    '... clientCount 5' '... clientLimit 100' '... fileCount 9000' '... fileLimit 250000' \
+    '... repoCount 1' '... repoLimit 5' '... licenseExpires 2027/03/31' ;;
+  esac
+  ;;
+esac"#;
+
+        /// Licenses fan out across every configured commit server: one merged
+        /// spec+usage entry per server, servers keep configuration order,
+        /// every entry carries the composite `(commitGroup, serverId)`
+        /// identity, and only the strictly read-only `license -o` /
+        /// `license -u` commands are invoked.
+        #[tokio::test]
+        async fn list_licenses_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let args_file = std::env::temp_dir().join("p4hub-fake-p4-license-args.txt");
+            let _ = std::fs::remove_file(&args_file);
+            let args_path = args_file.to_string_lossy();
+            // Quoted so temp paths with spaces cannot break the shell command.
+            let binary = write_fake_p4(
+                "license-args",
+                &format!("printf '%s\\n' \"$*\" >> '{args_path}'\n{MULTI_COMMIT_LICENSE_BODY}"),
+            );
+            let client = multi_commit_client(binary);
+
+            let licenses = client.list_licenses(None).await.expect("licenses");
+            let entries: Vec<(&str, Option<&str>, Option<i64>)> = licenses
+                .iter()
+                .map(|license| {
+                    (
+                        license.commit_server.as_str(),
+                        license.license.as_deref(),
+                        license.user_limit,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                entries,
+                vec![
+                    ("commit-a", Some("osdc"), Some(100)),
+                    ("commit-b", Some("osdc"), Some(50)),
+                ]
+            );
+            for license in &licenses {
+                assert_eq!(license.commit_group, license.commit_server);
+                assert_eq!(license.server_id, license.commit_server);
+                // The merged entry combines both probes: spec fields from
+                // `license -o` and usage fields from `license -u`.
+                assert_eq!(license.is_licensed, Some(true));
+                assert!(license.customer.is_some());
+                assert!(license.file_limit.is_some());
+            }
+
+            // Only the read-only license probes were issued; the arg log also
+            // contains the `info` attribution probes.
+            let args = std::fs::read_to_string(&args_file).expect("read captured args");
+            assert!(args.contains("-ztag license -o"), "{args}");
+            assert!(args.contains("-ztag license -u"), "{args}");
+            // Strictly read-only: no mutating or interactive license flags.
+            for flag in ["-i ", "-f ", "--update", "commit"] {
+                assert!(
+                    !args
+                        .lines()
+                        .any(|line| line.contains("license") && line.contains(flag)),
+                    "license invocation carries a non-read-only flag {flag:?}: {args}"
+                );
+            }
+
+            let _ = std::fs::remove_file(&args_file);
+        }
+
+        /// A commit server whose user lacks `super`/`admin` permission for
+        /// `p4 license` (both probes denied) contributes no entry instead of
+        /// failing the whole fan-out, while an **unlicensed** server whose
+        /// `license -o` probe fails still reports its `license -u` usage.
+        #[tokio::test]
+        async fn list_licenses_skips_servers_denied_license_access() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "license-denied-one-server",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*"-ztag license -o"*)
+  case "$*" in
+  *p4a*) echo 'User not authorized to run "p4 license".' >&2; exit 1 ;;
+  *) echo 'Server is not licensed.' >&2; exit 1 ;;
+  esac
+  ;;
+*"-ztag license -u"*)
+  case "$*" in
+  *p4a*) echo 'User not authorized to run "p4 license".' >&2; exit 1 ;;
+  *) printf '%s\n' \
+    '... isLicensed false' '... userCount 3' '... userLimit 5' '... clientLimit 20' ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let licenses = client.list_licenses(None).await.expect("licenses");
+            let entries: Vec<(&str, Option<bool>, Option<i64>)> = licenses
+                .iter()
+                .map(|license| {
+                    (
+                        license.commit_server.as_str(),
+                        license.is_licensed,
+                        license.user_limit,
+                    )
+                })
+                .collect();
+            // commit-a was denied on both probes and dropped, while unlicensed
+            // commit-b still reports its `license -u` usage without spec
+            // fields.
+            assert_eq!(entries, vec![("commit-b", Some(false), Some(5))]);
+            let unlicensed = &licenses[0];
+            assert_eq!(unlicensed.license, None);
+            assert_eq!(unlicensed.license_expires, None);
+            assert!(unlicensed.capabilities.is_empty());
+
+            // `commitServer` filters narrow the license fan-out as well.
+            let filtered = client
+                .list_licenses(Some(&filters("commit-a")))
+                .await
+                .expect("filtered licenses");
+            assert!(filtered.is_empty());
+        }
+
+        /// `list_monitor` shells out to the strictly read-only
+        /// `p4 -ztag monitor show -a -l` on every configured commit server,
+        /// fans the queries out concurrently, attributes each process to its
+        /// commit server, and merges the merged list newest-first. PIDs are
+        /// independent per server, so overlapping PIDs survive the merge.
+        #[tokio::test]
+        async fn list_monitor_fans_out_read_only_and_merges_newest_first() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let args_file = std::env::temp_dir().join("p4hub-fake-p4-monitor-args.txt");
+            let _ = std::fs::remove_file(&args_file);
+            // Quoted so temp paths with spaces cannot break the shell command.
+            let args_path = args_file.to_string_lossy();
+            let binary = write_fake_p4(
+                "monitor-fan-out",
+                &format!(
+                    r#"printf '%s\n' "$*" >> '{args_path}'
+case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*monitor*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... id 22652' \
+    '... status R' \
+    '... user alice' \
+    '... time 0:02:41' \
+    '... prog p4' \
+    '... args submit -c 48233' \
+    '' \
+    '... id 240' \
+    '... status R' \
+    '... user bob' \
+    '... time 0:00:12' \
+    '... prog p4' \
+    '... args sync //engine/...' ;;
+  *) printf '%s\n' \
+    '... id 1100' \
+    '... status I' \
+    '... user franz' \
+    '... time 0:15:30' \
+    '... prog p4' \
+    '... args verify -p //tools/...' ;;
+  esac ;;
+esac"#
+                ),
+            );
+            let client = multi_commit_client(binary);
+
+            let monitors = client.list_monitor(None).await.expect("monitors");
+            let attributed: Vec<(u64, &str)> = monitors
+                .iter()
+                .map(|monitor| (monitor.id, monitor.commit_server.as_str()))
+                .collect();
+            // Merged newest-first: 22652 (commit-a) > 1100 (commit-b) >
+            // 240 (commit-a). PIDs are independent per server, so every
+            // entry survives the merge.
+            assert_eq!(
+                attributed,
+                vec![(22652, "commit-a"), (1100, "commit-b"), (240, "commit-a")]
+            );
+            for monitor in &monitors {
+                assert_eq!(monitor.commit_group, monitor.commit_server);
+                assert_eq!(monitor.server_id, monitor.commit_server);
+            }
+            assert_eq!(monitors[0].user, "alice");
+            assert_eq!(monitors[0].status, "R");
+            assert_eq!(monitors[0].args.as_deref(), Some("submit -c 48233"));
+
+            // The query is strictly read-only and identical on every server.
+            let args = std::fs::read_to_string(&args_file).expect("read captured args");
+            let monitor_calls: Vec<&str> = args
+                .lines()
+                .filter(|line| line.contains("monitor"))
+                .collect();
+            assert_eq!(monitor_calls.len(), 2, "captured args: {args}");
+            for call in &monitor_calls {
+                assert!(
+                    call.ends_with("-ztag monitor show -a -l"),
+                    "monitor call must be read-only: {call}"
+                );
+            }
+
+            // `commitServer` filters narrow the fan-out like every other list.
+            let filtered = client
+                .list_monitor(Some(&filters(" commit-b ")))
+                .await
+                .expect("filtered monitors");
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].commit_server, "commit-b");
+
+            let _ = std::fs::remove_file(&args_file);
+        }
+
+        /// A commit server that refuses `p4 monitor show` (insufficient
+        /// `super`/`admin` permissions) is skipped with a warning so the other
+        /// commit servers' results survive; only when every server refuses
+        /// does the failure propagate.
+        #[tokio::test]
+        async fn list_monitor_tolerates_permission_denied_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "monitor-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*monitor*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... id 22652' \
+    '... status R' \
+    '... user alice' \
+    '... time 0:02:41' \
+    '... prog p4' \
+    '... args submit -c 48233' ;;
+  *)
+    echo 'User not authorized to run "p4 monitor".' >&2
+    exit 1 ;;
+  esac ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            // The refused commit server is skipped; commit-a's process still
+            // comes back cleanly.
+            let monitors = client.list_monitor(None).await.expect("monitors");
+            assert_eq!(monitors.len(), 1);
+            assert_eq!(monitors[0].commit_server, "commit-a");
+            assert_eq!(monitors[0].id, 22652);
+
+            // A filter selecting only the refusing server has nothing to
+            // return: the single failure propagates instead of an empty 200.
+            assert!(matches!(
+                client.list_monitor(Some(&filters("commit-b"))).await,
+                Err(P4Error::CommandFailed(_))
+            ));
+
+            // A healthy commit server that legitimately reports zero
+            // processes must return `Ok([])`, never the other server's
+            // permission error (regression: `monitors.is_empty()` used to
+            // propagate the failure of a healthy-but-empty result).
+            let empty_ok = write_fake_p4(
+                "monitor-empty-ok",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*monitor*)
+  case "$*" in
+  *p4a*) : ;;
+  *)
+    echo 'User not authorized to run "p4 monitor".' >&2
+    exit 1 ;;
+  esac ;;
+esac"#,
+            );
+            let client = multi_commit_client(empty_ok);
+            let monitors = client.list_monitor(None).await.expect("healthy empty");
+            assert!(monitors.is_empty());
+
+            // When every commit server refuses, the first failure propagates.
+            let binary = write_fake_p4(
+                "monitor-denied-all",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*monitor*)
+  echo 'User not authorized to run "p4 monitor".' >&2
+  exit 1 ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+            assert!(matches!(
+                client.list_monitor(None).await,
+                Err(P4Error::CommandFailed(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn parses_ztag_protect_record_and_entries() {
+        let sample = "\
+... Update 2025/02/19 14:22:10
+... Description Primary protections table
+... SubProtections 0
+... Protections0 write user * * //...
+... Protections1 super user p4admin 10.0.0.0/8 //...
+... Protections2 read group devs * \"//depot/my folder/...\"
+... Protections10 =open user bob * -//depot/secret/...
+";
+        let records = parse_ztag(sample);
+        assert_eq!(records.len(), 1);
+        let table = protect_table_from_record(&records[0]);
+        assert_eq!(table.update.as_deref(), Some("2025/02/19 14:22:10"));
+        assert_eq!(
+            table.description.as_deref(),
+            Some("Primary protections table")
+        );
+        assert_eq!(table.sub_protections.as_deref(), Some("0"));
+        assert_eq!(table.protections.len(), 4);
+        assert_eq!(table.protections[0].index, 0);
+        assert_eq!(table.protections[0].access, "write");
+        assert_eq!(table.protections[0].kind, "user");
+        assert_eq!(table.protections[0].name, "*");
+        assert_eq!(table.protections[0].host, "*");
+        assert_eq!(table.protections[0].path, "//...");
+        assert_eq!(table.protections[2].path, "\"//depot/my folder/...\"");
+        // Numeric sort places index 10 after index 2.
+        assert_eq!(table.protections[3].index, 10);
+        assert_eq!(table.protections[3].access, "=open");
+        assert_eq!(table.protections[3].path, "-//depot/secret/...");
+        assert!(table.error.is_none());
+
+        let parsed = parse_protect_entry(5, "list group qa * -//private/...");
+        assert_eq!(parsed.index, 5);
+        assert_eq!(parsed.access, "list");
+        assert_eq!(parsed.kind, "group");
+        assert_eq!(parsed.name, "qa");
+        assert_eq!(parsed.host, "*");
+        assert_eq!(parsed.path, "-//private/...");
+        assert_eq!(parsed.raw, "list group qa * -//private/...");
+    }
+
+    #[test]
+    fn parses_ztag_protect_record_with_missing_optional_fields() {
+        let sample = "\
+... Protections0 write user * * //...
+";
+        let records = parse_ztag(sample);
+        assert_eq!(records.len(), 1);
+        let table = protect_table_from_record(&records[0]);
+        assert_eq!(table.update, None);
+        assert_eq!(table.description, None);
+        assert_eq!(table.sub_protections, None);
+        assert_eq!(table.protections.len(), 1);
+        assert_eq!(table.protections[0].access, "write");
     }
 }

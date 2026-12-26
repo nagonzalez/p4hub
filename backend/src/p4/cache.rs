@@ -33,7 +33,10 @@ use serde::{de::DeserializeOwned, Serialize};
 use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
-use super::{Changelist, Depot, P4Client, P4Error, Stream, TopologySnapshot, Trigger};
+use super::{
+    Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
+    P4User, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
+};
 
 /// Whether a cached value was served, recomputed, or bypassed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +71,9 @@ pub struct CacheTtls {
     pub streams: Duration,
     pub changes: Duration,
     pub triggers: Duration,
+    pub users: Duration,
+    pub clients: Duration,
+    pub groups: Duration,
 }
 
 impl Default for CacheTtls {
@@ -78,6 +84,12 @@ impl Default for CacheTtls {
             streams: Duration::from_secs(30),
             changes: Duration::from_secs(10),
             triggers: Duration::from_secs(30),
+            // User accounts change far less frequently than changelists or
+            // streams, so they get the longest default TTL. Client workspaces
+            // and groups are similarly slow-moving data and share the TTL.
+            users: Duration::from_secs(300),
+            clients: Duration::from_secs(300),
+            groups: Duration::from_secs(300),
         }
     }
 }
@@ -92,6 +104,9 @@ impl CacheTtls {
             streams: env_duration("P4HUB_CACHE_TTL_STREAMS_SECS", 30),
             changes: env_duration("P4HUB_CACHE_TTL_CHANGES_SECS", 10),
             triggers: env_duration("P4HUB_CACHE_TTL_TRIGGERS_SECS", 30),
+            users: env_duration("P4HUB_CACHE_TTL_USERS_SECS", 300),
+            clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
+            groups: env_duration("P4HUB_CACHE_TTL_GROUPS_SECS", 300),
         }
     }
 }
@@ -250,6 +265,9 @@ pub trait CacheStore: Send + Sync {
     /// the backend that accepted the write (the one that will serve the next
     /// read).
     async fn set(&self, key: String, value: Vec<u8>, ttl: Duration) -> &'static str;
+
+    /// Invalidates cached entries whose key starts with `prefix`.
+    async fn invalidate_prefix(&self, prefix: &str);
 }
 
 /// One moka cache instance per distinct TTL (moka applies its expiry policy
@@ -346,6 +364,15 @@ impl CacheStore for MokaStore {
     async fn set(&self, key: String, value: Vec<u8>, ttl: Duration) -> &'static str {
         self.cache_for(ttl).await.insert(key, value).await;
         CacheBackend::Moka.as_str()
+    }
+
+    async fn invalidate_prefix(&self, _prefix: &str) {
+        let caches: Vec<Arc<moka::future::Cache<String, Vec<u8>>>> =
+            self.caches.lock().await.values().cloned().collect();
+        for cache in caches {
+            cache.invalidate_all();
+            cache.run_pending_tasks().await;
+        }
     }
 }
 
@@ -841,6 +868,68 @@ impl CacheStore for ValkeyStore {
             }
         }
     }
+
+    async fn invalidate_prefix(&self, prefix: &str) {
+        self.fallback.invalidate_prefix(prefix).await;
+        let _probe_guard = match self.acquire_valkey_gate() {
+            CircuitGate::Open => return,
+            CircuitGate::Proceed(guard) => guard,
+        };
+        let mut conn = self.conn.clone();
+        let pattern = format!("{prefix}*");
+        let mut cursor: u64 = 0;
+        loop {
+            let scan_res = tokio::time::timeout(
+                VALKEY_COMMAND_TIMEOUT,
+                redis::cmd("SCAN")
+                    .arg(cursor)
+                    .arg("MATCH")
+                    .arg(&pattern)
+                    .arg("COUNT")
+                    .arg(100)
+                    .query_async::<(u64, Vec<String>)>(&mut conn),
+            )
+            .await;
+            let (next_cursor, keys) = match scan_res {
+                Ok(Ok(pair)) => {
+                    self.mark_healthy();
+                    pair
+                }
+                Ok(Err(err)) => {
+                    self.mark_degraded(&format!("valkey SCAN {pattern:?} failed: {err}"));
+                    return;
+                }
+                Err(_) => {
+                    self.mark_degraded(&format!(
+                        "valkey SCAN {pattern:?} timed out after {}s",
+                        VALKEY_COMMAND_TIMEOUT.as_secs()
+                    ));
+                    return;
+                }
+            };
+            if !keys.is_empty() {
+                let del_res = tokio::time::timeout(
+                    VALKEY_COMMAND_TIMEOUT,
+                    redis::cmd("DEL").arg(&keys).query_async::<()>(&mut conn),
+                )
+                .await;
+                if let Ok(Err(err)) = del_res {
+                    self.mark_degraded(&format!("valkey DEL failed: {err}"));
+                    return;
+                } else if del_res.is_err() {
+                    self.mark_degraded(&format!(
+                        "valkey DEL timed out after {}s",
+                        VALKEY_COMMAND_TIMEOUT.as_secs()
+                    ));
+                    return;
+                }
+            }
+            if next_cursor == 0 {
+                break;
+            }
+            cursor = next_cursor;
+        }
+    }
 }
 
 /// Builds the cache backend selected by configuration.
@@ -1103,6 +1192,71 @@ impl CachedP4Client {
         )
         .await
     }
+
+    pub async fn list_users_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<P4User>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached("users", &params, self.ttls.users, refresh, move || {
+            let servers = servers.clone();
+            async move { self.inner.list_users(servers.as_deref()).await }
+        })
+        .await
+    }
+
+    pub async fn list_clients_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<ClientWorkspace>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached("clients", &params, self.ttls.clients, refresh, move || {
+            let servers = servers.clone();
+            async move { self.inner.list_clients(servers.as_deref()).await }
+        })
+        .await
+    }
+
+    pub async fn list_groups_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<P4Group>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached("groups", &params, self.ttls.groups, refresh, move || {
+            let servers = servers.clone();
+            async move { self.inner.list_groups(servers.as_deref()).await }
+        })
+        .await
+    }
+
+    /// Invalidates every cached entry belonging to this provider (topology,
+    /// depots, streams, changes, and users).
+    pub async fn invalidate_all(&self) {
+        let prefix = format!("p4hub:{}:", self.inner.provider_name());
+        self.store.invalidate_prefix(&prefix).await;
+    }
+
+    /// Persists a new `commitGroup` label and immediately invalidates cached
+    /// views so the updated label appears right away.
+    pub async fn set_commit_group_and_invalidate(
+        &self,
+        server_id: &str,
+        current_commit_group: Option<&str>,
+        new_commit_group: &str,
+    ) -> Result<SetCommitGroupResult, P4Error> {
+        let result = self
+            .inner
+            .set_commit_group(server_id, current_commit_group, new_commit_group)
+            .await?;
+        self.invalidate_all().await;
+        Ok(result)
+    }
 }
 
 #[async_trait]
@@ -1151,6 +1305,63 @@ impl P4Client for CachedP4Client {
         self.list_triggers_cached(commit_servers, false)
             .await
             .map(|(value, ..)| value)
+    }
+
+    async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error> {
+        self.list_users_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn get_protect(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ProtectTable>, P4Error> {
+        self.inner.get_protect(commit_servers).await
+    }
+
+    async fn list_licenses(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<License>, P4Error> {
+        self.inner.list_licenses(commit_servers).await
+    }
+
+    async fn list_clients(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ClientWorkspace>, P4Error> {
+        self.list_clients_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_groups(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<P4Group>, P4Error> {
+        self.list_groups_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn set_commit_group(
+        &self,
+        server_id: &str,
+        current_commit_group: Option<&str>,
+        new_commit_group: &str,
+    ) -> Result<SetCommitGroupResult, P4Error> {
+        self.set_commit_group_and_invalidate(server_id, current_commit_group, new_commit_group)
+            .await
+    }
+
+    async fn list_monitor(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<MonitorProcess>, P4Error> {
+        // Strictly read-only monitor views are never cached: fan out directly
+        // to the inner provider on every request.
+        self.inner.list_monitor(commit_servers).await
     }
 }
 
@@ -1235,6 +1446,74 @@ mod tests {
         ) -> Result<Vec<Trigger>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_users(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<P4User>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn get_protect(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<ProtectTable>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_licenses(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<License>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_clients(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<ClientWorkspace>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_groups(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<P4Group>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn set_commit_group(
+            &self,
+            server_id: &str,
+            current_commit_group: Option<&str>,
+            new_commit_group: &str,
+        ) -> Result<SetCommitGroupResult, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(SetCommitGroupResult {
+                server_id: server_id.to_string(),
+                previous_commit_group: current_commit_group.unwrap_or(server_id).to_string(),
+                commit_group: new_commit_group.to_string(),
+                property: crate::p4::COMMIT_GROUP_PROPERTY.to_string(),
+            })
+        }
+
+        async fn list_monitor(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<MonitorProcess>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(vec![])
         }
     }
@@ -2123,7 +2402,23 @@ mod tests {
         // A different endpoint is a different cache key too.
         let (_, outcome, _) = client.list_streams_cached(None, None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
-        assert_eq!(inner.calls(), 3);
+        let (_, outcome, _) = client.list_users_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 4);
+
+        // Users are keyed by their own endpoint name: repeating the same
+        // filter set is a hit without touching the inner client.
+        let (_, outcome, _) = client.list_users_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 4);
+
+        // Clients are keyed by their own endpoint name too.
+        let (_, outcome, _) = client.list_clients_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 5);
+        let (_, outcome, _) = client.list_clients_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 5);
     }
 
     #[tokio::test]
@@ -2243,5 +2538,8 @@ mod tests {
         assert_eq!(ttls.streams, Duration::from_secs(30));
         assert_eq!(ttls.changes, Duration::from_secs(10));
         assert_eq!(ttls.triggers, Duration::from_secs(30));
+        assert_eq!(ttls.users, Duration::from_secs(300));
+        assert_eq!(ttls.clients, Duration::from_secs(300));
+        assert_eq!(ttls.groups, Duration::from_secs(300));
     }
 }

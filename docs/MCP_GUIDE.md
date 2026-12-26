@@ -75,13 +75,14 @@ Return the Perforce commit/edge/replica topology snapshot with replication lag, 
   - `groups` — one entry per commit server, each with the `commitServer` node, its `members` (edge/forwarding/build replicas), and `memberCount`.
   - Each `ServerNode` includes `id`, `name`, `role` (`commit-server` | `edge-server` | `forwarding-replica` | `build-replica`), `region`, `address`, `version`, `status` (`healthy` | `degraded` | `offline`), `parentId`, `replicationLagMs`, `activeUsers`, `activeCommands`, `uptimeSeconds`, `cpuPercent`, and `memoryPercent`.
 
-The list tools (`p4_list_depots`, `p4_list_streams`, `p4_list_changes`, and
-`p4_get_triggers`) query **every configured commit server** and attribute each
-returned entity to the commit server it came from via `commitServer`,
-`commitGroup`, and `serverId`. Each tool also accepts an optional
-`commitServer` argument (one `ServerID` or several comma-separated) and an
-optional `commitGroup` argument (commit root `ServerID`) to narrow the fan-out
-to specific commit servers.
+The list tools (`p4_list_depots`, `p4_list_streams`, `p4_list_changes`,
+`p4_list_monitor`, and `p4_get_triggers`) query **every configured commit
+server** and attribute each returned entity to the commit server it came
+from via `commitServer`, `commitGroup`, and `serverId`. Each tool also
+accepts an optional `commitServer` argument (one `ServerID` or several
+comma-separated) and an optional `commitGroup` argument (commit root
+`ServerID`) to narrow the fan-out to specific commit servers.
+
 
 ### `p4_list_depots`
 
@@ -137,6 +138,7 @@ mappings and every entry is preserved. A commit server that rejects the
 privileged `triggers` command is skipped gracefully so the remaining commit
 servers still report their triggers.
 
+
 - **Input schema:**
 
   | Argument | Type | Required | Description |
@@ -148,6 +150,56 @@ servers still report their triggers.
 
 Non-string `depot`, `commitServer`, or `commitGroup` arguments are rejected
 with JSON-RPC error `-32602` (invalid params).
+
+### `p4_list_monitor`
+
+List monitored Perforce server processes (strictly read-only
+`p4 -ztag monitor show -a -l`) across every configured commit server with
+commit server attribution, process id (PID), status, user, elapsed time,
+program, and command arguments. Processes are merged newest-first (by PID,
+with a deterministic commit-server tie-break) across commit servers. Commit
+servers that refuse `p4 monitor show` (e.g. without `super` or `admin`
+privileges) are skipped individually so the other servers' results survive;
+the tool only fails when every configured commit server failed (a healthy
+server reporting zero processes returns an empty list).
+
+
+- **Input schema:**
+
+  | Argument | Type | Required | Description |
+  | --- | --- | --- | --- |
+  | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit processes to those commit servers. |
+  | `commitGroup` | string | no | Optional commit group identifier(s) (comma-separated for several) matching an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+
+- **Output:** JSON array of monitor processes, each with `commitServer`, `commitGroup` (commit root `ServerID`), `serverId` (the reporting commit server's `ServerID`), `id` (process identifier / PID reported by `p4 monitor show`), `status` (raw status character: `R`, `I`, `B`, `T`, `P`, ...), `user`, `time` (elapsed `HH:MM:SS` duration; `null` when not reported), `prog` (program, e.g. `p4`), and `args` (command arguments reported by `-a`; `null` when the process has no arguments). Fields like `client`/`host` require `p4 monitor show -e`, which this endpoint never passes.
+
+Non-string `depot` or `commitServer` arguments are rejected with JSON-RPC error
+`-32602` (invalid params).
+
+### `p4_get_license`
+
+Read Perforce license details across every configured commit server as one
+merged entry per server, combining the license spec (`p4 -ztag license -o`:
+license name, expirations, customer, application, IP address, platform, and
+capabilities) with server usage/limit detail (`p4 -ztag license -u`:
+`isLicensed`, user/client/file/repository counts and limits, and license time
+remaining). Strictly read-only. Each entry is attributed to its commit server
+via `commitServer`, `commitGroup`, and `serverId`. An **unlicensed** server
+still reports its `license -u` usage; only a server where both probes fail
+(e.g. the user lacks `super`/`admin` permission for `p4 license`) is skipped
+instead of failing the whole fan-out.
+
+- **Input schema:**
+
+  | Argument | Type | Required | Description |
+  | --- | --- | --- | --- |
+  | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit license entries to those commit servers. |
+  | `commitGroup` | string | no | Optional commit group identifier(s) to limit entries to those commit groups; may be combined with `commitServer`. |
+
+- **Output:** JSON array of license entries — one merged entry per commit server. Each entry carries the composite identity `commitServer`, `commitGroup`, and `serverId`, plus spec fields from `p4 -ztag license -o` (`license`, `licenseExpires`, `supportExpires`, `customer`, `application`, `ipAddress`, `platform`, `users`, `clients`, `files`, `capabilities`) and usage fields from `p4 -ztag license -u` (`isLicensed`, `userCount` / `userLimit`, `clientCount` / `clientLimit`, `fileCount` / `fileLimit`, `repoCount` / `repoLimit`, `licenseTimeRemaining`). Fields are `null` (or an empty `capabilities` array) when p4 does not report them — for example, an unlicensed server has `license: null` but still populates its usage fields.
+
+Non-string `commitServer` or `commitGroup` arguments are rejected with JSON-RPC
+error `-32602` (invalid params).
 
 ## Example `curl` requests
 
@@ -304,6 +356,52 @@ curl -s http://localhost:3001/mcp \
     }
   }'
 ```
+
+### Call `p4_get_license` (filtered by commit server)
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 11,
+    "method": "tools/call",
+    "params": {
+      "name": "p4_get_license",
+      "arguments": { "commitServer": "commit-eu-central" }
+    }
+  }'
+```
+
+### Call `p4_get_license`
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 12,
+    "method": "tools/call",
+    "params": { "name": "p4_get_license", "arguments": {} }
+  }'
+```
+
+### Call `p4_list_monitor` (filtered by commit server)
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 13,
+    "method": "tools/call",
+    "params": {
+      "name": "p4_list_monitor",
+      "arguments": { "commitServer": "commit-us-west" }
+    }
+  }'
+```
+
 
 ## Client setup notes
 

@@ -182,6 +182,101 @@ pub async fn handle_mcp(
                             },
                             "additionalProperties": false
                         }
+                    },
+                    {
+                        "name": "p4_get_protect",
+                        "description": "Return the read-only Perforce protections table (p4 -ztag protect -o) across every configured commit server, with commit server attribution and parsed protection entries.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "name": "p4_get_license",
+                        "description": "Read Perforce license details across every configured commit server as one merged entry per server, combining the license spec (p4 -ztag license -o: license, licenseExpires, supportExpires, customer, application, ipAddress, platform, users, clients, files, capabilities) with server usage/limit detail (p4 -ztag license -u: isLicensed, userCount/userLimit, clientCount/clientLimit, fileCount/fileLimit, repoCount/repoLimit, licenseTimeRemaining). Each entry is attributed to its commit server via commitServer, commitGroup, and serverId. Strictly read-only. An unlicensed server still reports its license -u usage; only a server where both probes fail (e.g. the user lacks super/admin permission) is skipped instead of failing the whole fan-out.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "name": "p4_list_monitor",
+                        "description": "List currently monitored Perforce server processes (read-only p4 monitor show) across every configured commit server, merged newest-first, with commit server attribution, process id (PID), status, user, elapsed time, program, and command arguments. May require super or admin privileges on the commit servers.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "name": "p4_list_users",
+                        "description": "List Perforce users across every configured commit server, each attributed to the commit server that reported it, with name, email, full name, last update/access timestamps, access count, user type, and authentication method.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "name": "p4_list_clients",
+                        "description": "List Perforce client workspaces across every configured commit server (strictly read-only p4 clients query), each attributed to the commit server that reported it, with workspace name, owner, host, root, spec-feed stream, spec options, submit options, line-end type, optional client type/stream-at-change/backup/client-bound ServerID, last update/access timestamps, and (multiline-safe) description.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "name": "p4_list_groups",
+                        "description": "List Perforce groups across every configured commit server, each attributed to the commit server that reported it, with the group name, per-group limits (max results, max scan rows, max lock time, max open files, and optional max memory), timeouts, the isSubGroup/isOwner/isUser role flags, and the optional user tag some servers report.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "name": "p4_set_commit_group",
+                        "description": "Relabel a commit server's commitGroup display name by persisting the p4hub.commitGroup Perforce property via `p4 property -a` and invalidating cached views.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["serverId", "newCommitGroup"],
+                            "properties": {
+                                "serverId": {
+                                    "type": "string",
+                                    "description": "ServerID of the commit server to relabel."
+                                },
+                                "currentCommitGroup": {
+                                    "type": "string",
+                                    "description": "Optional current commitGroup label for context."
+                                },
+                                "newCommitGroup": {
+                                    "type": "string",
+                                    "description": "New commitGroup display label (1-64 chars, letters/digits/'-'/'_'/'.', no leading '-' or '..')."
+                                }
+                            },
+                            "additionalProperties": false
+                        }
                     }
                 ]
             }),
@@ -366,6 +461,204 @@ pub async fn handle_mcp(
                             ))
                         }
                         Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
+                "p4_get_protect" => {
+                    let commit_servers =
+                        match commit_server_argument(req.params.get("arguments")) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state.p4.get_protect(commit_servers.as_deref()).await {
+                        Ok(tables) => {
+                            let text = serde_json::to_string_pretty(&tables).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
+                "p4_get_license" => {
+                    let commit_servers =
+                        match commit_server_argument(req.params.get("arguments")) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state.p4.list_licenses(commit_servers.as_deref()).await {
+                        Ok(licenses) => {
+                            let text = serde_json::to_string_pretty(&licenses).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
+                "p4_list_monitor" => {
+                    let commit_servers =
+                        match commit_server_argument(req.params.get("arguments")) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state.p4.list_monitor(commit_servers.as_deref()).await {
+                        Ok(monitors) => {
+                            let text = serde_json::to_string_pretty(&monitors).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
+                "p4_list_users" => {
+                    let commit_servers =
+                        match commit_server_argument(req.params.get("arguments")) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state.p4.list_users(commit_servers.as_deref()).await {
+                        Ok(users) => {
+                            let text = serde_json::to_string_pretty(&users).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
+                "p4_list_clients" => {
+                    let commit_servers =
+                        match commit_server_argument(req.params.get("arguments")) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state.p4.list_clients(commit_servers.as_deref()).await {
+                        Ok(clients) => {
+                            let text = serde_json::to_string_pretty(&clients).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
+                "p4_list_groups" => {
+                    let commit_servers =
+                        match commit_server_argument(req.params.get("arguments")) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state.p4.list_groups(commit_servers.as_deref()).await {
+                        Ok(groups) => {
+                            let text = serde_json::to_string_pretty(&groups).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
+                "p4_set_commit_group" => {
+                    let args = req.params.get("arguments");
+                    let server_id = match string_argument(args, "serverId") {
+                        Ok(Some(value)) if !value.trim().is_empty() => value.trim(),
+                        _ => {
+                            return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'serverId' must be a non-empty string",
+                            ))
+                        }
+                    };
+                    let current_commit_group = match string_argument(args, "currentCommitGroup") {
+                        Ok(value) => value,
+                        Err(()) => {
+                            return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'currentCommitGroup' must be a string",
+                            ))
+                        }
+                    };
+                    let new_commit_group = match string_argument(args, "newCommitGroup") {
+                        Ok(Some(value)) => value,
+                        _ => {
+                            return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'newCommitGroup' must be a string",
+                            ))
+                        }
+                    };
+                    match state
+                        .p4
+                        .set_commit_group_and_invalidate(
+                            server_id,
+                            current_commit_group,
+                            new_commit_group,
+                        )
+                        .await
+                    {
+                        Ok(result) => {
+                            let text = serde_json::to_string_pretty(&result).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => {
+                            let code = match err {
+                                P4Error::InvalidInput(_) => -32602,
+                                P4Error::PermissionDenied(_) => -32003,
+                                _ => -32000,
+                            };
+                            Json(JsonRpcResponse::err(id, code, err.to_string()))
+                        }
                     }
                 }
                 other => Json(JsonRpcResponse::err(

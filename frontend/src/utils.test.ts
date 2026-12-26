@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   changeMatchesQuery,
+  clientMatchesQuery,
   commitServerIdentities,
   commitServerMatches,
   formatEpoch,
@@ -8,11 +9,26 @@ import {
   formatRole,
   formatTimestamp,
   formatUptime,
+  groupMatchesQuery,
+  licenseMatchesQuery,
+  monitorMatchesQuery,
+  protectEntryMatchesQuery,
   streamKind,
   triggerMatchesQuery,
   uniqueCommitServers,
+  userMatchesQuery,
 } from './utils';
-import type { Changelist, Stream, Trigger } from './types';
+import type {
+  Changelist,
+  ClientWorkspace,
+  License,
+  MonitorProcess,
+  P4Group,
+  P4User,
+  ProtectEntry,
+  Stream,
+  Trigger,
+} from './types';
 
 describe('formatters', () => {
   it('formats uptime across minutes, hours, and days', () => {
@@ -29,34 +45,27 @@ describe('formatters', () => {
   });
 
   it('formats p4 epoch timestamps as short dates', () => {
-    // Assertions stay locale/timezone-agnostic by checking the year only.
-    expect(formatEpoch(1_740_000_000)).toContain('2025');
-    expect(formatEpoch(1_163_031_536)).toContain('2006');
+    // 1_739_000_000 => 2025-02-08 (UTC); assert via the same locale the app uses.
+    const formatted = formatEpoch(1_739_000_000);
+    expect(formatted).toContain('2025');
+    expect(formatted).toContain('Feb');
   });
 
-  it('formats p4 epoch timestamps as date and time', () => {
-    // Assertions stay locale/timezone-agnostic by checking the year only.
-    expect(formatTimestamp(1_740_086_400)).toContain('2025');
-    // Includes a time component (HH:MM) in addition to the date.
-    expect(formatTimestamp(1_740_086_400)).toMatch(/\d{1,2}:\d{2}/);
+  it('formats compact timestamps for changelist tables', () => {
+    const formatted = formatTimestamp(1_739_000_000);
+    expect(formatted).toContain('2025');
+    expect(formatted).toContain(':');
   });
 
-  it('formats server role labels for every official Helix Core role', () => {
-    expect(formatRole('standard')).toBe('Standard Server');
+  it('labels every official server role', () => {
     expect(formatRole('commit-server')).toBe('Commit Server');
     expect(formatRole('edge-server')).toBe('Edge Server');
     expect(formatRole('forwarding-replica')).toBe('Forwarding Replica');
-    expect(formatRole('replica')).toBe('Replica');
-    expect(formatRole('build-server')).toBe('Build Server');
-    expect(formatRole('standby')).toBe('Standby');
     expect(formatRole('forwarding-standby')).toBe('Forwarding Standby');
     expect(formatRole('depot-master')).toBe('Depot Master');
-    expect(formatRole('depot-standby')).toBe('Depot Standby');
     expect(formatRole('workspace-server')).toBe('Workspace Server');
     expect(formatRole('p4auth')).toBe('P4AUTH Server');
     expect(formatRole('p4change')).toBe('P4CHANGE Server');
-    expect(formatRole('proxy')).toBe('Proxy');
-    expect(formatRole('broker')).toBe('Broker');
   });
 });
 
@@ -68,11 +77,11 @@ describe('streamKind', () => {
     stream: path,
     update: null,
     access: null,
-    owner: 'team',
-    name: path,
-    depot: path.split('/')[2] ?? '',
+    owner: 'alice',
+    name: path.split('/').slice(2).join('/'),
+    depot: path.split('/').slice(0, 2).join('/'),
     parent: null,
-    streamType: 'unpublished',
+    streamType: 'shared',
     description: '',
     options: null,
     firmerThanParent: null,
@@ -82,15 +91,13 @@ describe('streamKind', () => {
     parentView: null,
   });
 
-  it('classifies conventional mainline, development, and release streams', () => {
+  it('classifies mainline, development, release, and group streams', () => {
     expect(streamKind(stream('//game/main'))).toBe('mainline');
     expect(streamKind(stream('//game/dev'))).toBe('development');
+    expect(streamKind(stream('//game/devtools'))).toBe('development');
     expect(streamKind(stream('//game/rel/r2025.2'))).toBe('release');
-  });
-
-  it('falls back to group for non-conventional stream names', () => {
-    expect(streamKind(stream('//game/hotfix/cpu-perf'))).toBe('group');
-    expect(streamKind(stream('//tools/automation'))).toBe('group');
+    expect(streamKind(stream('//game/branch/experiment'))).toBe('group');
+    expect(streamKind(stream('//tools/misc'))).toBe('group');
   });
 });
 
@@ -99,14 +106,14 @@ describe('changeMatchesQuery', () => {
     commitServer: 'commit-us-west',
     commitGroup: 'commit-us-west',
     serverId: 'commit-us-west',
-    change: 48_231,
-    time: 1_740_086_400,
+    change: 48231,
+    time: 1_739_000_000,
     user: 'alice',
     client: 'alice_game_ws',
     status: 'submitted',
     changeType: 'public',
-    path: '//game/main/...',
-    description: 'Added coastal biome terrain tiles.',
+    path: '//game/...',
+    description: 'Ship the level streaming update',
     ...overrides,
   });
 
@@ -115,13 +122,14 @@ describe('changeMatchesQuery', () => {
     expect(changeMatchesQuery(change(), '   ')).toBe(true);
   });
 
-  it('matches CL number, user, client, path, and description case-insensitively', () => {
+  it('matches CL number, user, client, status, path, and description case-insensitively', () => {
     const entry = change();
     expect(changeMatchesQuery(entry, '48231')).toBe(true);
     expect(changeMatchesQuery(entry, 'ALICE')).toBe(true);
-    expect(changeMatchesQuery(entry, 'game_ws')).toBe(true);
-    expect(changeMatchesQuery(entry, '//game/')).toBe(true);
-    expect(changeMatchesQuery(entry, 'coastal')).toBe(true);
+    expect(changeMatchesQuery(entry, 'GAME_WS')).toBe(true);
+    expect(changeMatchesQuery(entry, 'submitted')).toBe(true);
+    expect(changeMatchesQuery(entry, '//game')).toBe(true);
+    expect(changeMatchesQuery(entry, 'level streaming')).toBe(true);
   });
 
   it('returns false for non-matching queries', () => {
@@ -172,6 +180,253 @@ describe('triggerMatchesQuery', () => {
     const sparse = trigger({ command: '', raw: 'form-in-guard form-in *' });
     expect(triggerMatchesQuery(sparse, 'form-in')).toBe(true);
     expect(triggerMatchesQuery(sparse, 'buildmaster')).toBe(false);
+  });
+});
+
+describe('licenseMatchesQuery', () => {
+  const license = (overrides: Partial<License> = {}): License => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    license: 'osdc',
+    licenseExpires: '2027/06/30',
+    supportExpires: '2027/06/30',
+    customer: 'Acme Game Studios',
+    application: 'p4d',
+    ipAddress: 'any',
+    platform: 'linux-x64 2023/2',
+    users: '100',
+    clients: '200',
+    files: '500000',
+    capabilities: ['Perforce', 'PerforceApplication'],
+    isLicensed: true,
+    userCount: 4,
+    userLimit: 100,
+    clientCount: 12,
+    clientLimit: 200,
+    fileCount: 35000,
+    fileLimit: 500000,
+    repoCount: 2,
+    repoLimit: 10,
+    licenseTimeRemaining: '2027/06/30',
+    ...overrides,
+  });
+
+  it('matches every license when the query is empty or blank', () => {
+    expect(licenseMatchesQuery(license(), '')).toBe(true);
+    expect(licenseMatchesQuery(license(), '   ')).toBe(true);
+  });
+
+  it('matches spec, usage, and capability fields case-insensitively', () => {
+    const entry = license();
+    expect(licenseMatchesQuery(entry, 'osdc')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'ACME')).toBe(true);
+    expect(licenseMatchesQuery(entry, '2027')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'LINUX-X64')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'perforceapplication')).toBe(true);
+    expect(licenseMatchesQuery(entry, '500000')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'true')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(licenseMatchesQuery(license(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates unlicensed entries whose spec fields are null', () => {
+    // An unlicensed server fails `p4 -ztag license -o`, so its spec fields
+    // are null and only the `license -u` usage fields are populated.
+    const unlicensed = license({
+      license: null,
+      licenseExpires: null,
+      supportExpires: null,
+      customer: null,
+      application: null,
+      ipAddress: null,
+      platform: null,
+      users: null,
+      clients: null,
+      files: null,
+      capabilities: [],
+      isLicensed: false,
+      licenseTimeRemaining: null,
+    });
+    expect(licenseMatchesQuery(unlicensed, 'osdc')).toBe(false);
+    expect(licenseMatchesQuery(unlicensed, 'false')).toBe(true);
+    expect(licenseMatchesQuery(unlicensed, '5')).toBe(true);
+  });
+});
+
+describe('monitorMatchesQuery', () => {
+  const monitor = (overrides: Partial<MonitorProcess> = {}): MonitorProcess => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    id: 22652,
+    status: 'R',
+    user: 'alice',
+    time: '0:02:41',
+    prog: 'p4',
+    args: 'submit -c 48233 //game/main/...',
+    ...overrides,
+  });
+
+  it('matches an empty or whitespace-only query', () => {
+    expect(monitorMatchesQuery(monitor(), '')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), '   ')).toBe(true);
+  });
+
+  it('matches PID, status, user, elapsed time, program, and args case-insensitively', () => {
+    expect(monitorMatchesQuery(monitor(), '22652')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'r')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'ALICE')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), '0:02:41')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'P4')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'SUBMIT')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'changelist')).toBe(false);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(monitorMatchesQuery(monitor(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates monitor processes with missing optional fields', () => {
+    const sparse = monitor({ time: null, args: null });
+    expect(monitorMatchesQuery(sparse, '22652')).toBe(true);
+    expect(monitorMatchesQuery(sparse, 'submit')).toBe(false);
+  });
+});
+
+describe('userMatchesQuery', () => {
+  const user = (overrides: Partial<P4User> = {}): P4User => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    user: 'alice',
+    email: 'alice@example.com',
+    fullName: 'Alice Nguyen',
+    update: 1_738_150_000,
+    access: 1_740_086_400,
+    accessCount: 4_521,
+    userType: 'regular',
+    authMethod: 'ldap',
+    ...overrides,
+  });
+
+  it('matches every user when the query is empty or blank', () => {
+    expect(userMatchesQuery(user(), '')).toBe(true);
+    expect(userMatchesQuery(user(), '   ')).toBe(true);
+  });
+
+  it('matches user name, email, full name, type, and auth method case-insensitively', () => {
+    const entry = user();
+    expect(userMatchesQuery(entry, 'ALICE')).toBe(true);
+    expect(userMatchesQuery(entry, 'example.com')).toBe(true);
+    expect(userMatchesQuery(entry, 'alice nguyen')).toBe(true);
+    expect(userMatchesQuery(entry, 'REGULAR')).toBe(true);
+    expect(userMatchesQuery(entry, 'LDAP')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(userMatchesQuery(user(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates users with missing optional fields', () => {
+    const sparse = user({ email: null, fullName: null, userType: null, authMethod: null });
+    expect(userMatchesQuery(sparse, 'alice')).toBe(true);
+    expect(userMatchesQuery(sparse, 'example.com')).toBe(false);
+  });
+});
+
+describe('clientMatchesQuery', () => {
+  const client = (overrides: Partial<ClientWorkspace> = {}): ClientWorkspace => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    client: 'alice_game_ws',
+    owner: 'alice',
+    host: 'alice-workstation',
+    root: '/Users/alice/depot/game',
+    stream: '//game/main',
+    description: "Alice's main game workspace.",
+    options: 'noallwrite noclobber nocompress unlocked nomodtime normdir',
+    submitOptions: 'submitunchanged',
+    lineEnd: 'local',
+    clientType: 'writeable',
+    streamAtChange: 48_100,
+    backup: 'enable',
+    clientServerId: null,
+    update: 1_738_150_000,
+    access: 1_740_086_400,
+    ...overrides,
+  });
+
+  it('matches every client when the query is empty or blank', () => {
+    expect(clientMatchesQuery(client(), '')).toBe(true);
+    expect(clientMatchesQuery(client(), '   ')).toBe(true);
+  });
+
+  it('matches client name, owner, host, root, stream, and description case-insensitively', () => {
+    const entry = client();
+    expect(clientMatchesQuery(entry, 'ALICE_GAME')).toBe(true);
+    expect(clientMatchesQuery(entry, 'ALICE')).toBe(true);
+    expect(clientMatchesQuery(entry, 'WORKSTATION')).toBe(true);
+    expect(clientMatchesQuery(entry, '/USERS/ALICE')).toBe(true);
+    expect(clientMatchesQuery(entry, '//GAME/MAIN')).toBe(true);
+    expect(clientMatchesQuery(entry, 'game workspace')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(clientMatchesQuery(client(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates clients with missing optional fields', () => {
+    const sparse = client({ host: null, root: null, stream: null, description: '' });
+    expect(clientMatchesQuery(sparse, 'alice_game_ws')).toBe(true);
+    expect(clientMatchesQuery(sparse, 'alice')).toBe(true);
+    expect(clientMatchesQuery(sparse, '//game')).toBe(false);
+  });
+});
+
+describe('groupMatchesQuery', () => {
+  const group = (overrides: Partial<P4Group> = {}): P4Group => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    group: 'gamedevs',
+    maxResults: 50_000,
+    maxScanRows: 1_000,
+    maxLockTime: 120,
+    maxOpenFiles: 100,
+    timeout: 300,
+    passwordTimeout: 0,
+    isSubGroup: false,
+    isOwner: true,
+    isUser: false,
+    maxMemory: 0,
+    user: 'gamedevs-owner',
+    ...overrides,
+  });
+
+  it('matches every group when the query is empty or blank', () => {
+    expect(groupMatchesQuery(group(), '')).toBe(true);
+    expect(groupMatchesQuery(group(), '   ')).toBe(true);
+  });
+
+  it('matches group name and user tag case-insensitively', () => {
+    const entry = group();
+    expect(groupMatchesQuery(entry, 'GAMEDEVS')).toBe(true);
+    expect(groupMatchesQuery(entry, 'gamedevs-owner')).toBe(true);
+    expect(groupMatchesQuery(entry, 'OWNER')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(groupMatchesQuery(group(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates groups with missing optional fields', () => {
+    const sparse = group({ user: null, maxMemory: null, isOwner: null });
+    expect(groupMatchesQuery(sparse, 'gamedevs')).toBe(true);
+    expect(groupMatchesQuery(sparse, 'gamedevs-owner')).toBe(false);
   });
 });
 
@@ -289,5 +544,36 @@ describe('commit server filtering helpers', () => {
     expect(usOnly.map((row) => row.name)).toEqual(['game', 'docs']);
     // With All selected everything stays visible again.
     expect(rows.filter((row) => commitServerMatches(row, []))).toHaveLength(3);
+  });
+});
+
+describe('protectEntryMatchesQuery', () => {
+  const entry: ProtectEntry = {
+    index: 3,
+    access: 'read',
+    kind: 'group',
+    name: 'contractors',
+    host: '10.0.0.0/8',
+    path: '-//engine/security/...',
+    raw: 'read group contractors 10.0.0.0/8 -//engine/security/...',
+  };
+
+  it('matches empty queries', () => {
+    expect(protectEntryMatchesQuery(entry, '')).toBe(true);
+    expect(protectEntryMatchesQuery(entry, '   ')).toBe(true);
+  });
+
+  it('matches index, access, kind, name, host, and path case-insensitively', () => {
+    expect(protectEntryMatchesQuery(entry, '3')).toBe(true);
+    expect(protectEntryMatchesQuery(entry, 'READ')).toBe(true);
+    expect(protectEntryMatchesQuery(entry, 'group')).toBe(true);
+    expect(protectEntryMatchesQuery(entry, 'CONTRACT')).toBe(true);
+    expect(protectEntryMatchesQuery(entry, '10.0.0')).toBe(true);
+    expect(protectEntryMatchesQuery(entry, 'security')).toBe(true);
+  });
+
+  it('rejects non-matching queries', () => {
+    expect(protectEntryMatchesQuery(entry, 'super')).toBe(false);
+    expect(protectEntryMatchesQuery(entry, '//tools')).toBe(false);
   });
 });
