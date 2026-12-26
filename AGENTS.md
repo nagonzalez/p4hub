@@ -98,6 +98,7 @@ p4hub is designed for **multiple commit servers** from day one. Every human cont
 - **Never add new top-level header tabs.** The app shell is a collapsible 5-workspace left sidebar plus a global top bar (see `frontend/src/App.tsx`); flat tab bars do not scale as API & MCP coverage grows.
 - **Register every new UI view.** Any new UI view must register into one of the five domain workspaces (Topology, Code & Storage, Identity & Access, Config & Automation, Operations) in the single-source-of-truth registry [frontend/src/navigation.ts](frontend/src/navigation.ts) — with `id`, `label`, `workspace`, `description`, Command Palette `keywords` (including `p4` command terms), and `icon` — or remain API/MCP-only when explicitly requested.
 - **Respect the global scope.** New views must consume the global commit-server scope (`useCommitServerScope`) and their `?view=` / `?commitServer=` URL state so navigation, refresh, and shared links preserve context.
+- **Default building block for long-tail read-only `p4` views: `InspectorTable`.** New read-only list views (e.g. `counters`, `keys`, `dbstat`, `lockstat`, `diskspace`, `journals`, `branches`, `labels`, `property -l`, `reviews`) must render through the reusable, strictly typed `InspectorTable<T>` in [frontend/src/InspectorTable.tsx](frontend/src/InspectorTable.tsx) with declarative column definitions (`key`, `label`, `sortable`, `align`, `mono`, optional `render`/`value`) instead of duplicating table boilerplate. It provides the built-in client-side search, asc/desc column sorting, compact-row density, automatic commit-server attribution pills, loading skeleton, empty state, `super`/`admin` permission-error banner, and one-click Export JSON/CSV of the filtered rows. See `GroupsView.tsx` and `UpgradesView.tsx` for the reference wiring; do not hand-roll a new table unless the view genuinely needs interactions `InspectorTable` does not cover.
 
 ---
 
@@ -118,4 +119,5 @@ Before opening or updating a PR, every change must pass the repository's verific
 - [factory/Dockerfile](factory/Dockerfile) & [factory/models.json](factory/models.json) — Containerized `pi` worker image
 - [scripts/factory.py](scripts/factory.py) — Lightweight issue-to-PR orchestrator
 - [frontend/src/navigation.ts](frontend/src/navigation.ts) — Single-source-of-truth UI navigation registry (5 workspaces, 12 views, Command Palette keywords)
+- [frontend/src/InspectorTable.tsx](frontend/src/InspectorTable.tsx) — Reusable schema-driven `InspectorTable<T>` (search, sorting, export, empty/error states) for long-tail read-only `p4` views
 - [docs/LESSONS_LEARNED.md](docs/LESSONS_LEARNED.md) — Budgeted (<= 80 lines) closed-loop lessons memory injected into every worker prompt

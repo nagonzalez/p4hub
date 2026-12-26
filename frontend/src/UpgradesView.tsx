@@ -1,14 +1,14 @@
-import { ChevronsUp, RefreshCw, Search } from 'lucide-react';
+import { ChevronsUp } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import CommitServerFilter, { CommitServerBadge } from './CommitServerFilter';
+import CommitServerFilter from './CommitServerFilter';
 import { useCommitServerScope } from './CommitServerScope';
+import InspectorTable, { type InspectorColumn } from './InspectorTable';
 import type { TopologySnapshot, UpgradeStep } from './types';
 import {
   commitServerMatches,
   formatTimestamp,
   primaryCommitServerId,
   uniqueCommitServers,
-  upgradeMatchesQuery,
 } from './utils';
 import type { CommitServerIdentity } from './utils';
 
@@ -57,41 +57,58 @@ function TimestampCell({ seconds }: { seconds: number | null }) {
   return <>{formatTimestamp(seconds)}</>;
 }
 
-function UpgradeRow({ step }: { step: UpgradeStep }) {
-  const state = step.state.trim();
-  return (
-    <tr className="border-b border-slate-200 last:border-b-0 dark:border-slate-800/80">
-      <td className="whitespace-nowrap px-4 py-3">
-        <span className="inline-flex items-center gap-1.5 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
-          <ChevronsUp className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-          {step.upgrade}
-        </span>
-      </td>
-      <td className="whitespace-nowrap px-4 py-3">
-        <CommitServerBadge commitServer={step.commitServer} />
-      </td>
-      <td className="whitespace-nowrap px-4 py-3">
+/**
+ * Declarative `p4 -ztag upgrades` columns rendered through the shared
+ * `InspectorTable` (search, sorting, commit-server attribution, and export
+ * come for free).
+ */
+const UPGRADE_COLUMNS: InspectorColumn<UpgradeStep>[] = [
+  {
+    key: 'upgrade',
+    label: 'Upgrade Step',
+    sortable: true,
+    render: (step) => (
+      <span className="inline-flex items-center gap-1.5 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
+        <ChevronsUp className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+        {step.upgrade}
+      </span>
+    ),
+  },
+  {
+    key: 'state',
+    label: 'State',
+    sortable: true,
+    render: (step) => {
+      const state = step.state.trim();
+      return (
         <span
           className={`inline-flex rounded-full px-2.5 py-0.5 font-mono text-xs font-medium ${stateBadge(step.state)}`}
         >
           {state || '—'}
         </span>
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-slate-500 dark:text-slate-400">
-        <TimestampCell seconds={step.began} />
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-slate-500 dark:text-slate-400">
-        <TimestampCell seconds={step.finished} />
-      </td>
-    </tr>
-  );
-}
+      );
+    },
+  },
+  {
+    key: 'began',
+    label: 'Began',
+    sortable: true,
+    mono: true,
+    render: (step) => <TimestampCell seconds={step.began} />,
+  },
+  {
+    key: 'finished',
+    label: 'Finished',
+    sortable: true,
+    mono: true,
+    render: (step) => <TimestampCell seconds={step.finished} />,
+  },
+];
 
 export default function UpgradesView() {
   const [steps, setSteps] = useState<UpgradeStep[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [search, setSearch] = useState('');
   // Selected commit server IDs (empty = All); options are discovered from the
   // topology plus the loaded upgrade steps.
   // Selection is owned by the global app-shell scope (top-bar selector +
@@ -216,109 +233,46 @@ export default function UpgradesView() {
     [steps, knownUpgradeServers, topologyServers],
   );
 
-  const query = search.trim().toLowerCase();
-  const filtered = useMemo(
-    () =>
-      steps.filter(
-        (step) =>
-          commitServerMatches(upgradeIdentity(step), selectedServers) &&
-          upgradeMatchesQuery(step, query),
-      ),
-    [steps, selectedServers, query],
+  // Server selection is applied client-side as well, so pills stay effective
+  // while a filtered request is in flight.
+  const visibleSteps = useMemo(
+    () => steps.filter((step) => commitServerMatches(upgradeIdentity(step), selectedServers)),
+    [steps, selectedServers],
   );
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="relative w-full sm:max-w-xs">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
-          <input
-            type="search"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search upgrade step, state…"
-            aria-label="Search upgrade steps"
-            className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500/50 focus:outline-none focus:ring-1 focus:ring-indigo-500/30 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-100 dark:placeholder:text-slate-500"
-          />
-        </div>
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={() => {
-              void load(true);
-              void loadTopology();
-            }}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
-          </button>
-        </div>
-      </div>
-
-      <CommitServerFilter
-        servers={commitServerOptions}
-        selected={selectedServers}
-        onChange={setSelectedServers}
-      />
-
-      {error && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-700 dark:text-rose-200">
-          Unable to load upgrade steps from <code className="font-mono">/api/v1/upgrades</code>:{' '}
-          {error}. Servers that refuse <code className="font-mono">p4 upgrades</code> (e.g.
-          without <code className="font-mono">super</code> privileges) are reported
-          individually; a refusing server never hides the results of the others.
-        </div>
-      )}
-
-      {loading && !error && (
-        <p className="text-sm text-slate-500 dark:text-slate-400">Loading upgrade steps…</p>
-      )}
-
-      {!loading && !error && (
-        <section className="space-y-3">
-          <div className="flex items-center gap-3">
-            <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Server Upgrade Steps
-            </h2>
-            <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-400">
-              {filtered.length} of {steps.length}
-            </span>
-          </div>
-
-          {filtered.length > 0 ? (
-            <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900/70 dark:shadow-none">
-              <table className="w-full min-w-[48rem] border-collapse text-left">
-                <thead>
-                  <tr className="border-b border-slate-200 text-xs uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                    <th scope="col" className="px-4 py-3 font-medium">Upgrade Step</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Commit Server</th>
-                    <th scope="col" className="px-4 py-3 font-medium">State</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Began</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Finished</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filtered.map((step, index) => (
-                    // Step names are not unique (deprecated placeholder steps
-                    // repeat), so the row key includes the row index.
-                    <UpgradeRow
-                      key={`${step.commitServer}:${step.upgrade}:${index}`}
-                      step={step}
-                    />
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <p className="text-sm text-slate-500 dark:text-slate-400">
-              {steps.length === 0
-                ? 'No upgrade steps reported. p4 upgrades requires super access; servers that refuse it contribute nothing here.'
-                : 'No upgrade steps match the current search or commit server filter.'}
-            </p>
-          )}
-        </section>
-      )}
-    </div>
+    <InspectorTable
+      rows={visibleSteps}
+      columns={UPGRADE_COLUMNS}
+      // Step names are not unique (deprecated placeholder steps repeat), so
+      // the row key includes the row index.
+      rowKey={(step, index) => `${step.commitServer}:${step.upgrade}:${index}`}
+      title="Server Upgrade Steps"
+      // Attribution stays visible while a single-server pill filter narrows
+      // the rows, so the column never pops in and out mid-interaction.
+      showCommitServer={uniqueCommitServers(steps.map(upgradeIdentity)).length > 1}
+      loading={loading}
+      error={error}
+      resourceLabel="upgrade steps"
+      endpoint="/api/v1/upgrades"
+      errorHint="Servers that refuse p4 upgrades (e.g. without super privileges) are reported individually; a refusing server never hides the results of the others."
+      searchPlaceholder="Search upgrade step, state…"
+      searchLabel="Search upgrade steps"
+      emptyTitle="No upgrade steps reported. p4 upgrades requires super access; servers that refuse it contribute nothing here."
+      filteredEmptyMessage="No upgrade steps match the current search or commit server filter."
+      serverFilter={
+        <CommitServerFilter
+          servers={commitServerOptions}
+          selected={selectedServers}
+          onChange={setSelectedServers}
+        />
+      }
+      onRefresh={() => {
+        void load(true);
+        void loadTopology();
+      }}
+      exportName="upgrades"
+      minWidthClass="min-w-[48rem]"
+    />
   );
 }

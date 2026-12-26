@@ -1,9 +1,10 @@
-import { Group as GroupIcon, RefreshCw, Search } from 'lucide-react';
+import { Group as GroupIcon } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import CommitServerFilter, { CommitServerBadge } from './CommitServerFilter';
+import CommitServerFilter from './CommitServerFilter';
 import { useCommitServerScope } from './CommitServerScope';
+import InspectorTable, { type InspectorColumn } from './InspectorTable';
 import type { P4Group, TopologySnapshot } from './types';
-import { groupMatchesQuery, commitServerMatches, primaryCommitServerId, uniqueCommitServers } from './utils';
+import { commitServerMatches, primaryCommitServerId, uniqueCommitServers } from './utils';
 
 /** Badge tone for a Perforce group role flag (`isSubGroup`, `isOwner`, `isUser`). */
 const ROLE_BADGE: Record<'sub-group' | 'owner' | 'user', string> = {
@@ -14,6 +15,116 @@ const ROLE_BADGE: Record<'sub-group' | 'owner' | 'user', string> = {
   user:
     'bg-violet-500/10 text-violet-700 ring-1 ring-violet-500/30 dark:bg-violet-500/15 dark:text-violet-300',
 };
+
+/** Active role labels of a group, in column order. */
+function activeRoles(group: P4Group): Array<'sub-group' | 'owner' | 'user'> {
+  return (
+    ['sub-group', 'owner', 'user'] as const
+  ).filter((role) => {
+    const active =
+      role === 'sub-group' ? group.isSubGroup : role === 'owner' ? group.isOwner : group.isUser;
+    return active === true;
+  });
+}
+
+/** Renders the group role flags as compact badges, or an em dash when none. */
+function RoleBadges({ group }: { group: P4Group }) {
+  const roles = activeRoles(group);
+  if (roles.length === 0) {
+    return <span className="text-slate-400 dark:text-slate-500">—</span>;
+  }
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1">
+      {roles.map((role) => (
+        <span
+          key={role}
+          className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium ${ROLE_BADGE[role]}`}
+        >
+          {role}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+/**
+ * Declarative `p4 -ztag groups` columns rendered through the shared
+ * `InspectorTable` (search, sorting, commit-server attribution, and export
+ * come for free).
+ */
+const GROUP_COLUMNS: InspectorColumn<P4Group>[] = [
+  {
+    key: 'group',
+    label: 'Group',
+    sortable: true,
+    render: (group) => (
+      <span className="inline-flex items-center gap-1.5 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
+        <GroupIcon className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
+        {group.group}
+      </span>
+    ),
+  },
+  {
+    key: 'roles',
+    label: 'Roles',
+    value: (group) => activeRoles(group).join(', ') || null,
+    render: (group) => <RoleBadges group={group} />,
+  },
+  {
+    key: 'maxResults',
+    label: 'Max Results',
+    sortable: true,
+    mono: true,
+    render: (group) => <NumericCell value={group.maxResults} />,
+  },
+  {
+    key: 'maxScanRows',
+    label: 'Max Scan Rows',
+    sortable: true,
+    mono: true,
+    render: (group) => <NumericCell value={group.maxScanRows} />,
+  },
+  {
+    key: 'maxLockTime',
+    label: 'Max Lock Time',
+    sortable: true,
+    mono: true,
+    render: (group) => <NumericCell value={group.maxLockTime} />,
+  },
+  {
+    key: 'maxOpenFiles',
+    label: 'Max Open Files',
+    sortable: true,
+    mono: true,
+    render: (group) => <NumericCell value={group.maxOpenFiles} />,
+  },
+  {
+    key: 'timeout',
+    label: 'Timeout',
+    sortable: true,
+    mono: true,
+    render: (group) => <NumericCell value={group.timeout} />,
+  },
+  {
+    key: 'passwordTimeout',
+    label: 'Password Timeout',
+    sortable: true,
+    mono: true,
+    render: (group) => <NumericCell value={group.passwordTimeout} />,
+  },
+  {
+    key: 'maxMemory',
+    label: 'Max Memory',
+    sortable: true,
+    mono: true,
+    render: (group) => <NumericCell value={group.maxMemory} />,
+  },
+  {
+    key: 'user',
+    label: 'User',
+    render: (group) => <OptionalCell value={group.user} />,
+  },
+];
 
 /** Renders an optional string field, falling back to an em-dash like the other views. */
 function OptionalCell({ value }: { value: string | null }) {
@@ -31,74 +142,10 @@ function NumericCell({ value }: { value: number | null }) {
   return <span>{value.toLocaleString()}</span>;
 }
 
-function GroupRow({ group }: { group: P4Group }) {
-  const roles: Array<{ label: 'sub-group' | 'owner' | 'user'; active: boolean | null }> = [
-    { label: 'sub-group', active: group.isSubGroup },
-    { label: 'owner', active: group.isOwner },
-    { label: 'user', active: group.isUser },
-  ];
-  return (
-    <tr className="border-b border-slate-200 last:border-b-0 dark:border-slate-800/80">
-      <td className="whitespace-nowrap px-4 py-3">
-        <span className="inline-flex items-center gap-1.5 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
-          <GroupIcon className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
-          {group.group}
-        </span>
-      </td>
-      <td className="whitespace-nowrap px-4 py-3">
-        <CommitServerBadge commitServer={group.commitServer} />
-      </td>
-      <td className="whitespace-nowrap px-4 py-3">
-        <span className="inline-flex flex-wrap items-center gap-1">
-          {roles.some((role) => role.active === true) ? (
-            roles
-              .filter((role) => role.active === true)
-              .map((role) => (
-                <span
-                  key={role.label}
-                  className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium ${ROLE_BADGE[role.label]}`}
-                >
-                  {role.label}
-                </span>
-              ))
-          ) : (
-            <span className="text-slate-400 dark:text-slate-500">—</span>
-          )}
-        </span>
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-slate-700 dark:text-slate-300">
-        <NumericCell value={group.maxResults} />
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-slate-700 dark:text-slate-300">
-        <NumericCell value={group.maxScanRows} />
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-slate-700 dark:text-slate-300">
-        <NumericCell value={group.maxLockTime} />
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-slate-700 dark:text-slate-300">
-        <NumericCell value={group.maxOpenFiles} />
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-slate-700 dark:text-slate-300">
-        <NumericCell value={group.timeout} />
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-slate-700 dark:text-slate-300">
-        <NumericCell value={group.passwordTimeout} />
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-slate-700 dark:text-slate-300">
-        <NumericCell value={group.maxMemory} />
-      </td>
-      <td className="whitespace-nowrap px-4 py-3 text-sm text-slate-700 dark:text-slate-300">
-        <OptionalCell value={group.user} />
-      </td>
-    </tr>
-  );
-}
-
 export default function GroupsView() {
   const [groups, setGroups] = useState<P4Group[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [search, setSearch] = useState('');
   // Selected commit server IDs (empty = All); options are discovered from the
   // topology plus the loaded groups.
   // Selection is owned by the global app-shell scope (top-bar selector +
@@ -230,113 +277,50 @@ export default function GroupsView() {
     [groups, knownGroupServers, topologyServers],
   );
 
-  const query = search.trim().toLowerCase();
-  const filtered = useMemo(
-    () =>
-      groups.filter(
-        (group) => commitServerMatches(group, selectedServers) && groupMatchesQuery(group, query),
-      ),
-    [groups, selectedServers, query],
+  // Server selection is applied client-side as well, so pills stay effective
+  // while a filtered request is in flight.
+  const visibleGroups = useMemo(
+    () => groups.filter((group) => commitServerMatches(group, selectedServers)),
+    [groups, selectedServers],
   );
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="relative w-full sm:max-w-xs">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
-          <input
-            type="search"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search group, user…"
-            aria-label="Search Perforce groups"
-            className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500/50 focus:outline-none focus:ring-1 focus:ring-indigo-500/30 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-100 dark:placeholder:text-slate-500"
-          />
-        </div>
-        <button
-          type="button"
-          onClick={() => {
-            // Explicit user refresh must bypass the backend cache TTL.
-            void load(true);
-            void loadTopology();
-          }}
-          className="inline-flex items-center gap-1.5 self-start rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
-      </div>
-
-      <CommitServerFilter
-        servers={commitServerOptions}
-        selected={selectedServers}
-        onChange={setSelectedServers}
-      />
-
-      {error && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-700 dark:text-rose-200">
-          Unable to load Perforce groups from <code className="font-mono">/api/v1/groups</code>:{' '}
-          {error}
-        </div>
-      )}
-
-      {loading && !error && (
-        <p className="text-sm text-slate-500 dark:text-slate-400">Loading groups…</p>
-      )}
-
-      {!loading && !error && (
-        <section className="space-y-3">
-          <div className="flex items-center gap-3">
-            <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Perforce Groups
-            </h2>
-            <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-400">
-              {filtered.length} of {groups.length}
-            </span>
-          </div>
-
-          {filtered.length > 0 ? (
-            <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900/70 dark:shadow-none">
-              <table className="w-full min-w-[62rem] border-collapse text-left">
-                <thead>
-                  <tr className="border-b border-slate-200 text-xs uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                    <th scope="col" className="px-4 py-3 font-medium">Group</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Commit Server</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Roles</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Max Results</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Max Scan Rows</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Max Lock Time</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Max Open Files</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Timeout</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Password Timeout</th>
-                    <th scope="col" className="px-4 py-3 font-medium">Max Memory</th>
-                    <th scope="col" className="px-4 py-3 font-medium">User</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filtered.map((group) => (
-                    <GroupRow key={`${group.commitServer}:${group.group}`} group={group} />
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <div className="space-y-1">
-              <p className="text-sm text-slate-500 dark:text-slate-400">
-                {groups.length === 0
-                  ? 'No Perforce groups found.'
-                  : 'No groups match the current search or commit server filter.'}
-              </p>
-              {groups.length === 0 && (
-                <p className="text-xs text-slate-400 dark:text-slate-500">
-                  Some commit servers may restrict <code className="font-mono">p4 groups</code> to
-                  super/admin users; those servers are skipped without affecting the others.
-                </p>
-              )}
-            </div>
-          )}
-        </section>
-      )}
-    </div>
+    <InspectorTable
+      rows={visibleGroups}
+      columns={GROUP_COLUMNS}
+      rowKey={(group) => `${group.commitServer}:${group.group}`}
+      title="Perforce Groups"
+      // Attribution stays visible while a single-server pill filter narrows
+      // the rows, so the column never pops in and out mid-interaction.
+      showCommitServer={uniqueCommitServers(groups).length > 1}
+      loading={loading}
+      error={error}
+      resourceLabel="Perforce groups"
+      endpoint="/api/v1/groups"
+      searchPlaceholder="Search group, user…"
+      searchLabel="Search Perforce groups"
+      emptyTitle="No Perforce groups found."
+      emptyHint={
+        <>
+          Some commit servers may restrict <code className="font-mono">p4 groups</code> to
+          super/admin users; those servers are skipped without affecting the others.
+        </>
+      }
+      filteredEmptyMessage="No groups match the current search or commit server filter."
+      serverFilter={
+        <CommitServerFilter
+          servers={commitServerOptions}
+          selected={selectedServers}
+          onChange={setSelectedServers}
+        />
+      }
+      onRefresh={() => {
+        // Explicit user refresh must bypass the backend cache TTL.
+        void load(true);
+        void loadTopology();
+      }}
+      exportName="groups"
+      minWidthClass="min-w-[62rem]"
+    />
   );
 }
