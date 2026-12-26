@@ -5,9 +5,9 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
     validate_commit_group_label, validate_depot_name, validate_sizes_path, Changelist,
-    ClientWorkspace, Depot, HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult,
-    Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
+    ClientWorkspace, Depot, HealthStatus, Label, License, MonitorProcess, P4Client, P4Error,
+    P4Group, P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole,
+    SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -1364,6 +1364,48 @@ pub fn user_from_record(record: &HashMap<String, String>) -> Option<P4User> {
     })
 }
 
+/// Maps one `p4 -ztag labels` record onto a typed [`Label`], preserving every
+/// field reported by real `p4 -ztag labels` output.
+///
+/// Real servers report `"not set"` descriptions, `"not counted"` access
+/// counts, and may omit `Type`/`Options` entirely, so those stay optional.
+/// Records without a `Label` name are skipped. [`Label::commit_server`] is
+/// stamped by the multi-commit fan-out in
+/// [`P4Client::list_labels`](super::P4Client::list_labels).
+pub fn label_from_record(record: &HashMap<String, String>) -> Option<Label> {
+    let name = ztag_field(record, &["Label", "label", "Name"])?;
+    if name.is_empty() {
+        return None;
+    }
+    // `p4 labels` spells the description field `Description` (multiline-safe
+    // through `parse_ztag`) and reports `"not set"` when no description exists.
+    let description = ztag_field(record, &["Description", "description", "Desc"])
+        .filter(|description| !description.eq_ignore_ascii_case("not set"))
+        .map(str::to_string);
+    // `AccessCount` reports the literal `"not counted"` when access counting
+    // is disabled; treat that (and unparseable values) as absent.
+    let access_count = ztag_field(record, &["AccessCount", "accessCount", "accesscount"])
+        .and_then(|count| count.parse::<u64>().ok());
+    Some(Label {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        name: name.to_string(),
+        owner: ztag_field(record, &["Owner", "owner"])
+            .unwrap_or("<unspecified>")
+            .to_string(),
+        description,
+        label_type: ztag_field(record, &["Type", "type", "LabelType", "labelType"])
+            .map(str::to_string),
+        update: ztag_field(record, &["Update", "update"])
+            .and_then(|update| update.parse::<u64>().ok()),
+        access: ztag_field(record, &["Access", "access"])
+            .and_then(|access| access.parse::<u64>().ok()),
+        access_count,
+        options: ztag_field(record, &["Options", "options"]).map(str::to_string),
+    })
+}
+
 /// Maps one `p4 -ztag clients` record onto a typed [`ClientWorkspace`],
 /// mirroring the complete field set real `p4 -ztag clients` output reports:
 /// `client`, `Owner`, `Host`, `Root`, `Stream`, `Description`, `Options`,
@@ -2200,6 +2242,76 @@ impl P4Client for CliP4Client {
         Ok(users)
     }
 
+    /// Lists labels across every configured commit server concurrently
+    /// (Parallelize-First), tagging each label with the `ServerID` of the
+    /// connection it came from.
+    ///
+    /// `p4 labels` is super/admin-only on many installations; a denied (or
+    /// otherwise failing) commit server is logged and skipped so the other
+    /// commit servers' labels are still returned.
+    async fn list_labels(&self, commit_servers: Option<&[String]>) -> Result<Vec<Label>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            queries.spawn(async move {
+                let outcome = client.run_ztag(target.port.as_deref(), &["labels"]).await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(
+                joined.map_err(|err| {
+                    P4Error::CommandFailed(format!("p4 labels probe failed: {err}"))
+                })?,
+            );
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut labels = Vec::new();
+        let mut seen = HashSet::new();
+        for (_, target, outcome) in ordered {
+            let records = match outcome {
+                Ok(records) => records,
+                Err(err) => {
+                    // `p4 labels` is super/admin-only on many installations;
+                    // a denied (or otherwise failing) commit server must not
+                    // break the other servers' labels: log and skip.
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag labels failed; skipping this commit server"
+                    );
+                    continue;
+                }
+            };
+            for record in &records {
+                let Some(mut label) = label_from_record(record) else {
+                    continue;
+                };
+                label.commit_server.clone_from(&target.id);
+                label.commit_group.clone_from(&target.commit_group);
+                label.server_id.clone_from(&target.id);
+                if seen.insert((target.id.clone(), label.name.clone())) {
+                    labels.push(label);
+                }
+            }
+        }
+        Ok(labels)
+    }
+
     /// Runs `p4 -ztag clients` concurrently across every configured commit
     /// server (Parallelize-First) and merges the results, tagging each client
     /// workspace with the `ServerID` of the connection it came from.
@@ -2483,12 +2595,12 @@ mod tests {
     use super::{
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
         depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
-        license_from_record, merge_licenses, monitor_from_record, node_from_info,
-        parse_protect_entry, parse_ztag, path_size_from_record, protect_table_from_record,
-        resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
-        server_role_from_services, server_role_from_type, stream_from_record, trigger_from_entry,
-        triggers_from_record, upgrade_from_record, user_from_record, CommitServerTarget,
-        HealthStatus, ServerRole,
+        label_from_record, license_from_record, merge_licenses, monitor_from_record,
+        node_from_info, parse_protect_entry, parse_ztag, path_size_from_record,
+        protect_table_from_record, resolve_commit_group_target, server_node_from_record,
+        server_role_from_service_token, server_role_from_services, server_role_from_type,
+        stream_from_record, trigger_from_entry, triggers_from_record, upgrade_from_record,
+        user_from_record, CommitServerTarget, HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -3578,6 +3690,66 @@ Reviewed-by: QA. Fixes #4812.
     fn user_from_record_skips_records_without_a_user_name() {
         let record = HashMap::from([("Update".to_string(), "1740000000".to_string())]);
         assert!(user_from_record(&record).is_none());
+    }
+
+    /// Realistic `p4 -ztag labels` fixture: one fully populated global label
+    /// and one minimal label whose `Description` is `"not set"`, whose
+    /// `AccessCount` is `"not counted"`, and which omits `Type`/`Options`
+    /// entirely — shaped like verbatim server output.
+    const LABELS_FIXTURE: &str = "\
+... Label R2026_1_golden
+... Owner bruno
+... Description Golden build labels for R2026_1
+... Type global
+... Update 1740000000
+... Access 1740086400
+... AccessCount 4521
+... Options ui unlocked
+
+... Label REL_2025_2
+... Owner build-service
+... Description not set
+... Type global
+... Update 1736480000
+... Access not counted
+... AccessCount not counted
+";
+
+    #[test]
+    fn parses_ztag_label_records() {
+        let records = parse_ztag(LABELS_FIXTURE);
+        assert_eq!(records.len(), 2);
+
+        let golden = label_from_record(&records[0]).expect("R2026_1_golden");
+        assert_eq!(golden.name, "R2026_1_golden");
+        assert_eq!(golden.owner, "bruno");
+        assert_eq!(
+            golden.description.as_deref(),
+            Some("Golden build labels for R2026_1")
+        );
+        assert_eq!(golden.label_type.as_deref(), Some("global"));
+        assert_eq!(golden.update, Some(1_740_000_000));
+        assert_eq!(golden.access, Some(1_740_086_400));
+        assert_eq!(golden.access_count, Some(4_521));
+        assert_eq!(golden.options.as_deref(), Some("ui unlocked"));
+
+        // `"not set"` descriptions and `"not counted"` access counters stay
+        // `None` instead of failing the record; omitted fields stay `None`.
+        let release = label_from_record(&records[1]).expect("REL_2025_2");
+        assert_eq!(release.name, "REL_2025_2");
+        assert_eq!(release.owner, "build-service");
+        assert_eq!(release.description, None);
+        assert_eq!(release.label_type.as_deref(), Some("global"));
+        assert_eq!(release.update, Some(1_736_480_000));
+        assert_eq!(release.access, None);
+        assert_eq!(release.access_count, None);
+        assert_eq!(release.options, None);
+    }
+
+    #[test]
+    fn label_from_record_skips_records_without_a_label_name() {
+        let record = HashMap::from([("Owner".to_string(), "bruno".to_string())]);
+        assert!(label_from_record(&record).is_none());
     }
 
     /// Realistic `p4 -ztag clients` fixture shaped like verbatim server
@@ -4942,6 +5114,20 @@ esac"#
     '... Type regular' '... AuthMethod ldap' ;;
   esac
   ;;
+*labels*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... Label R2026_1_golden' '... Owner bruno' '... Description Golden build labels' \
+    '... Type global' '... Update 1740000000' '... Access 1740086400' \
+    '... AccessCount 4521' '... Options ui unlocked' \
+    '... Label US_WEST_REL' '... Owner alice' '... Description not set' \
+    '... Type global' '... Update 1739000000' '... AccessCount not counted' ;;
+  *) printf '%s\n' \
+    '... Label EU_HOTFIX' '... Owner franz' '... Description EU hotfix train' \
+    '... Type global' '... Update 1739500000' '... Access 1740000000' \
+    '... AccessCount 812' ;;
+  esac
+  ;;
 *clients*)
   case "$*" in
   *p4a*) printf '%s\n' \
@@ -5179,6 +5365,110 @@ esac"#,
             let users = client.list_users(None).await.expect("users");
             let users: Vec<&str> = users.iter().map(|user| user.user.as_str()).collect();
             assert_eq!(users, vec!["alice"]);
+        }
+
+        /// `list_labels` shells out to `p4 -ztag labels` on every configured
+        /// commit server, tagging each label with the `ServerID` of the
+        /// connection it came from, preserving the full field set, and
+        /// honoring `commitServer` filters.
+        #[tokio::test]
+        async fn list_labels_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_p4("multi-commit-labels"));
+
+            let labels = client.list_labels(None).await.expect("labels");
+            let labels: Vec<(&str, &str)> = labels
+                .iter()
+                .map(|label| (label.name.as_str(), label.commit_server.as_str()))
+                .collect();
+            // Results are re-ordered by configured port index, so commit-a's
+            // labels always precede commit-b's regardless of completion order.
+            assert_eq!(
+                labels,
+                vec![
+                    ("R2026_1_golden", "commit-a"),
+                    ("US_WEST_REL", "commit-a"),
+                    ("EU_HOTFIX", "commit-b"),
+                ]
+            );
+
+            // The complete `p4 -ztag labels` field set survives parsing.
+            let golden = client
+                .list_labels(None)
+                .await
+                .expect("labels")
+                .into_iter()
+                .find(|label| label.name == "R2026_1_golden")
+                .expect("R2026_1_golden");
+            assert_eq!(golden.owner, "bruno");
+            assert_eq!(golden.description.as_deref(), Some("Golden build labels"));
+            assert_eq!(golden.label_type.as_deref(), Some("global"));
+            assert_eq!(golden.update, Some(1_740_000_000));
+            assert_eq!(golden.access, Some(1_740_086_400));
+            assert_eq!(golden.access_count, Some(4_521));
+            assert_eq!(golden.options.as_deref(), Some("ui unlocked"));
+            // Composite commit-server identity is stamped per connection.
+            assert_eq!(golden.commit_group, "commit-a");
+            assert_eq!(golden.server_id, "commit-a");
+
+            // `"not set"` / `"not counted"` placeholders and omitted fields
+            // stay `None`.
+            let us_west = client
+                .list_labels(None)
+                .await
+                .expect("labels")
+                .into_iter()
+                .find(|label| label.name == "US_WEST_REL")
+                .expect("US_WEST_REL");
+            assert_eq!(us_west.description, None);
+            assert_eq!(us_west.access, None);
+            assert_eq!(us_west.access_count, None);
+            assert_eq!(us_west.options, None);
+
+            // `commitServer` filters narrow the fan-out; an empty filter list
+            // and unknown identifiers match nothing.
+            let filtered = client
+                .list_labels(Some(&filters("commit-b")))
+                .await
+                .expect("filtered labels");
+            let names: Vec<&str> = filtered.iter().map(|label| label.name.as_str()).collect();
+            assert_eq!(names, vec!["EU_HOTFIX"]);
+            assert!(client.list_labels(Some(&[])).await.unwrap().is_empty());
+            assert!(client
+                .list_labels(Some(&filters("commit-zzz")))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        /// A commit server that denies `p4 labels` (protected installation,
+        /// non-super/non-admin connection) must not fail the whole request:
+        /// the other commit servers' labels are still returned.
+        #[tokio::test]
+        async fn list_labels_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "labels-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*labels*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... Label R2026_1_golden' '... Owner bruno' ;;
+  *) echo 'User not authorized to run this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let labels = client.list_labels(None).await.expect("labels");
+            let names: Vec<&str> = labels.iter().map(|label| label.name.as_str()).collect();
+            assert_eq!(names, vec!["R2026_1_golden"]);
         }
 
         /// `list_clients` shells out to `p4 -ztag clients` on every configured

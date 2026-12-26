@@ -11,6 +11,7 @@ import {
   formatTimestamp,
   formatUptime,
   groupMatchesQuery,
+  labelMatchesQuery,
   licenseMatchesQuery,
   monitorMatchesQuery,
   protectEntryMatchesQuery,
@@ -24,6 +25,7 @@ import {
 import type {
   Changelist,
   ClientWorkspace,
+  Label,
   License,
   MonitorProcess,
   P4Group,
@@ -375,6 +377,47 @@ describe('userMatchesQuery', () => {
     const sparse = user({ email: null, fullName: null, userType: null, authMethod: null });
     expect(userMatchesQuery(sparse, 'alice')).toBe(true);
     expect(userMatchesQuery(sparse, 'example.com')).toBe(false);
+  });
+});
+
+describe('labelMatchesQuery', () => {
+  const label = (overrides: Partial<Label> = {}): Label => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    name: 'R2026_1_golden',
+    owner: 'alice',
+    description: 'Golden build labels for the R2026_1 milestone.',
+    labelType: 'global',
+    update: 1_738_150_000,
+    access: 1_740_086_400,
+    accessCount: 4_521,
+    options: 'ui unlocked',
+    ...overrides,
+  });
+
+  it('matches every label when the query is empty or blank', () => {
+    expect(labelMatchesQuery(label(), '')).toBe(true);
+    expect(labelMatchesQuery(label(), '   ')).toBe(true);
+  });
+
+  it('matches label name, owner, type, description, and options case-insensitively', () => {
+    const entry = label();
+    expect(labelMatchesQuery(entry, 'GOLDEN')).toBe(true);
+    expect(labelMatchesQuery(entry, 'alice')).toBe(true);
+    expect(labelMatchesQuery(entry, 'GLOBAL')).toBe(true);
+    expect(labelMatchesQuery(entry, 'milestone')).toBe(true);
+    expect(labelMatchesQuery(entry, 'unlocked')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(labelMatchesQuery(label(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates labels with missing optional fields', () => {
+    const sparse = label({ description: null, labelType: null, options: null });
+    expect(labelMatchesQuery(sparse, 'r2026')).toBe(true);
+    expect(labelMatchesQuery(sparse, 'milestone')).toBe(false);
   });
 });
 

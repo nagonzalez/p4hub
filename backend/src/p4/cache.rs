@@ -34,7 +34,7 @@ use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 use super::{
-    Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
+    Changelist, ClientWorkspace, Depot, Label, License, MonitorProcess, P4Client, P4Error, P4Group,
     P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
     UpgradeStep,
 };
@@ -73,6 +73,7 @@ pub struct CacheTtls {
     pub changes: Duration,
     pub triggers: Duration,
     pub users: Duration,
+    pub labels: Duration,
     pub clients: Duration,
     pub groups: Duration,
     pub upgrades: Duration,
@@ -86,10 +87,11 @@ impl Default for CacheTtls {
             streams: Duration::from_secs(30),
             changes: Duration::from_secs(10),
             triggers: Duration::from_secs(30),
-            // User accounts change far less frequently than changelists or
-            // streams, so they get the longest default TTL. Client workspaces
-            // and groups are similarly slow-moving data and share the TTL.
+            // User accounts, labels, client workspaces, and groups change far
+            // less frequently than changelists or streams, so they get the
+            // longest default TTL.
             users: Duration::from_secs(300),
+            labels: Duration::from_secs(300),
             clients: Duration::from_secs(300),
             groups: Duration::from_secs(300),
             // Server upgrade steps change only around server upgrades, so
@@ -110,6 +112,7 @@ impl CacheTtls {
             changes: env_duration("P4HUB_CACHE_TTL_CHANGES_SECS", 10),
             triggers: env_duration("P4HUB_CACHE_TTL_TRIGGERS_SECS", 30),
             users: env_duration("P4HUB_CACHE_TTL_USERS_SECS", 300),
+            labels: env_duration("P4HUB_CACHE_TTL_LABELS_SECS", 300),
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
             groups: env_duration("P4HUB_CACHE_TTL_GROUPS_SECS", 300),
             upgrades: env_duration("P4HUB_CACHE_TTL_UPGRADES_SECS", 300),
@@ -1213,6 +1216,20 @@ impl CachedP4Client {
         .await
     }
 
+    pub async fn list_labels_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<Label>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached("labels", &params, self.ttls.labels, refresh, move || {
+            let servers = servers.clone();
+            async move { self.inner.list_labels(servers.as_deref()).await }
+        })
+        .await
+    }
+
     pub async fn list_clients_cached(
         &self,
         commit_servers: Option<&[String]>,
@@ -1265,7 +1282,7 @@ impl CachedP4Client {
     }
 
     /// Invalidates every cached entry belonging to this provider (topology,
-    /// depots, streams, changes, and users).
+    /// depots, streams, changes, users, and labels).
     pub async fn invalidate_all(&self) {
         let prefix = format!("p4hub:{}:", self.inner.provider_name());
         self.store.invalidate_prefix(&prefix).await;
@@ -1338,6 +1355,12 @@ impl P4Client for CachedP4Client {
 
     async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error> {
         self.list_users_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_labels(&self, commit_servers: Option<&[String]>) -> Result<Vec<Label>, P4Error> {
+        self.list_labels_cached(commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1501,6 +1524,15 @@ mod tests {
             &self,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<P4User>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_labels(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<Label>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
@@ -2470,47 +2502,48 @@ mod tests {
         assert_eq!(outcome, CacheOutcome::Miss);
         let (_, outcome, _) = client.list_users_cached(None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
-        assert_eq!(inner.calls(), 4);
-
-        // Users are keyed by their own endpoint name: repeating the same
-        // filter set is a hit without touching the inner client.
-        let (_, outcome, _) = client.list_users_cached(None, false).await.unwrap();
-        assert_eq!(outcome, CacheOutcome::Hit);
-        assert_eq!(inner.calls(), 4);
-
-        // Clients are keyed by their own endpoint name too.
+        let (_, outcome, _) = client.list_labels_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
         let (_, outcome, _) = client.list_clients_cached(None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
-        assert_eq!(inner.calls(), 5);
+        assert_eq!(inner.calls(), 6);
+
+        // Users, labels, and clients are keyed by their own endpoint names:
+        // repeating the same filter set is a hit without touching the inner
+        // client.
+        let (_, outcome, _) = client.list_users_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        let (_, outcome, _) = client.list_labels_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
         let (_, outcome, _) = client.list_clients_cached(None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
-        assert_eq!(inner.calls(), 5);
+        assert_eq!(inner.calls(), 6);
 
         // Upgrade steps are keyed by their own endpoint name as well: the
         // first load misses, an identical filter set hits, and a different
         // `commitServer` filter is a different cache key.
         let (_, outcome, _) = client.list_upgrades_cached(None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
-        assert_eq!(inner.calls(), 6);
+        assert_eq!(inner.calls(), 7);
         let (_, outcome, _) = client.list_upgrades_cached(None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
-        assert_eq!(inner.calls(), 6);
+        assert_eq!(inner.calls(), 7);
         let filtered = vec!["commit-a".to_string()];
         let (_, outcome, _) = client
             .list_upgrades_cached(Some(&filtered), false)
             .await
             .unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
-        assert_eq!(inner.calls(), 7);
+        assert_eq!(inner.calls(), 8);
 
         // `?refresh=true` bypasses the cached read (BYPASS) while still
         // refreshing the entry for subsequent normal loads.
         let (_, outcome, _) = client.list_upgrades_cached(None, true).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Bypass);
-        assert_eq!(inner.calls(), 8);
+        assert_eq!(inner.calls(), 9);
         let (_, outcome, _) = client.list_upgrades_cached(None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
-        assert_eq!(inner.calls(), 8);
+        assert_eq!(inner.calls(), 9);
     }
 
     #[tokio::test]
@@ -2631,6 +2664,7 @@ mod tests {
         assert_eq!(ttls.changes, Duration::from_secs(10));
         assert_eq!(ttls.triggers, Duration::from_secs(30));
         assert_eq!(ttls.users, Duration::from_secs(300));
+        assert_eq!(ttls.labels, Duration::from_secs(300));
         assert_eq!(ttls.clients, Duration::from_secs(300));
         assert_eq!(ttls.groups, Duration::from_secs(300));
     }

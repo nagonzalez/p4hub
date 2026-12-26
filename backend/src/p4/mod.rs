@@ -250,6 +250,40 @@ pub struct Changelist {
     pub description: String,
 }
 
+/// A Helix Core label as reported by `p4 -ztag labels`, tagged with the
+/// commit server that reported it.
+///
+/// Mirrors the complete field set real `p4 -ztag labels` output can report.
+/// `Option` fields are those real servers omit or report as `"not set"` /
+/// `"not counted"` (description, type, access counts, options).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Label {
+    /// Identifier of the commit server that reported this label (`ServerID`).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this label's commit server belongs to.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this label.
+    pub server_id: String,
+    /// Label name reported by `p4 -ztag labels`.
+    pub name: String,
+    /// User who owns the label; `"<unspecified>"` when the server reports none.
+    pub owner: String,
+    /// Label description; `null` when the server omits it or reports `"not set"`.
+    pub description: Option<String>,
+    /// Label type (`global`, `partial`, `partial-shared`); `null` when not reported.
+    pub label_type: Option<String>,
+    /// Last update time (unix epoch seconds) reported by `p4 -ztag labels`.
+    pub update: Option<u64>,
+    /// Last access time (unix epoch seconds) reported by `p4 -ztag labels`.
+    pub access: Option<u64>,
+    /// Number of times the label has been used; `null` when the server
+    /// reports `"not counted"` or access counting is disabled.
+    pub access_count: Option<u64>,
+    /// Space-separated label options (e.g. `ui unlocked`); `null` when unset.
+    pub options: Option<String>,
+}
+
 /// A read-only per-path summary reported by `p4 -ztag sizes -s`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1047,6 +1081,12 @@ pub trait P4Client: Send + Sync {
     /// `commit_servers` optionally limits the fan-out to the given commit
     /// server identifiers; `None` queries every configured server.
     async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error>;
+    /// Lists labels across every configured commit server, each attributed to
+    /// the commit server that reported it.
+    ///
+    /// `commit_servers` optionally limits the fan-out to the given commit
+    /// server identifiers; `None` queries every configured server.
+    async fn list_labels(&self, commit_servers: Option<&[String]>) -> Result<Vec<Label>, P4Error>;
     /// Lists Perforce client workspaces across every configured commit server,
     /// each attributed to the commit server that reported it.
     ///

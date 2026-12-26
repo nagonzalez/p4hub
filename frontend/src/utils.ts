@@ -1,6 +1,7 @@
 import type {
   Changelist,
   ClientWorkspace,
+  Label,
   License,
   MonitorProcess,
   P4Group,
@@ -192,6 +193,20 @@ export function userMatchesQuery(user: P4User, query: string): boolean {
     (user.fullName?.toLowerCase().includes(needle) ?? false) ||
     (user.userType?.toLowerCase().includes(needle) ?? false) ||
     (user.authMethod?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/** Case-insensitive label search across name, owner, type, description, and options. */
+export function labelMatchesQuery(label: Label, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    label.name.toLowerCase().includes(needle) ||
+    label.owner.toLowerCase().includes(needle) ||
+    (label.labelType?.toLowerCase().includes(needle) ?? false) ||
+    (label.description?.toLowerCase().includes(needle) ?? false) ||
+    (label.options?.toLowerCase().includes(needle) ?? false)
   );
 }
 

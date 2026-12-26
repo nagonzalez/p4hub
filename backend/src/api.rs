@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
-    normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, License, MonitorProcess,
-    P4Client, P4Error, P4Group, P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream,
-    TopologySnapshot, Trigger, UpgradeStep,
+    normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, Label, License,
+    MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectTable,
+    SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -72,6 +72,7 @@ pub struct CacheTtlResponse {
     pub changes_secs: u64,
     pub triggers_secs: u64,
     pub users_secs: u64,
+    pub labels_secs: u64,
     pub clients_secs: u64,
     pub groups_secs: u64,
     pub upgrades_secs: u64,
@@ -98,6 +99,7 @@ fn cache_status(client: &CachedP4Client) -> CacheStatusResponse {
             changes_secs: ttls.changes.as_secs(),
             triggers_secs: ttls.triggers.as_secs(),
             users_secs: ttls.users.as_secs(),
+            labels_secs: ttls.labels.as_secs(),
             clients_secs: ttls.clients.as_secs(),
             groups_secs: ttls.groups.as_secs(),
             upgrades_secs: ttls.upgrades.as_secs(),
@@ -315,6 +317,33 @@ pub async fn users(
     Ok((cache_headers(outcome, backend), Json(users)))
 }
 
+/// Lists labels across every configured commit server.
+///
+/// Supports the shared `?commitServer=` / `?commitGroup=` filters and
+/// `?refresh=true` cache bypass like every other cached GET endpoint. A
+/// commit server that denies `p4 labels` (insufficient super/admin
+/// permissions) is skipped by the provider instead of failing the whole
+/// request.
+pub async fn labels(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<Label>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (labels, outcome, backend) = state
+        .p4
+        .list_labels_cached(commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(labels)))
+}
+
 /// Lists Perforce client workspaces across every configured commit server.
 ///
 /// Strictly read-only (`p4 -ztag clients`): never invokes interactive or
@@ -485,6 +514,12 @@ pub async fn license(
         .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))
 }
 
+/// Lists monitored Perforce server processes across every configured commit
+/// server, merged newest-first.
+///
+/// Strictly read-only (`p4 -ztag monitor show -a -l`): no cache, so no
+/// `?refresh=`; the shared `?commitServer=` / `?commitGroup=` filters are the
+/// only query parameters.
 pub async fn monitor(
     State(state): State<AppState>,
     Query(query): Query<CommitServerQuery>,

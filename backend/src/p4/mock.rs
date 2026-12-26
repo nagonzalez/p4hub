@@ -7,7 +7,7 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
     validate_depot_name, validate_sizes_path, Changelist, ClientWorkspace, Depot, HealthStatus,
-    License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectEntry,
+    Label, License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectEntry,
     ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
     UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
@@ -1181,6 +1181,93 @@ fn mock_users() -> Vec<P4User> {
     ]
 }
 
+/// Realistic Perforce labels spanning both mock commit servers, mirroring the
+/// complete `p4 -ztag labels` field set. Labels owned by release engineering
+/// carry the optional `Options` field; build-train labels omit it the way
+/// real servers do for unoptioned labels.
+fn mock_labels() -> Vec<Label> {
+    vec![
+        Label {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            name: "R2026_1_golden".into(),
+            owner: "alice".into(),
+            description: Some("Golden build labels for the R2026_1 milestone.".into()),
+            label_type: Some("global".into()),
+            update: Some(1_738_150_000),
+            access: Some(1_740_086_400),
+            access_count: Some(4_521),
+            options: Some("ui unlocked".into()),
+        },
+        Label {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            name: "US_WEST_REL".into(),
+            owner: "build-service".into(),
+            description: None,
+            label_type: Some("global".into()),
+            update: Some(1_736_480_000),
+            access: Some(1_740_172_800),
+            access_count: Some(128_402),
+            options: None,
+        },
+        Label {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            name: "GAME_HOTFIX".into(),
+            owner: "bob".into(),
+            description: Some("Hotfix train for the mainline game depot.".into()),
+            label_type: Some("global".into()),
+            update: Some(1_739_654_400),
+            access: Some(1_739_900_000),
+            access_count: Some(3_987),
+            options: Some("ui".into()),
+        },
+        Label {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            name: "EU_HOTFIX".into(),
+            owner: "franz".into(),
+            description: Some("EU content hotfix train for the spec depot.".into()),
+            label_type: Some("global".into()),
+            update: Some(1_739_568_000),
+            access: Some(1_740_172_800),
+            access_count: Some(2_905),
+            options: None,
+        },
+        Label {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            name: "SPEC_REVIEW_2026_1".into(),
+            owner: "lena".into(),
+            description: Some("Labels the regionalized spec forms review snapshot.".into()),
+            label_type: Some("global".into()),
+            update: Some(1_739_200_000),
+            access: Some(1_739_568_000),
+            access_count: Some(1_243),
+            options: Some("ui locked".into()),
+        },
+        Label {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            name: "CI_BASELINE".into(),
+            owner: "ci-runner".into(),
+            description: None,
+            label_type: None,
+            update: Some(1_736_480_000),
+            access: Some(1_740_172_800),
+            access_count: None,
+            options: None,
+        },
+    ]
+}
+
 /// Realistic Perforce client workspaces spanning both mock commit servers,
 /// mirroring the complete `p4 -ztag clients` field set. Workspace names match
 /// the `client` values on the changelists above; stream-fed workspaces carry
@@ -1546,6 +1633,17 @@ impl P4Client for MockP4Client {
             .map(|mut user| {
                 user.commit_group = self.commit_group_for(&user.commit_server);
                 user
+            })
+            .collect())
+    }
+
+    async fn list_labels(&self, commit_servers: Option<&[String]>) -> Result<Vec<Label>, P4Error> {
+        Ok(mock_labels()
+            .into_iter()
+            .filter(|label| self.matches_filter(&label.commit_server, commit_servers))
+            .map(|mut label| {
+                label.commit_group = self.commit_group_for(&label.commit_server);
+                label
             })
             .collect())
     }
@@ -2079,6 +2177,67 @@ mod tests {
         assert!(client.list_users(Some(&[])).await.unwrap().is_empty());
         assert!(client
             .list_users(filters(Some("commit-ap-south")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// Every mock label is attributed to one of the two mock commit servers,
+    /// carries the full `p4 -ztag labels` field set (including the optional
+    /// fields servers report as `"not set"` / `"not counted"` or omit), and
+    /// answers to `commitServer` filters spelled either as the `ServerID` or
+    /// the `p4` server name.
+    #[tokio::test]
+    async fn mock_labels_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client::default();
+        let labels = client.list_labels(None).await.expect("labels");
+        assert_eq!(labels.len(), 6);
+        for label in &labels {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == label.commit_server),
+                "unattributed label {}",
+                label.name
+            );
+            assert_eq!(label.commit_group, label.commit_server);
+            assert_eq!(label.server_id, label.commit_server);
+        }
+        let us_west: Vec<&str> = labels
+            .iter()
+            .filter(|label| label.commit_server == COMMIT_US_WEST)
+            .map(|label| label.name.as_str())
+            .collect();
+        assert_eq!(
+            us_west,
+            vec!["R2026_1_golden", "US_WEST_REL", "GAME_HOTFIX"]
+        );
+
+        // Optional fields servers omit or report as "not set"/"not counted"
+        // stay `None` instead of failing the record.
+        let baseline = labels
+            .iter()
+            .find(|label| label.name == "CI_BASELINE")
+            .expect("CI_BASELINE");
+        assert_eq!(baseline.description, None);
+        assert_eq!(baseline.label_type, None);
+        assert_eq!(baseline.access_count, None);
+        assert_eq!(baseline.options, None);
+
+        // `commitServer` filters accept the ServerID or the p4 server name.
+        let eu = client
+            .list_labels(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("filtered labels");
+        let names: Vec<&str> = eu.iter().map(|label| label.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["EU_HOTFIX", "SPEC_REVIEW_2026_1", "CI_BASELINE"]
+        );
+
+        assert!(client.list_labels(Some(&[])).await.unwrap().is_empty());
+        assert!(client
+            .list_labels(filters(Some("commit-ap-south")).as_deref())
             .await
             .unwrap()
             .is_empty());
