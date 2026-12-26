@@ -10,6 +10,7 @@ import {
   formatTimestamp,
   formatUptime,
   groupMatchesQuery,
+  journalMatchesQuery,
   licenseMatchesQuery,
   monitorMatchesQuery,
   protectEntryMatchesQuery,
@@ -21,6 +22,7 @@ import {
 import type {
   Changelist,
   ClientWorkspace,
+  JournalEntry,
   License,
   MonitorProcess,
   P4Group,
@@ -431,6 +433,48 @@ describe('groupMatchesQuery', () => {
     const sparse = group({ user: null, maxMemory: null, isOwner: null });
     expect(groupMatchesQuery(sparse, 'gamedevs')).toBe(true);
     expect(groupMatchesQuery(sparse, 'gamedevs-owner')).toBe(false);
+  });
+});
+
+describe('journalMatchesQuery', () => {
+  const journal = (overrides: Partial<JournalEntry> = {}): JournalEntry => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    journal: 'journal-journal-commit-us-west-0049',
+    checkpoint: 3,
+    state: 'current',
+    time: 1_740_172_800,
+    firstChange: 48_232,
+    lastChange: 48_905,
+    ...overrides,
+  });
+
+  it('matches every journal when the query is empty or blank', () => {
+    expect(journalMatchesQuery(journal(), '')).toBe(true);
+    expect(journalMatchesQuery(journal(), '   ')).toBe(true);
+  });
+
+  it('matches journal name and state case-insensitively', () => {
+    const entry = journal();
+    expect(journalMatchesQuery(entry, 'COMMIT-US-WEST')).toBe(true);
+    expect(journalMatchesQuery(entry, 'CURRENT')).toBe(true);
+  });
+
+  it('matches the checkpoint number and reported changelist range', () => {
+    expect(journalMatchesQuery(journal(), '48232')).toBe(true);
+    expect(journalMatchesQuery(journal(), '48,905')).toBe(false);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(journalMatchesQuery(journal(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates journals with missing optional fields', () => {
+    const sparse = journal({ checkpoint: null, state: null, time: null, firstChange: null, lastChange: null });
+    expect(journalMatchesQuery(sparse, 'journal')).toBe(true);
+    expect(journalMatchesQuery(sparse, 'current')).toBe(false);
+    expect(journalMatchesQuery(sparse, '48232')).toBe(false);
   });
 });
 

@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
-    normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, License, MonitorProcess,
-    P4Client, P4Error, P4Group, P4User, ProtectTable, SetCommitGroupResult, Stream,
+    normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, JournalEntry, License,
+    MonitorProcess, P4Client, P4Error, P4Group, P4User, ProtectTable, SetCommitGroupResult, Stream,
     TopologySnapshot, UpgradeStep,
 };
 
@@ -74,6 +74,7 @@ pub struct CacheTtlResponse {
     pub clients_secs: u64,
     pub groups_secs: u64,
     pub upgrades_secs: u64,
+    pub journals_secs: u64,
 }
 
 #[derive(Serialize)]
@@ -99,6 +100,7 @@ fn cache_status(client: &CachedP4Client) -> CacheStatusResponse {
             clients_secs: ttls.clients.as_secs(),
             groups_secs: ttls.groups.as_secs(),
             upgrades_secs: ttls.upgrades.as_secs(),
+            journals_secs: ttls.journals.as_secs(),
         },
     }
 }
@@ -383,6 +385,34 @@ pub async fn upgrades(
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })?;
     Ok((cache_headers(outcome, backend), Json(upgrades)))
+}
+
+/// Lists checkpoint/journal history across every configured commit server.
+///
+/// Backed by the strictly read-only `p4 -ztag journals` command: it only
+/// reports journal entries, never mutates journal state. Each entry carries
+/// its originating `commitServer` / `commitGroup` / `serverId`, and an
+/// optional `?commitServer=` (or `?commitGroup=`) filter narrows the fan-out.
+/// `p4 journals` requires `super`/`admin` access: a commit server that refuses
+/// it is skipped so one restricted server never breaks the others' results.
+pub async fn journals(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<JournalEntry>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (journals, outcome, backend) = state
+        .p4
+        .list_journals_cached(commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(journals)))
 }
 
 #[derive(Debug, Deserialize)]

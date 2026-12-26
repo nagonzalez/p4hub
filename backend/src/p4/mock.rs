@@ -6,9 +6,9 @@ use async_trait::async_trait;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
-    validate_depot_name, Changelist, ClientWorkspace, Depot, HealthStatus, License, MonitorProcess,
-    P4Client, P4Error, P4Group, P4User, ProtectEntry, ProtectTable, ServerNode, ServerRole,
-    SetCommitGroupResult, Stream, TopologySnapshot, UpgradeStep, COMMIT_GROUP_PROPERTY,
+    validate_depot_name, Changelist, ClientWorkspace, Depot, HealthStatus, JournalEntry, License,
+    MonitorProcess, P4Client, P4Error, P4Group, P4User, ProtectEntry, ProtectTable, ServerNode,
+    ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -705,6 +705,61 @@ fn mock_protect_entry(
     }
 }
 
+/// Realistic `p4 -ztag journals` fixture data, attributed to the mock commit
+/// servers so every returned entity carries a `commitServer`. Both servers
+/// report the same journal history shape; the newest entry on each server is
+/// the `current` journal, older rotated entries show `partial`/`deleted`
+/// states, and one entry per server demonstrates the optional fields
+/// (`checkpoint`, range) some servers omit.
+fn mock_journals() -> Vec<JournalEntry> {
+    // Journal timestamps observed on a real Helix Core 2026.2 server.
+    const JOURNAL_TIME: i64 = 1_740_000_000;
+    fn entries(commit_server: &str) -> Vec<JournalEntry> {
+        vec![
+            // Fully populated historical entry with a change range.
+            JournalEntry {
+                commit_server: commit_server.to_string(),
+                commit_group: commit_server.to_string(),
+                server_id: commit_server.to_string(),
+                journal: format!("journal-journal-{commit_server}-0001-0045"),
+                checkpoint: Some(1),
+                state: Some("deleted".to_string()),
+                time: Some(JOURNAL_TIME),
+                first_change: Some(1),
+                last_change: Some(48_231),
+            },
+            // Rotated entry without a recorded change range.
+            JournalEntry {
+                commit_server: commit_server.to_string(),
+                commit_group: commit_server.to_string(),
+                server_id: commit_server.to_string(),
+                journal: format!("journal-journal-{commit_server}-0046-0048"),
+                checkpoint: Some(2),
+                state: Some("partial".to_string()),
+                time: Some(JOURNAL_TIME + 86_400),
+                first_change: None,
+                last_change: None,
+            },
+            // The live journal is always `current`.
+            JournalEntry {
+                commit_server: commit_server.to_string(),
+                commit_group: commit_server.to_string(),
+                server_id: commit_server.to_string(),
+                journal: format!("journal-journal-{commit_server}-0049"),
+                checkpoint: Some(3),
+                state: Some("current".to_string()),
+                time: Some(JOURNAL_TIME + 172_800),
+                first_change: Some(48_232),
+                last_change: Some(48_905),
+            },
+        ]
+    }
+
+    let mut journals = entries(COMMIT_US_WEST);
+    journals.extend(entries(COMMIT_EU_CENTRAL));
+    journals
+}
+
 fn mock_protect_tables() -> Vec<ProtectTable> {
     vec![
         ProtectTable {
@@ -1393,6 +1448,24 @@ impl P4Client for MockP4Client {
             .collect())
     }
 
+    async fn list_journals(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<JournalEntry>, P4Error> {
+        // Mirror the CLI provider: `p4 journals` is read-only across every
+        // commit server, each server's entries stay in reported history
+        // order, and the optional filter accepts either the ServerID or the
+        // p4 server name.
+        Ok(mock_journals()
+            .into_iter()
+            .filter(|entry| self.matches_filter(&entry.commit_server, commit_servers))
+            .map(|mut entry| {
+                entry.commit_group = self.commit_group_for(&entry.commit_server);
+                entry
+            })
+            .collect())
+    }
+
     async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error> {
         Ok(mock_users()
             .into_iter()
@@ -1793,6 +1866,78 @@ mod tests {
         assert!(by_p4_name
             .iter()
             .all(|step| step.commit_server == COMMIT_US_WEST));
+    }
+
+    /// Every mock journal entry is attributed to one of the two mock commit
+    /// servers, carries the full real `p4 -ztag journals` field set
+    /// (including entries whose optional `checkpoint`/range tags are absent),
+    /// and answers to `commitServer` filters spelled either as the `ServerID`
+    /// or the `p4` server name.
+    #[tokio::test]
+    async fn mock_journals_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client::default();
+        let journals = client.list_journals(None).await.expect("journals");
+        assert!(!journals.is_empty());
+        for entry in &journals {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == entry.commit_server),
+                "unattributed journal {}",
+                entry.journal
+            );
+            assert_eq!(entry.commit_group, entry.commit_server);
+            assert_eq!(entry.server_id, entry.commit_server);
+        }
+
+        // Both commit servers report the same journal history shape.
+        let us_west: Vec<&str> = journals
+            .iter()
+            .filter(|entry| entry.commit_server == COMMIT_US_WEST)
+            .map(|entry| entry.state.as_deref().unwrap_or_default())
+            .collect();
+        assert_eq!(us_west, vec!["deleted", "partial", "current"]);
+
+        // The live journal carries a change range and timestamp; a rotated
+        // entry without recorded tags keeps them `None` instead of failing
+        // the record.
+        let current = journals
+            .iter()
+            .find(|entry| {
+                entry.commit_server == COMMIT_US_WEST && entry.state.as_deref() == Some("current")
+            })
+            .expect("current journal");
+        assert!(current.checkpoint.is_some());
+        assert!(current.time.is_some());
+        assert!(current.first_change.is_some());
+        assert!(current.last_change.is_some());
+        let partial = journals
+            .iter()
+            .find(|entry| {
+                entry.commit_server == COMMIT_US_WEST && entry.state.as_deref() == Some("partial")
+            })
+            .expect("partial journal");
+        assert_eq!(partial.first_change, None);
+        assert_eq!(partial.last_change, None);
+
+        // `commitServer` filters accept either the ServerID or the p4 server
+        // name, like every other mock list.
+        let by_server_id = client
+            .list_journals(filters(Some(COMMIT_EU_CENTRAL)).as_deref())
+            .await
+            .expect("filtered by server id");
+        assert!(!by_server_id.is_empty());
+        assert!(by_server_id
+            .iter()
+            .all(|entry| entry.commit_server == COMMIT_EU_CENTRAL));
+        let by_p4_name = client
+            .list_journals(filters(Some("p4-commit-01")).as_deref())
+            .await
+            .expect("filtered by p4 name");
+        assert!(!by_p4_name.is_empty());
+        assert!(by_p4_name
+            .iter()
+            .all(|entry| entry.commit_server == COMMIT_US_WEST));
     }
 
     /// Every mock group is attributed to one of the two mock commit servers,

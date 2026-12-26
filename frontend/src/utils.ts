@@ -1,6 +1,7 @@
 import type {
   Changelist,
   ClientWorkspace,
+  JournalEntry,
   License,
   MonitorProcess,
   P4Group,
@@ -136,6 +137,24 @@ export function upgradeMatchesQuery(step: UpgradeStep, query: string): boolean {
   return (
     step.upgrade.toLowerCase().includes(needle) ||
     step.state.toLowerCase().includes(needle)
+  );
+}
+
+/**
+ * Case-insensitive journal search across journal name, state, checkpoint,
+ * and the reported changelist range. Optional fields the server omits stay
+ * `null` and simply never match.
+ */
+export function journalMatchesQuery(entry: JournalEntry, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    entry.journal.toLowerCase().includes(needle) ||
+    (entry.state?.toLowerCase().includes(needle) ?? false) ||
+    (entry.checkpoint !== null && String(entry.checkpoint).includes(needle)) ||
+    (entry.firstChange !== null && String(entry.firstChange).includes(needle)) ||
+    (entry.lastChange !== null && String(entry.lastChange).includes(needle))
   );
 }
 

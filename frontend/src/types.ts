@@ -296,6 +296,33 @@ export interface UpgradeStep {
 }
 
 /**
+ * One checkpoint/journal history entry via `GET /api/v1/journals`, attributed
+ * to the commit server that reported it. Mirrors the real `p4 -ztag journals`
+ * field set (`journal`, `checkpoint`, `state`, `time`, plus the optional
+ * `firstChange`/`lastChange` changelist range some entries omit).
+ */
+export interface JournalEntry {
+  /** Identifier of the commit server reporting this journal entry (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this journal entry's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server reporting this journal entry. */
+  serverId: string;
+  /** Journal file name; not unique across commit servers — key rows by `(commitServer, journal)`. */
+  journal: string;
+  /** Checkpoint number; `null` when the server does not report one. */
+  checkpoint: number | null;
+  /** Raw state as reported by p4: `current`, `pending`, `partial`, `deleted`, ... */
+  state: string | null;
+  /** Unix epoch seconds when the journal was written/rotated; `null` when not reported. */
+  time: number | null;
+  /** First changelist covered by the journal; `null` when no range is reported. */
+  firstChange: number | null;
+  /** Last changelist covered by the journal; `null` when no range is reported. */
+  lastChange: number | null;
+}
+
+/**
  * A Perforce user via `GET /api/v1/users`, attributed to the commit server
  * that reported it.
  */

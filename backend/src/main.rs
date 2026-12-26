@@ -34,6 +34,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/license", get(api::license))
         .route("/api/v1/monitor", get(api::monitor))
         .route("/api/v1/upgrades", get(api::upgrades))
+        .route("/api/v1/journals", get(api::journals))
         .route("/api/v1/users", get(api::users))
         .route("/api/v1/clients", get(api::clients))
         .route("/api/v1/groups", get(api::groups))
@@ -158,6 +159,7 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["clientsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["groupsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["upgradesSecs"], 300);
+        assert_eq!(json["cache"]["ttls"]["journalsSecs"], 300);
     }
 
     #[tokio::test]
@@ -246,6 +248,17 @@ mod tests {
         assert_eq!(res.headers()["x-cache"], "BYPASS");
         // Filtered and unfiltered upgrade queries are distinct cache keys.
         let res = get(app.clone(), "/api/v1/upgrades?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+
+        // Journals carry the same cache semantics, including ?refresh=true.
+        let res = get(app.clone(), "/api/v1/journals").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/journals").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/journals?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        // Filtered and unfiltered journal queries are distinct cache keys.
+        let res = get(app.clone(), "/api/v1/journals?commitServer=commit-us-west").await;
         assert_eq!(res.headers()["x-cache"], "MISS");
     }
 
@@ -460,7 +473,7 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 14);
 
         let call_req = Request::builder()
             .method("POST")
@@ -1101,6 +1114,9 @@ mod tests {
             ("p4_list_monitor", json!({ "commitGroup": ["commit-a"] })),
             ("p4_list_upgrades", json!({ "commitServer": 123 })),
             ("p4_list_upgrades", json!({ "commitGroup": ["commit-a"] })),
+            ("p4_list_journals", json!({ "commitServer": 123 })),
+            ("p4_list_journals", json!({ "commitGroup": ["commit-a"] })),
+            ("p4_list_journals", json!({ "commitServer": null })),
             ("p4_list_users", json!({ "commitServer": 123 })),
             ("p4_list_users", json!({ "commitGroup": ["commit-a"] })),
             ("p4_list_users", json!({ "commitServer": null })),
@@ -1213,6 +1229,7 @@ mod tests {
             "p4_get_license",
             "p4_list_monitor",
             "p4_list_upgrades",
+            "p4_list_journals",
             "p4_list_users",
             "p4_list_clients",
             "p4_list_groups",
@@ -1823,6 +1840,104 @@ mod tests {
         assert_eq!(json.as_array().unwrap().len(), 0);
     }
 
+    /// `GET /api/v1/journals` exposes every mock journal entry with the
+    /// complete real `p4 -ztag journals` field set (including the optional
+    /// `checkpoint`/range tags some entries omit) and commit server
+    /// attribution.
+    #[tokio::test]
+    async fn journals_endpoint_returns_mock_journals() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/journals")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let journals = json.as_array().unwrap();
+        // 3 journal entries on each of the two mock commit servers.
+        assert_eq!(journals.len(), 6);
+
+        let current = journals
+            .iter()
+            .find(|entry| entry["commitServer"] == "commit-us-west" && entry["state"] == "current")
+            .expect("current journal");
+        assert_eq!(current["checkpoint"], 3);
+        assert!(current["time"].is_i64());
+        assert!(current["firstChange"].is_i64());
+        assert!(current["lastChange"].is_i64());
+        assert_eq!(current["commitGroup"], "commit-us-west");
+        assert_eq!(current["serverId"], "commit-us-west");
+
+        // Rotated entries without a recorded range serialize the missing
+        // tags as null instead of failing the record.
+        let partial = journals
+            .iter()
+            .find(|entry| entry["state"] == "partial")
+            .expect("partial journal");
+        assert!(partial["firstChange"].is_null());
+        assert!(partial["lastChange"].is_null());
+    }
+
+    #[tokio::test]
+    async fn journals_endpoint_supports_commit_server_filter() {
+        let filtered = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/journals?commitServer=commit-eu-central")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered.status(), StatusCode::OK);
+        let body = to_bytes(filtered.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let journals = json.as_array().unwrap();
+        assert_eq!(journals.len(), 3);
+        assert!(journals
+            .iter()
+            .all(|entry| { entry["commitServer"] == "commit-eu-central" }));
+
+        // `commitGroup` filters exactly like `commitServer`.
+        let by_group = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/journals?commitGroup=p4-commit-01")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_group.status(), StatusCode::OK);
+        let body = to_bytes(by_group.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let journals = json.as_array().unwrap();
+        assert_eq!(journals.len(), 3);
+        assert!(journals
+            .iter()
+            .all(|entry| entry["commitServer"] == "commit-us-west"));
+
+        let unknown = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/journals?commitServer=commit-nowhere")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::OK);
+        let body = to_bytes(unknown.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 0);
+    }
+
     #[tokio::test]
     async fn mcp_p4_get_license_tool_works() {
         let req = Request::builder()
@@ -1983,6 +2098,44 @@ mod tests {
                 "CleanServerLocks",
             ]
         );
+        assert!(text.contains("commit-eu-central"));
+    }
+
+    /// The `p4_list_journals` MCP tool returns the read-only journal history
+    /// view and forwards its commit server filter.
+    #[tokio::test]
+    async fn mcp_p4_list_journals_tool_works() {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_list_journals",
+                        "arguments": { "commitServer": "commit-eu-central" }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
+        let journals: Value = serde_json::from_str(text).unwrap();
+        let states: Vec<&str> = journals
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["state"].as_str().unwrap())
+            .collect();
+        // EU journal entries keep the server-reported history order.
+        assert_eq!(states, vec!["deleted", "partial", "current"]);
         assert!(text.contains("commit-eu-central"));
     }
 
