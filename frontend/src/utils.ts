@@ -1,4 +1,4 @@
-import type { Changelist, P4User, ServerRole, Stream } from './types';
+import type { Changelist, Label, P4User, ServerRole, Stream } from './types';
 
 export function formatUptime(seconds: number): string {
   if (seconds <= 0) return '0m';
@@ -61,6 +61,20 @@ export function userMatchesQuery(user: P4User, query: string): boolean {
     (user.fullName?.toLowerCase().includes(needle) ?? false) ||
     (user.userType?.toLowerCase().includes(needle) ?? false) ||
     (user.authMethod?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/** Case-insensitive label search across name, owner, type, description, and options. */
+export function labelMatchesQuery(label: Label, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    label.name.toLowerCase().includes(needle) ||
+    label.owner.toLowerCase().includes(needle) ||
+    (label.labelType?.toLowerCase().includes(needle) ?? false) ||
+    (label.description?.toLowerCase().includes(needle) ?? false) ||
+    (label.options?.toLowerCase().includes(needle) ?? false)
   );
 }
 

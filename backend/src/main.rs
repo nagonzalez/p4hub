@@ -31,6 +31,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/streams", get(api::streams))
         .route("/api/v1/changes", get(api::changes))
         .route("/api/v1/users", get(api::users))
+        .route("/api/v1/labels", get(api::labels))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -149,6 +150,7 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["streamsSecs"], 30);
         assert_eq!(json["cache"]["ttls"]["changesSecs"], 10);
         assert_eq!(json["cache"]["ttls"]["usersSecs"], 300);
+        assert_eq!(json["cache"]["ttls"]["labelsSecs"], 300);
     }
 
     #[tokio::test]
@@ -203,6 +205,17 @@ mod tests {
         assert_eq!(res.headers()["x-cache"], "BYPASS");
         // Filtered and unfiltered user queries are distinct cache keys.
         let res = get(app.clone(), "/api/v1/users?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+
+        // Labels carry the same cache semantics, including ?refresh=true.
+        let res = get(app.clone(), "/api/v1/labels").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/labels").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/labels?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        // Filtered and unfiltered label queries are distinct cache keys.
+        let res = get(app.clone(), "/api/v1/labels?commitServer=commit-us-west").await;
         assert_eq!(res.headers()["x-cache"], "MISS");
     }
 
@@ -402,7 +415,7 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 8);
 
         let call_req = Request::builder()
             .method("POST")
@@ -1042,6 +1055,9 @@ mod tests {
             ("p4_list_users", json!({ "commitServer": 123 })),
             ("p4_list_users", json!({ "commitGroup": ["commit-a"] })),
             ("p4_list_users", json!({ "commitServer": null })),
+            ("p4_list_labels", json!({ "commitServer": 123 })),
+            ("p4_list_labels", json!({ "commitGroup": ["commit-a"] })),
+            ("p4_list_labels", json!({ "commitServer": null })),
         ] {
             let req = Request::builder()
                 .method("POST")
@@ -1142,6 +1158,7 @@ mod tests {
             "p4_list_streams",
             "p4_list_changes",
             "p4_list_users",
+            "p4_list_labels",
         ] {
             let tool = tools
                 .iter()
@@ -1392,6 +1409,154 @@ mod tests {
         assert_eq!(
             names,
             vec!["alice", "bob", "build-service", "dave", "erin", "p4monitor"]
+        );
+
+        let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
+        let text = unknown["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    /// `GET /api/v1/labels` exposes every mock label with the complete
+    /// `p4 -ztag labels` field set and commit server attribution.
+    #[tokio::test]
+    async fn labels_endpoint_returns_mock_labels_with_full_field_set() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/labels")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let labels = json.as_array().unwrap();
+        // The mock dataset has 6 labels across both commit servers.
+        assert_eq!(labels.len(), 6);
+
+        let golden = labels
+            .iter()
+            .find(|label| label["name"] == "R2026_1_golden")
+            .expect("R2026_1_golden");
+        assert_eq!(golden["owner"], "alice");
+        assert_eq!(
+            golden["description"],
+            "Golden build labels for the R2026_1 milestone."
+        );
+        assert_eq!(golden["labelType"], "global");
+        assert_eq!(golden["update"], 1_738_150_000);
+        assert_eq!(golden["access"], 1_740_086_400);
+        assert_eq!(golden["accessCount"], 4_521);
+        assert_eq!(golden["options"], "ui unlocked");
+        assert_eq!(golden["commitServer"], "commit-us-west");
+        assert_eq!(golden["commitGroup"], "commit-us-west");
+        assert_eq!(golden["serverId"], "commit-us-west");
+
+        // Optional fields servers omit or report as "not set"/"not counted"
+        // serialize as null without breaking the record.
+        let baseline = labels
+            .iter()
+            .find(|label| label["name"] == "CI_BASELINE")
+            .expect("CI_BASELINE");
+        assert!(baseline["description"].is_null());
+        assert!(baseline["labelType"].is_null());
+        assert!(baseline["accessCount"].is_null());
+        assert!(baseline["options"].is_null());
+    }
+
+    /// `?commitServer=` / `?commitGroup=` narrow the label list to the
+    /// requested commit servers; unknown identifiers match nothing.
+    #[tokio::test]
+    async fn labels_endpoint_supports_commit_server_filter() {
+        async fn get_json(uri: &str) -> Value {
+            let res = test_app()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        // Either spelling of the commit server identifier is accepted.
+        let by_id = get_json("/api/v1/labels?commitServer=commit-eu-central").await;
+        let by_name = get_json("/api/v1/labels?commitServer=p4-commit-02").await;
+        assert_eq!(by_id, by_name);
+        let names: Vec<&str> = by_id
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|label| label["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["EU_HOTFIX", "SPEC_REVIEW_2026_1", "CI_BASELINE"]
+        );
+
+        // Comma-separated filters aggregate both commit servers.
+        let combined =
+            get_json("/api/v1/labels?commitServer=commit-us-west,commit-eu-central").await;
+        assert_eq!(combined.as_array().unwrap().len(), 6);
+
+        let unknown = get_json("/api/v1/labels?commitServer=commit-nowhere").await;
+        assert_eq!(unknown.as_array().unwrap().len(), 0);
+    }
+
+    /// The `p4_list_labels` MCP tool returns the full label field set and
+    /// honors the shared `commitServer` / `commitGroup` filters.
+    #[tokio::test]
+    async fn mcp_p4_list_labels_tool_works() {
+        async fn call(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_list_labels", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let all = call(json!({})).await;
+        assert!(all["error"].is_null(), "{all:?}");
+        let text = all["result"]["content"][0]["text"].as_str().unwrap();
+        let labels: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(labels.as_array().unwrap().len(), 6);
+        assert!(text.contains("R2026_1_golden"));
+        assert!(text.contains("CI_BASELINE"));
+
+        let filtered = call(json!({ "commitServer": "commit-eu-central" })).await;
+        assert!(filtered["error"].is_null(), "{filtered:?}");
+        let text = filtered["result"]["content"][0]["text"].as_str().unwrap();
+        let labels: Value = serde_json::from_str(text).unwrap();
+        let names: Vec<&str> = labels
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|label| label["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["EU_HOTFIX", "SPEC_REVIEW_2026_1", "CI_BASELINE"]
         );
 
         let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;

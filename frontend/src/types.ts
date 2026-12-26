@@ -181,3 +181,28 @@ export interface P4User {
   /** Authentication method (`perforce`, `ldap`, `winid`, `sso`, `none`, ...); `null` when not reported. */
   authMethod: string | null;
 }
+
+export interface Label {
+  /** Identifier of the commit server that reported this label (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this label's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server that reported this label. */
+  serverId: string;
+  /** Label name reported by `p4 -ztag labels`. */
+  name: string;
+  /** User who owns the label; `"<unspecified>"` when the server reports none. */
+  owner: string;
+  /** Label description; `null` when the server omits it or reports `"not set"`. */
+  description: string | null;
+  /** Label type (`global`, `partial`, `partial-shared`); `null` when not reported. */
+  labelType: string | null;
+  /** Last update time (unix epoch seconds) reported by `p4 -ztag labels`. */
+  update: number | null;
+  /** Last access time (unix epoch seconds) reported by `p4 -ztag labels`. */
+  access: number | null;
+  /** Number of times the label has been used; `null` when the server reports `"not counted"`. */
+  accessCount: number | null;
+  /** Space-separated label options (e.g. `ui unlocked`); `null` when unset. */
+  options: string | null;
+}

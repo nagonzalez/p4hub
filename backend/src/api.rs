@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
-    normalize_commit_server_filters, Changelist, Depot, P4Client, P4Error, P4User,
+    normalize_commit_server_filters, Changelist, Depot, Label, P4Client, P4Error, P4User,
     SetCommitGroupResult, Stream, TopologySnapshot,
 };
 
@@ -70,6 +70,7 @@ pub struct CacheTtlResponse {
     pub streams_secs: u64,
     pub changes_secs: u64,
     pub users_secs: u64,
+    pub labels_secs: u64,
 }
 
 #[derive(Serialize)]
@@ -92,6 +93,7 @@ fn cache_status(client: &CachedP4Client) -> CacheStatusResponse {
             streams_secs: ttls.streams.as_secs(),
             changes_secs: ttls.changes.as_secs(),
             users_secs: ttls.users.as_secs(),
+            labels_secs: ttls.labels.as_secs(),
         },
     }
 }
@@ -271,6 +273,33 @@ pub async fn users(
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })?;
     Ok((cache_headers(outcome, backend), Json(users)))
+}
+
+/// Lists labels across every configured commit server.
+///
+/// Supports the shared `?commitServer=` / `?commitGroup=` filters and
+/// `?refresh=true` cache bypass like every other cached GET endpoint. A
+/// commit server that denies `p4 labels` (insufficient super/admin
+/// permissions) is skipped by the provider instead of failing the whole
+/// request.
+pub async fn labels(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<Label>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (labels, outcome, backend) = state
+        .p4
+        .list_labels_cached(commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(labels)))
 }
 
 #[derive(Debug, Deserialize)]
