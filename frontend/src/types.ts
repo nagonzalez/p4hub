@@ -176,6 +176,27 @@ export interface PathSize {
   error: string | null;
 }
 
+export interface Trigger {
+  /** Identifier of the commit server this trigger lives on (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this trigger's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server this trigger lives on. */
+  serverId: string;
+  /** Position of this entry in the commit server's triggers table (from its `TriggersN` `-ztag` field). */
+  index: number;
+  /** Trigger name (first token of the `TriggersN` entry). May repeat when one trigger maps multiple paths. */
+  name: string;
+  /** Trigger type (e.g. `change-commit`, `change-content`, `form-in`, `spec-init`). */
+  triggerType: string;
+  /** Depot/file path the trigger applies to. */
+  path: string;
+  /** Command invoked by the trigger (may be empty). */
+  command: string;
+  /** Raw `TriggersN` spec line this entry was parsed from. */
+  raw: string;
+}
+
 export interface ProtectEntry {
   /** Zero-based entry index from the `p4 -ztag` key (e.g. `Protections0` -> `0`). */
   index: number;
@@ -289,6 +310,29 @@ export interface MonitorProcess {
   prog: string;
   /** Command arguments reported by `-a` (e.g. `submit -c 48233`); `null` when not reported. */
   args: string | null;
+}
+
+/**
+ * One Perforce server upgrade step via `GET /api/v1/upgrades`, attributed to
+ * the commit server that reported it. Mirrors the real `p4 -ztag upgrades`
+ * field set (`upgrade`, `state`, plus the optional `began`/`finished`
+ * timestamps servers only report for steps that started or completed).
+ */
+export interface UpgradeStep {
+  /** Identifier of the commit server reporting this step (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this step's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server reporting this step. */
+  serverId: string;
+  /** Upgrade step name (e.g. `SplitInteg`); not unique — deprecated placeholder steps repeat. */
+  upgrade: string;
+  /** Raw state as reported by p4: `needed`, `pending`, `running`, `completed`, `isolated`, or `failed`. */
+  state: string;
+  /** Unix epoch seconds when the step began; `null` when it has not started (or ever ran). */
+  began: number | null;
+  /** Unix epoch seconds when the step finished; `null` until the step completes. */
+  finished: number | null;
 }
 
 /**

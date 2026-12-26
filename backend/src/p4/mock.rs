@@ -8,8 +8,8 @@ use super::{
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
     validate_depot_name, validate_sizes_path, Changelist, ClientWorkspace, Depot, HealthStatus,
     License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectEntry,
-    ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot,
-    COMMIT_GROUP_PROPERTY,
+    ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
+    UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -419,6 +419,131 @@ fn mock_monitor_processes() -> Vec<MonitorProcess> {
     processes
 }
 
+/// Realistic `p4 -ztag upgrades` fixtures mirroring the real Helix Core
+/// upgrade-step field set (`upgrade`, `state`, plus the optional
+/// `began`/`finished` unix epoch timestamps servers only report for steps
+/// that started or completed). Steps stay in each server's reported upgrade
+/// order; deprecated placeholder steps report only `state`, a running step
+/// reports `began` without `finished`, and a `needed` step reports neither.
+fn mock_upgrade_steps() -> Vec<UpgradeStep> {
+    // Upgrade began timestamps observed on a real Helix Core 2026.2 server.
+    const BEGAN: i64 = 1_798_248_565;
+    vec![
+        UpgradeStep {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            upgrade: "SplitInteg".into(),
+            state: "completed".into(),
+            began: Some(BEGAN),
+            finished: Some(BEGAN + 1),
+        },
+        UpgradeStep {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            upgrade: "SplitHave".into(),
+            state: "completed".into(),
+            began: Some(BEGAN + 1),
+            finished: Some(BEGAN + 1),
+        },
+        UpgradeStep {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            upgrade: "IntializeDepotDepot".into(),
+            state: "completed".into(),
+            began: Some(BEGAN + 1),
+            finished: Some(BEGAN + 2),
+        },
+        UpgradeStep {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            upgrade: "ManglePasswords".into(),
+            state: "completed".into(),
+            began: Some(BEGAN + 2),
+            finished: Some(BEGAN + 2),
+        },
+        // Deprecated placeholder steps repeat and report only `state`.
+        UpgradeStep {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            upgrade: "DeprecatedUpgradeStep".into(),
+            state: "completed".into(),
+            began: None,
+            finished: None,
+        },
+        UpgradeStep {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            upgrade: "BuildHeadRev".into(),
+            state: "completed".into(),
+            began: Some(BEGAN + 2),
+            finished: Some(BEGAN + 3),
+        },
+        UpgradeStep {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            upgrade: "PerformUpgrade201".into(),
+            state: "completed".into(),
+            began: Some(BEGAN + 3),
+            finished: Some(BEGAN + 4),
+        },
+        UpgradeStep {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            upgrade: "SplitInteg".into(),
+            state: "completed".into(),
+            began: Some(BEGAN),
+            finished: Some(BEGAN + 1),
+        },
+        UpgradeStep {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            upgrade: "SplitHave".into(),
+            state: "completed".into(),
+            began: Some(BEGAN + 1),
+            finished: Some(BEGAN + 1),
+        },
+        UpgradeStep {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            upgrade: "DeprecatedUpgradeStep".into(),
+            state: "completed".into(),
+            began: None,
+            finished: None,
+        },
+        // This commit server is mid-upgrade: the running step reports `began`
+        // but no `finished` yet.
+        UpgradeStep {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            upgrade: "BuildShelfStorageIndex".into(),
+            state: "running".into(),
+            began: Some(BEGAN + 4),
+            finished: None,
+        },
+        // A step that has not run yet reports neither timestamp.
+        UpgradeStep {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            upgrade: "CleanServerLocks".into(),
+            state: "needed".into(),
+            began: None,
+            finished: None,
+        },
+    ]
+}
+
 /// Recent changelists mixing submitted and pending changes across both mock
 /// commit servers and every mock depot, mirroring `p4 -ztag changes -l` field
 /// semantics. Each changelist carries the `ServerID` of the commit server it
@@ -603,6 +728,82 @@ fn mock_sizes() -> Vec<PathSize> {
             file_size: 48_234_496,
             block_count: None,
             error: None,
+        },
+    ]
+}
+
+/// Realistic triggers table fixtures for both mock commit servers, shaped
+/// like real `p4 -ztag triggers -o` output: one entry per `<name> <type>
+/// <path> <command>` table row, with official hyphenated trigger types and a
+/// repeated trigger name mapping multiple paths (entries are never
+/// deduplicated).
+fn mock_triggers() -> Vec<Trigger> {
+    vec![
+        Trigger {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            index: 0,
+            name: "change-submit-notify".into(),
+            trigger_type: "change-submit".into(),
+            path: "//game/...".into(),
+            command: "/usr/local/bin/notify-submit %a %g %p".into(),
+            raw: "change-submit-notify change-submit //game/... /usr/local/bin/notify-submit %a %g %p".into(),
+        },
+        Trigger {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            index: 1,
+            name: "pre-publish-validate".into(),
+            trigger_type: "change-content".into(),
+            path: "//engine/...".into(),
+            command: "//engine/tools/validate.sh %a".into(),
+            raw: "pre-publish-validate change-content //engine/... //engine/tools/validate.sh %a".into(),
+        },
+        Trigger {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            index: 2,
+            name: "form-in-guard".into(),
+            trigger_type: "form-in".into(),
+            path: "*".into(),
+            command: String::new(),
+            raw: "form-in-guard form-in *".into(),
+        },
+        Trigger {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            index: 0,
+            name: "change-submit-audit".into(),
+            trigger_type: "change-submit".into(),
+            path: "//tools/...".into(),
+            command: "/opt/p4/audit-submit %a %d".into(),
+            raw: "change-submit-audit change-submit //tools/... /opt/p4/audit-submit %a %d".into(),
+        },
+        Trigger {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            index: 1,
+            name: "change-submit-audit".into(),
+            trigger_type: "change-submit".into(),
+            path: "//spec/...".into(),
+            command: "/opt/p4/audit-submit %a %d".into(),
+            raw: "change-submit-audit change-submit //spec/... /opt/p4/audit-submit %a %d".into(),
+        },
+        Trigger {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            index: 2,
+            name: "spec-form-check".into(),
+            trigger_type: "spec-init".into(),
+            path: "//spec/...".into(),
+            command: "//spec/tools/check-form %s".into(),
+            raw: "spec-form-check spec-init //spec/... //spec/tools/check-form %s".into(),
         },
     ]
 }
@@ -1264,6 +1465,16 @@ impl P4Client for MockP4Client {
             .collect())
     }
 
+    async fn list_triggers(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Trigger>, P4Error> {
+        Ok(mock_triggers()
+            .into_iter()
+            .filter(|trigger| mock_commit_server_matches(&trigger.commit_server, commit_servers))
+            .collect())
+    }
+
     async fn get_protect(
         &self,
         commit_servers: Option<&[String]>,
@@ -1308,6 +1519,24 @@ impl P4Client for MockP4Client {
             })
             .collect();
         Ok(monitors)
+    }
+
+    async fn list_upgrades(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<UpgradeStep>, P4Error> {
+        // Mirror the CLI provider: `p4 upgrades` is read-only across every
+        // commit server, each server's steps stay in reported upgrade order,
+        // and the optional filter accepts either the ServerID or the p4
+        // server name.
+        Ok(mock_upgrade_steps()
+            .into_iter()
+            .filter(|step| self.matches_filter(&step.commit_server, commit_servers))
+            .map(|mut step| {
+                step.commit_group = self.commit_group_for(&step.commit_server);
+                step
+            })
+            .collect())
     }
 
     async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error> {
@@ -1631,6 +1860,85 @@ mod tests {
             assert_eq!(change.commit_group, change.commit_server);
             assert_eq!(change.server_id, change.commit_server);
         }
+    }
+
+    /// Every mock upgrade step is attributed to one of the two mock commit
+    /// servers, carries the full real `p4 -ztag upgrades` field set
+    /// (including the optional `began`/`finished` tags some steps omit), and
+    /// answers to `commitServer` filters spelled either as the `ServerID` or
+    /// the `p4` server name.
+    #[tokio::test]
+    async fn mock_upgrades_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client::default();
+        let upgrades = client.list_upgrades(None).await.expect("upgrades");
+        assert!(!upgrades.is_empty());
+        for step in &upgrades {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == step.commit_server),
+                "unattributed upgrade step {}",
+                step.upgrade
+            );
+            assert_eq!(step.commit_group, step.commit_server);
+            assert_eq!(step.server_id, step.commit_server);
+        }
+
+        // Both commit servers report the same early steps in upgrade order.
+        let us_west: Vec<&str> = upgrades
+            .iter()
+            .filter(|step| step.commit_server == COMMIT_US_WEST)
+            .map(|step| step.upgrade.as_str())
+            .collect();
+        assert_eq!(
+            us_west,
+            vec![
+                "SplitInteg",
+                "SplitHave",
+                "IntializeDepotDepot",
+                "ManglePasswords",
+                "DeprecatedUpgradeStep",
+                "BuildHeadRev",
+                "PerformUpgrade201",
+            ]
+        );
+
+        // Completed steps carry `began`/`finished`; steps that never ran keep
+        // them `None` instead of failing the record.
+        let split_integ = upgrades
+            .iter()
+            .find(|step| step.commit_server == COMMIT_US_WEST && step.upgrade == "SplitInteg")
+            .expect("SplitInteg step");
+        assert_eq!(split_integ.state, "completed");
+        assert!(split_integ.began.is_some());
+        assert!(split_integ.finished.is_some());
+        let deprecated = upgrades
+            .iter()
+            .find(|step| {
+                step.commit_server == COMMIT_US_WEST && step.upgrade == "DeprecatedUpgradeStep"
+            })
+            .expect("DeprecatedUpgradeStep");
+        assert_eq!(deprecated.began, None);
+        assert_eq!(deprecated.finished, None);
+
+        // `commitServer` filters accept either the ServerID or the p4 server
+        // name, like every other mock list.
+        let by_server_id = client
+            .list_upgrades(filters(Some(COMMIT_EU_CENTRAL)).as_deref())
+            .await
+            .expect("filtered by server id");
+        assert!(!by_server_id.is_empty());
+        assert!(by_server_id
+            .iter()
+            .all(|step| step.commit_server == COMMIT_EU_CENTRAL));
+        let by_p4_name = client
+            .list_upgrades(filters(Some("p4-commit-01")).as_deref())
+            .await
+            .expect("filtered by p4 name");
+        assert!(!by_p4_name.is_empty());
+        assert!(by_p4_name
+            .iter()
+            .all(|step| step.commit_server == COMMIT_US_WEST));
     }
 
     /// Every mock group is attributed to one of the two mock commit servers,
@@ -1988,6 +2296,100 @@ mod tests {
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].change, 48_231);
         assert_eq!(limited[0].commit_server, COMMIT_US_WEST);
+    }
+
+    /// Every mock trigger is attributed to one of the two mock commit
+    /// servers with the composite `(commitGroup, serverId)` identity, and the
+    /// fixtures use official hyphenated trigger types. A repeated trigger
+    /// name mapping multiple paths is preserved (never deduplicated), and
+    /// entries keep their per-server table index.
+    #[tokio::test]
+    async fn mock_triggers_are_attributed_and_realistic() {
+        let client = MockP4Client::default();
+        let triggers = client.list_triggers(None).await.expect("triggers");
+        assert_eq!(triggers.len(), 6);
+        for trigger in &triggers {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == trigger.commit_server),
+                "unattributed trigger {}",
+                trigger.name
+            );
+            assert_eq!(trigger.commit_group, trigger.commit_server);
+            assert_eq!(trigger.server_id, trigger.commit_server);
+            assert!(!trigger.trigger_type.is_empty());
+            assert!(!trigger.path.is_empty());
+            assert!(!trigger.raw.is_empty());
+        }
+        let us_west: Vec<&str> = triggers
+            .iter()
+            .filter(|trigger| trigger.commit_server == COMMIT_US_WEST)
+            .map(|trigger| trigger.name.as_str())
+            .collect();
+        assert_eq!(
+            us_west,
+            vec![
+                "change-submit-notify",
+                "pre-publish-validate",
+                "form-in-guard"
+            ]
+        );
+        // Repeated-name fixture: `change-submit-audit` maps two paths on the
+        // EU commit server and both entries survive.
+        let audit: Vec<&Trigger> = triggers
+            .iter()
+            .filter(|trigger| trigger.name == "change-submit-audit")
+            .collect();
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[0].path, "//tools/...");
+        assert_eq!(audit[1].path, "//spec/...");
+        assert_eq!(audit[0].index, 0);
+        assert_eq!(audit[1].index, 1);
+        // Entry without a command still parses with an empty command.
+        let sparse = triggers
+            .iter()
+            .find(|trigger| trigger.name == "form-in-guard")
+            .expect("command-less trigger");
+        assert_eq!(sparse.command, "");
+        assert_eq!(sparse.path, "*");
+    }
+
+    /// `commitServer` filters accept either the server `ServerID` or its `p4`
+    /// server name when narrowing the mock triggers table.
+    #[tokio::test]
+    async fn commit_server_filters_narrow_mock_triggers() {
+        let client = MockP4Client::default();
+
+        let triggers = client
+            .list_triggers(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("triggers");
+        let names: Vec<&str> = triggers
+            .iter()
+            .map(|trigger| trigger.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "change-submit-audit",
+                "change-submit-audit",
+                "spec-form-check"
+            ]
+        );
+        assert!(triggers
+            .iter()
+            .all(|trigger| trigger.commit_server == COMMIT_EU_CENTRAL));
+
+        // `None` means "no filter"; an empty filter list matches nothing, and
+        // an unknown server matches nothing either.
+        assert_eq!(client.list_triggers(None).await.unwrap().len(), 6);
+        assert_eq!(client.list_triggers(Some(&[])).await.unwrap().len(), 0);
+        assert!(client
+            .list_triggers(filters(Some("commit-ap-south")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

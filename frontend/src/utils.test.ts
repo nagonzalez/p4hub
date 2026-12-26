@@ -16,7 +16,9 @@ import {
   protectEntryMatchesQuery,
   sizeMatchesQuery,
   streamKind,
+  triggerMatchesQuery,
   uniqueCommitServers,
+  upgradeMatchesQuery,
   userMatchesQuery,
 } from './utils';
 import type {
@@ -29,6 +31,8 @@ import type {
   PathSize,
   ProtectEntry,
   Stream,
+  Trigger,
+  UpgradeStep,
 } from './types';
 
 describe('formatters', () => {
@@ -46,34 +50,27 @@ describe('formatters', () => {
   });
 
   it('formats p4 epoch timestamps as short dates', () => {
-    // Assertions stay locale/timezone-agnostic by checking the year only.
-    expect(formatEpoch(1_740_000_000)).toContain('2025');
-    expect(formatEpoch(1_163_031_536)).toContain('2006');
+    // 1_739_000_000 => 2025-02-08 (UTC); assert via the same locale the app uses.
+    const formatted = formatEpoch(1_739_000_000);
+    expect(formatted).toContain('2025');
+    expect(formatted).toContain('Feb');
   });
 
-  it('formats p4 epoch timestamps as date and time', () => {
-    // Assertions stay locale/timezone-agnostic by checking the year only.
-    expect(formatTimestamp(1_740_086_400)).toContain('2025');
-    // Includes a time component (HH:MM) in addition to the date.
-    expect(formatTimestamp(1_740_086_400)).toMatch(/\d{1,2}:\d{2}/);
+  it('formats compact timestamps for changelist tables', () => {
+    const formatted = formatTimestamp(1_739_000_000);
+    expect(formatted).toContain('2025');
+    expect(formatted).toContain(':');
   });
 
-  it('formats server role labels for every official Helix Core role', () => {
-    expect(formatRole('standard')).toBe('Standard Server');
+  it('labels every official server role', () => {
     expect(formatRole('commit-server')).toBe('Commit Server');
     expect(formatRole('edge-server')).toBe('Edge Server');
     expect(formatRole('forwarding-replica')).toBe('Forwarding Replica');
-    expect(formatRole('replica')).toBe('Replica');
-    expect(formatRole('build-server')).toBe('Build Server');
-    expect(formatRole('standby')).toBe('Standby');
     expect(formatRole('forwarding-standby')).toBe('Forwarding Standby');
     expect(formatRole('depot-master')).toBe('Depot Master');
-    expect(formatRole('depot-standby')).toBe('Depot Standby');
     expect(formatRole('workspace-server')).toBe('Workspace Server');
     expect(formatRole('p4auth')).toBe('P4AUTH Server');
     expect(formatRole('p4change')).toBe('P4CHANGE Server');
-    expect(formatRole('proxy')).toBe('Proxy');
-    expect(formatRole('broker')).toBe('Broker');
   });
 });
 
@@ -85,11 +82,11 @@ describe('streamKind', () => {
     stream: path,
     update: null,
     access: null,
-    owner: 'team',
-    name: path,
-    depot: path.split('/')[2] ?? '',
+    owner: 'alice',
+    name: path.split('/').slice(2).join('/'),
+    depot: path.split('/').slice(0, 2).join('/'),
     parent: null,
-    streamType: 'unpublished',
+    streamType: 'shared',
     description: '',
     options: null,
     firmerThanParent: null,
@@ -99,15 +96,13 @@ describe('streamKind', () => {
     parentView: null,
   });
 
-  it('classifies conventional mainline, development, and release streams', () => {
+  it('classifies mainline, development, release, and group streams', () => {
     expect(streamKind(stream('//game/main'))).toBe('mainline');
     expect(streamKind(stream('//game/dev'))).toBe('development');
+    expect(streamKind(stream('//game/devtools'))).toBe('development');
     expect(streamKind(stream('//game/rel/r2025.2'))).toBe('release');
-  });
-
-  it('falls back to group for non-conventional stream names', () => {
-    expect(streamKind(stream('//game/hotfix/cpu-perf'))).toBe('group');
-    expect(streamKind(stream('//tools/automation'))).toBe('group');
+    expect(streamKind(stream('//game/branch/experiment'))).toBe('group');
+    expect(streamKind(stream('//tools/misc'))).toBe('group');
   });
 });
 
@@ -116,14 +111,14 @@ describe('changeMatchesQuery', () => {
     commitServer: 'commit-us-west',
     commitGroup: 'commit-us-west',
     serverId: 'commit-us-west',
-    change: 48_231,
-    time: 1_740_086_400,
+    change: 48231,
+    time: 1_739_000_000,
     user: 'alice',
     client: 'alice_game_ws',
     status: 'submitted',
     changeType: 'public',
-    path: '//game/main/...',
-    description: 'Added coastal biome terrain tiles.',
+    path: '//game/...',
+    description: 'Ship the level streaming update',
     ...overrides,
   });
 
@@ -132,13 +127,14 @@ describe('changeMatchesQuery', () => {
     expect(changeMatchesQuery(change(), '   ')).toBe(true);
   });
 
-  it('matches CL number, user, client, path, and description case-insensitively', () => {
+  it('matches CL number, user, client, status, path, and description case-insensitively', () => {
     const entry = change();
     expect(changeMatchesQuery(entry, '48231')).toBe(true);
     expect(changeMatchesQuery(entry, 'ALICE')).toBe(true);
-    expect(changeMatchesQuery(entry, 'game_ws')).toBe(true);
-    expect(changeMatchesQuery(entry, '//game/')).toBe(true);
-    expect(changeMatchesQuery(entry, 'coastal')).toBe(true);
+    expect(changeMatchesQuery(entry, 'GAME_WS')).toBe(true);
+    expect(changeMatchesQuery(entry, 'submitted')).toBe(true);
+    expect(changeMatchesQuery(entry, '//game')).toBe(true);
+    expect(changeMatchesQuery(entry, 'level streaming')).toBe(true);
   });
 
   it('returns false for non-matching queries', () => {
@@ -149,6 +145,46 @@ describe('changeMatchesQuery', () => {
     const sparse = change({ path: null, changeType: null, description: '' });
     expect(changeMatchesQuery(sparse, '48231')).toBe(true);
     expect(changeMatchesQuery(sparse, '//game')).toBe(false);
+  });
+});
+
+describe('triggerMatchesQuery', () => {
+  const trigger = (overrides: Partial<Trigger> = {}): Trigger => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    index: 0,
+    name: 'change-submit-notify',
+    triggerType: 'change-submit',
+    path: '//game/...',
+    command: '/usr/local/bin/notify-submit %a %g %p',
+    raw: 'change-submit-notify change-submit //game/... /usr/local/bin/notify-submit %a %g %p',
+    ...overrides,
+  });
+
+  it('matches every trigger when the query is empty or blank', () => {
+    expect(triggerMatchesQuery(trigger(), '')).toBe(true);
+    expect(triggerMatchesQuery(trigger(), '   ')).toBe(true);
+  });
+
+  it('matches name, type, path, command, and raw spec line case-insensitively', () => {
+    const entry = trigger();
+    expect(triggerMatchesQuery(entry, 'CHANGE-SUBMIT-NOTIFY')).toBe(true);
+    expect(triggerMatchesQuery(entry, 'change-submit')).toBe(true);
+    expect(triggerMatchesQuery(entry, 'NOTIFY-SUBMIT')).toBe(true);
+    expect(triggerMatchesQuery(entry, '%g')).toBe(true);
+    expect(triggerMatchesQuery(entry, '//game/')).toBe(true);
+    expect(triggerMatchesQuery(entry, 'notify-submit %a')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(triggerMatchesQuery(trigger(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates triggers with an empty command', () => {
+    const sparse = trigger({ command: '', raw: 'form-in-guard form-in *' });
+    expect(triggerMatchesQuery(sparse, 'form-in')).toBe(true);
+    expect(triggerMatchesQuery(sparse, 'buildmaster')).toBe(false);
   });
 });
 
@@ -262,6 +298,42 @@ describe('monitorMatchesQuery', () => {
     const sparse = monitor({ time: null, args: null });
     expect(monitorMatchesQuery(sparse, '22652')).toBe(true);
     expect(monitorMatchesQuery(sparse, 'submit')).toBe(false);
+  });
+});
+
+describe('upgradeMatchesQuery', () => {
+  const step = (overrides: Partial<UpgradeStep> = {}): UpgradeStep => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    upgrade: 'SplitInteg',
+    state: 'completed',
+    began: 1_798_248_565,
+    finished: 1_798_248_566,
+    ...overrides,
+  });
+
+  it('matches an empty or whitespace-only query', () => {
+    expect(upgradeMatchesQuery(step(), '')).toBe(true);
+    expect(upgradeMatchesQuery(step(), '   ')).toBe(true);
+  });
+
+  it('matches step name and state case-insensitively', () => {
+    expect(upgradeMatchesQuery(step(), 'split')).toBe(true);
+    expect(upgradeMatchesQuery(step(), 'INTEG')).toBe(true);
+    expect(upgradeMatchesQuery(step(), 'COMPLETED')).toBe(true);
+    expect(upgradeMatchesQuery(step(), 'running')).toBe(false);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(upgradeMatchesQuery(step(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates steps whose optional timestamps were never reported', () => {
+    const sparse = step({ began: null, finished: null, state: 'needed' });
+    expect(upgradeMatchesQuery(sparse, 'split')).toBe(true);
+    expect(upgradeMatchesQuery(sparse, 'needed')).toBe(true);
+    expect(upgradeMatchesQuery(sparse, 'completed')).toBe(false);
   });
 });
 

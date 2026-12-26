@@ -188,6 +188,18 @@ pub async fn handle_mcp(
                         }
                     },
                     {
+                        "name": "p4_get_triggers",
+                        "description": "List the read-only Perforce triggers table across every configured commit server (via `p4 -ztag triggers -o`, never mutating), each trigger attributed to the commit server it lives on, with its name, type, path, command, and table index. Entries are preserved in table order; a trigger name may repeat across multiple path mappings.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    {
                         "name": "p4_get_protect",
                         "description": "Return the read-only Perforce protections table (p4 -ztag protect -o) across every configured commit server, with commit server attribution and parsed protection entries.",
                         "inputSchema": {
@@ -214,6 +226,18 @@ pub async fn handle_mcp(
                     {
                         "name": "p4_list_monitor",
                         "description": "List currently monitored Perforce server processes (read-only p4 monitor show) across every configured commit server, merged newest-first, with commit server attribution, process id (PID), status, user, elapsed time, program, and command arguments. May require super or admin privileges on the commit servers.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "name": "p4_list_upgrades",
+                        "description": "List Perforce server upgrade steps (strictly read-only p4 upgrades) across every configured commit server, each attributed to the commit server that reported it, with upgrade step name, state (needed, pending, running, completed, isolated, or failed), and the optional began/finished unix epoch timestamps servers only report for steps that started or completed. Requires super access on the commit servers; a server that refuses the command is skipped instead of failing the whole fan-out.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -486,6 +510,29 @@ pub async fn handle_mcp(
                         )),
                     }
                 }
+                "p4_get_triggers" => {
+                    let commit_servers =
+                        match commit_server_argument(req.params.get("arguments")) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state.p4.list_triggers(commit_servers.as_deref()).await {
+                        Ok(triggers) => {
+                            let text = serde_json::to_string_pretty(&triggers).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
                 "p4_get_protect" => {
                     let commit_servers =
                         match commit_server_argument(req.params.get("arguments")) {
@@ -545,6 +592,29 @@ pub async fn handle_mcp(
                     match state.p4.list_monitor(commit_servers.as_deref()).await {
                         Ok(monitors) => {
                             let text = serde_json::to_string_pretty(&monitors).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
+                "p4_list_upgrades" => {
+                    let commit_servers =
+                        match commit_server_argument(req.params.get("arguments")) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state.p4.list_upgrades(commit_servers.as_deref()).await {
+                        Ok(upgrades) => {
+                            let text = serde_json::to_string_pretty(&upgrades).unwrap_or_default();
                             Json(JsonRpcResponse::ok(
                                 id,
                                 json!({

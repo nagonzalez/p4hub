@@ -11,7 +11,7 @@ use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
     normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, License, MonitorProcess,
     P4Client, P4Error, P4Group, P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream,
-    TopologySnapshot,
+    TopologySnapshot, Trigger, UpgradeStep,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -70,9 +70,11 @@ pub struct CacheTtlResponse {
     pub depots_secs: u64,
     pub streams_secs: u64,
     pub changes_secs: u64,
+    pub triggers_secs: u64,
     pub users_secs: u64,
     pub clients_secs: u64,
     pub groups_secs: u64,
+    pub upgrades_secs: u64,
 }
 
 #[derive(Serialize)]
@@ -94,9 +96,11 @@ fn cache_status(client: &CachedP4Client) -> CacheStatusResponse {
             depots_secs: ttls.depots.as_secs(),
             streams_secs: ttls.streams.as_secs(),
             changes_secs: ttls.changes.as_secs(),
+            triggers_secs: ttls.triggers.as_secs(),
             users_secs: ttls.users.as_secs(),
             clients_secs: ttls.clients.as_secs(),
             groups_secs: ttls.groups.as_secs(),
+            upgrades_secs: ttls.upgrades.as_secs(),
         },
     }
 }
@@ -268,6 +272,23 @@ pub async fn changes(
     Ok((cache_headers(outcome, backend), Json(changes)))
 }
 
+pub async fn triggers(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<Trigger>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (triggers, outcome, backend) = state
+        .p4
+        .list_triggers_cached(commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))?;
+    Ok((cache_headers(outcome, backend), Json(triggers)))
+}
+
 /// Lists Perforce users across every configured commit server.
 ///
 /// Supports the shared `?commitServer=` / `?commitGroup=` filters and
@@ -349,6 +370,38 @@ pub async fn groups(
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })?;
     Ok((cache_headers(outcome, backend), Json(groups)))
+}
+
+/// Lists Perforce server upgrade steps across every configured commit server.
+///
+/// Backed by the strictly read-only `p4 -ztag upgrades` command: it never
+/// triggers or mutates an upgrade, it only reports upgrade step status. Each
+/// step carries its originating `commitServer` / `commitGroup` / `serverId`
+/// identity.
+///
+/// Supports the shared `?commitServer=` / `?commitGroup=` filters and
+/// `?refresh=true` cache bypass like every other cached GET endpoint. `p4
+/// upgrades` requires `super` access: a commit server that refuses it is
+/// logged and skipped by the provider instead of failing the whole request;
+/// only when every configured commit server failed does the request fail.
+pub async fn upgrades(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<UpgradeStep>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (upgrades, outcome, backend) = state
+        .p4
+        .list_upgrades_cached(commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(upgrades)))
 }
 
 #[derive(Debug, Deserialize)]
