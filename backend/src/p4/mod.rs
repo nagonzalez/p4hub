@@ -404,6 +404,47 @@ pub struct MonitorProcess {
     pub args: Option<String>,
 }
 
+/// One Perforce server upgrade step as reported by the strictly read-only
+/// `p4 -ztag upgrades` command.
+///
+/// The fields mirror the real Helix Core `p4 upgrades` ztag schema: `upgrade`
+/// (the step name), `state` (`needed`, `pending`, `running`, `completed`,
+/// `isolated`, or `failed`), plus the `began`/`finished` unix epoch timestamps
+/// servers only report for steps that actually started or completed (e.g.
+/// deprecated placeholder steps report only `state`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpgradeStep {
+    /// Identifier of the commit server reporting this upgrade step
+    /// (`ServerID`).
+    ///
+    /// p4hub is multi-commit-server first: every Perforce entity carries the
+    /// originating commit server so list views can show and filter by it.
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this upgrade step's commit
+    /// server belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server reporting this upgrade step.
+    pub server_id: String,
+    /// Upgrade step name reported by `p4 upgrades` (`upgrade`, e.g.
+    /// `SplitInteg`). Step names are not guaranteed unique (deprecated
+    /// placeholder steps repeat), so consumers must not key rows by name
+    /// alone.
+    pub upgrade: String,
+    /// Raw state as reported by p4 (`state`): `needed`, `pending`, `running`,
+    /// `completed`, `isolated`, or `failed`. Keep the raw value; UI layers map
+    /// known states to labels/badges.
+    pub state: String,
+    /// Unix epoch seconds when the step began (`began`); optional because
+    /// servers omit it for steps that have not started (or ever ran, like
+    /// deprecated placeholders).
+    pub began: Option<i64>,
+    /// Unix epoch seconds when the step finished (`finished`); optional
+    /// because servers omit it until the step completes (a `running` step
+    /// reports `began` but no `finished`).
+    pub finished: Option<i64>,
+}
+
 /// A Perforce user as reported by `p4 -ztag users`, tagged with the commit
 /// server that reported it.
 ///
@@ -907,6 +948,19 @@ pub trait P4Client: Send + Sync {
         &self,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<MonitorProcess>, P4Error>;
+    /// Lists Perforce server upgrade steps (`p4 -ztag upgrades`, strictly
+    /// read-only) across every configured commit server, each attributed to
+    /// the commit server that reported it.
+    ///
+    /// `p4 upgrades` requires `super` access, so commit servers that refuse
+    /// it are logged and skipped individually and never break the other
+    /// servers' results. `commit_servers` optionally limits the fan-out to
+    /// the given commit server identifiers; `None` queries every configured
+    /// server.
+    async fn list_upgrades(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<UpgradeStep>, P4Error>;
     /// Lists Perforce users across every configured commit server, each
     /// attributed to the commit server that reported it.
     ///
