@@ -1,6 +1,7 @@
 import { Laptop, RefreshCw, Search } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import CommitServerFilter, { CommitServerBadge } from './CommitServerFilter';
+import { useCommitServerScope } from './CommitServerScope';
 import type { ClientWorkspace, TopologySnapshot } from './types';
 import {
   clientMatchesQuery,
@@ -82,7 +83,9 @@ export default function ClientsView() {
   const [search, setSearch] = useState('');
   // Selected commit server IDs (empty = All); options are discovered from the
   // topology plus the loaded clients.
-  const [selectedServers, setSelectedServers] = useState<string[]>([]);
+  // Selection is owned by the global app-shell scope (top-bar selector +
+  // `?commitServer=` URL sync); the per-page pills stay in sync with it.
+  const { selected: selectedServers, setSelected: setSelectedServers } = useCommitServerScope();
   // Commit server IDs reported by the topology so quieter servers with no
   // client workspaces are still selectable.
   const [topologyServers, setTopologyServers] = useState<string[]>([]);
@@ -208,14 +211,6 @@ export default function ClientsView() {
       ]),
     [clients, knownClientServers, topologyServers],
   );
-  // Prune stale selections (a server that dropped out after a refresh) from
-  // state so a stale choice cannot silently reactivate when it reappears.
-  useEffect(() => {
-    setSelectedServers((current) => {
-      const pruned = current.filter((server) => commitServerOptions.includes(server));
-      return pruned.length === current.length ? current : pruned;
-    });
-  }, [commitServerOptions]);
 
   const query = search.trim().toLowerCase();
   const filtered = useMemo(

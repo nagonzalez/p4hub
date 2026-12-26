@@ -117,6 +117,27 @@ function fetchCalls(fetchMock: ReturnType<typeof vi.fn>): { url: string; method:
   }));
 }
 
+/**
+ * Shell-friendly fetch mock: serves the topology snapshot for
+ * `/api/v1/topology` and an empty list for every other `/api/v1/*` GET so
+ * any registered view can render without per-endpoint fixtures.
+ */
+function mockShellFetch() {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (url.startsWith('/api/v1/topology') && method === 'GET') {
+      return jsonResponse(makeTopology(COMMIT_SERVER));
+    }
+    if (url.startsWith('/api/v1/') && method === 'GET') {
+      return jsonResponse([]);
+    }
+    throw new Error(`Unexpected fetch: ${method} ${url}`);
+  }) as ReturnType<typeof vi.fn>;
+  vi.stubGlobal('fetch', fetchMock);
+  return fetchMock;
+}
+
 async function startEditing(user: ReturnType<typeof userEvent.setup>) {
   await user.click(
     screen.getByRole('button', { name: `Edit commit group label for ${COMMIT_SERVER}` }),
@@ -127,6 +148,9 @@ async function startEditing(user: ReturnType<typeof userEvent.setup>) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // The app shell syncs the active view/scope into the URL; start each test
+  // from a clean location so URL state never leaks between tests.
+  window.history.replaceState(null, '', '/');
 });
 
 afterEach(() => {
@@ -141,7 +165,13 @@ describe('TopologyView commitGroup relabeling', () => {
     render(<App />);
 
     await waitFor(() => expect(screen.getByText(`group: ${COMMIT_SERVER}`)).toBeInTheDocument());
-    expect(fetchCalls(fetchMock).filter((call) => call.url === '/api/v1/topology')).toHaveLength(1);
+    // Two topology GETs: the app shell populates the global commit-server
+    // selector while TopologyView loads its own snapshot.
+    await waitFor(() =>
+      expect(fetchCalls(fetchMock).filter((call) => call.url === '/api/v1/topology')).toHaveLength(
+        2,
+      ),
+    );
 
     const input = await startEditing(user);
     await user.clear(input);
@@ -170,7 +200,7 @@ describe('TopologyView commitGroup relabeling', () => {
     await waitFor(() => expect(screen.getByText(`group: ${NEW_GROUP}`)).toBeInTheDocument());
     await waitFor(() =>
       expect(fetchCalls(fetchMock).filter((call) => call.url === '/api/v1/topology')).toHaveLength(
-        2,
+        3,
       ),
     );
 
@@ -312,5 +342,175 @@ describe('TopologyView commitGroup relabeling', () => {
 
     // The drawer must not keep showing the stale commit group.
     await waitFor(() => expect(within(drawer).getByText(NEW_GROUP)).toBeInTheDocument());
+  });
+});
+describe('App shell: workspace sidebar, global commit-server scope, and command palette', () => {
+  beforeEach(() => {
+    window.history.replaceState(null, '', '/');
+  });
+
+  function sidebarNav() {
+    return screen.getByRole('navigation', { name: 'Workspaces' });
+  }
+
+  it('renders the 5 workspace sections with all 12 registered views and navigates on click', async () => {
+    const fetchMock = mockShellFetch();
+    const user = userEvent.setup();
+    render(<App />);
+
+    const sidebar = sidebarNav();
+    for (const workspace of [
+      'Topology',
+      'Code & Storage',
+      'Identity & Access',
+      'Config & Automation',
+      'Operations',
+    ]) {
+      expect(within(sidebar).getByRole('heading', { name: workspace })).toBeInTheDocument();
+    }
+    // No flat top-level tab list remains in the header.
+    expect(screen.queryByRole('navigation', { name: 'Primary' })).toBeNull();
+
+    // Navigating from the sidebar swaps the view, marks it active, and syncs
+    // the URL so refreshes preserve the current view.
+    await user.click(within(sidebar).getByRole('button', { name: 'Users' }));
+    await waitFor(() =>
+      expect(fetchCalls(fetchMock)).toContainEqual({ url: '/api/v1/users', method: 'GET' }),
+    );
+    expect(within(sidebar).getByRole('button', { name: 'Users' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    );
+    expect(window.location.search).toContain('view=users');
+  });
+
+  it('restores the active view from the ?view= URL parameter on mount', async () => {
+    window.history.replaceState(null, '', '/?view=triggers');
+    const fetchMock = mockShellFetch();
+    render(<App />);
+
+    await waitFor(() =>
+      expect(fetchCalls(fetchMock)).toContainEqual({ url: '/api/v1/triggers', method: 'GET' }),
+    );
+    expect(within(sidebarNav()).getByRole('button', { name: 'Triggers' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    );
+  });
+
+  it('toggles the sidebar into a slide-over drawer and navigates from it', async () => {
+    mockShellFetch();
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole('button', { name: 'Toggle navigation' }));
+    const drawer = screen.getByRole('dialog', { name: 'Navigation menu' });
+    await user.click(within(drawer).getByRole('button', { name: 'Changelists' }));
+
+    // Navigating from the drawer closes it and syncs the URL.
+    expect(screen.queryByRole('dialog', { name: 'Navigation menu' })).not.toBeInTheDocument();
+    await waitFor(() => expect(window.location.search).toContain('view=changes'));
+  });
+
+  it('opens the command palette with Ctrl+K, filters by p4 keywords, and navigates on Enter', async () => {
+    const fetchMock = mockShellFetch();
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.keyboard('{Control>}k{/Control}');
+    const input = await screen.findByRole('combobox', { name: 'Command palette search' });
+    await user.type(input, 'p4 triggers');
+
+    const list = screen.getByRole('listbox', { name: 'Command palette results' });
+    expect(within(list).getByRole('option', { name: /Triggers/ })).toBeInTheDocument();
+    expect(within(list).queryByRole('option', { name: /Users/ })).not.toBeInTheDocument();
+
+    await user.keyboard('{Enter}');
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+    await waitFor(() =>
+      expect(fetchCalls(fetchMock)).toContainEqual({ url: '/api/v1/triggers', method: 'GET' }),
+    );
+    expect(window.location.search).toContain('view=triggers');
+  });
+
+  it('closes the command palette on Escape and via the top-bar trigger', async () => {
+    mockShellFetch();
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole('button', { name: 'Open command palette' }));
+    expect(screen.getByRole('dialog', { name: 'Command palette' })).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).not.toBeInTheDocument();
+  });
+
+  it('initializes the global commit-server scope from ?commitServer= and passes it into views', async () => {
+    window.history.replaceState(null, '', `/?view=users&commitServer=${COMMIT_SERVER}`);
+    const fetchMock = mockShellFetch();
+    render(<App />);
+
+    // The top-bar selector reflects the URL-provided scope…
+    expect(
+      screen.getByRole('button', { name: `Commit server scope: ${COMMIT_SERVER}` }),
+    ).toBeInTheDocument();
+    // …and the scoped selection reaches the view's API request.
+    await waitFor(() =>
+      expect(fetchCalls(fetchMock)).toContainEqual({
+        url: `/api/v1/users?commitGroup=${COMMIT_SERVER}`,
+        method: 'GET',
+      }),
+    );
+  });
+
+  it('switching the global selector syncs ?commitServer= and every view scope', async () => {
+    const fetchMock = mockShellFetch();
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(
+      screen.getByRole('button', { name: 'Commit server scope: All Commit Servers' }),
+    );
+    const header = screen.getByRole('banner');
+    const scopeGroup = within(header).getByRole('group', { name: 'Commit server filter' });
+    await user.click(within(scopeGroup).getByRole('button', { name: COMMIT_SERVER }));
+
+    // The selection lands in the URL and on the top-bar selector label…
+    await waitFor(() =>
+      expect(window.location.search).toContain(`commitServer=${COMMIT_SERVER}`),
+    );
+    expect(
+      screen.getByRole('button', { name: `Commit server scope: ${COMMIT_SERVER}` }),
+    ).toBeInTheDocument();
+
+    // Close the popover so its backdrop cannot intercept the next click.
+    await user.click(screen.getByRole('button', { name: 'Close commit server scope' }));
+
+    // …and is preserved when switching views (scope survives navigation).
+    await user.click(within(sidebarNav()).getByRole('button', { name: 'Users' }));
+    await waitFor(() =>
+      expect(fetchCalls(fetchMock)).toContainEqual({
+        url: `/api/v1/users?commitGroup=${COMMIT_SERVER}`,
+        method: 'GET',
+      }),
+    );
+  });
+
+  it('keeps the discovered commit-server options when the topology probe fails', async () => {
+    // The global selector must not reset when /api/v1/topology is unavailable.
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.startsWith('/api/v1/topology')) {
+        return jsonResponse(null, false, 500);
+      }
+      return jsonResponse([]);
+    }) as ReturnType<typeof vi.fn>;
+    vi.stubGlobal('fetch', fetchMock);
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(
+      screen.getByRole('button', { name: 'Commit server scope: All Commit Servers' }),
+    );
+    expect(screen.getByText('No commit servers discovered yet.')).toBeInTheDocument();
   });
 });

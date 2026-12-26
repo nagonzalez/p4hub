@@ -1,6 +1,7 @@
 import { AlertTriangle, HardDrive, RefreshCw, Search } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import CommitServerFilter, { CommitServerBadge } from './CommitServerFilter';
+import { useCommitServerScope } from './CommitServerScope';
 import type { PathSize, TopologySnapshot } from './types';
 import {
   commitServerMatches,
@@ -62,7 +63,9 @@ export default function SizesView() {
   const [pathInput, setPathInput] = useState('//...');
   const [activePath, setActivePath] = useState('//...');
   const [search, setSearch] = useState('');
-  const [selectedServers, setSelectedServers] = useState<string[]>([]);
+  // Selection is owned by the global app-shell scope (top-bar selector +
+  // `?commitServer=` URL sync); the per-page pills stay in sync with it.
+  const { selected: selectedServers, setSelected: setSelectedServers } = useCommitServerScope();
   const [topologyServers, setTopologyServers] = useState<string[]>([]);
   const [knownServers, setKnownServers] = useState<string[]>([]);
   const requestIdRef = useRef(0);
@@ -156,12 +159,6 @@ export default function SizesView() {
     [rows, knownServers, topologyServers],
   );
 
-  useEffect(() => {
-    setSelectedServers((current) => {
-      const pruned = current.filter((server) => commitServerOptions.includes(server));
-      return pruned.length === current.length ? current : pruned;
-    });
-  }, [commitServerOptions]);
 
   const query = search.trim().toLowerCase();
   const filtered = useMemo(
