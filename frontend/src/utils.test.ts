@@ -5,6 +5,7 @@ import {
   commitServerIdentities,
   commitServerMatches,
   dbStatMatchesQuery,
+  formatBytes,
   formatEpoch,
   formatLag,
   formatRole,
@@ -14,6 +15,7 @@ import {
   licenseMatchesQuery,
   monitorMatchesQuery,
   protectEntryMatchesQuery,
+  sizeMatchesQuery,
   streamKind,
   triggerMatchesQuery,
   uniqueCommitServers,
@@ -28,6 +30,7 @@ import type {
   MonitorProcess,
   P4Group,
   P4User,
+  PathSize,
   ProtectEntry,
   Stream,
   Trigger,
@@ -616,6 +619,40 @@ describe('commit server filtering helpers', () => {
     expect(usOnly.map((row) => row.name)).toEqual(['game', 'docs']);
     // With All selected everything stays visible again.
     expect(rows.filter((row) => commitServerMatches(row, []))).toHaveLength(3);
+  });
+});
+
+describe('sizes helpers', () => {
+  it('formats byte counts cleanly', () => {
+    expect(formatBytes(0)).toBe('0 B');
+    expect(formatBytes(-10)).toBe('0 B');
+    expect(formatBytes(512)).toBe('512 B');
+    expect(formatBytes(1024)).toBe('1.0 KiB');
+    expect(formatBytes(1024 ** 2 * 2.5)).toBe('2.5 MiB');
+    expect(formatBytes(1024 ** 3 * 3.25)).toBe('3.3 GiB');
+  });
+
+  it('matches sizes by path, commit server, commit group, and error', () => {
+    const entry: PathSize = {
+      commitServer: 'commit-us-west',
+      commitGroup: 'commit-us-west',
+      serverId: 'commit-us-west',
+      path: '//game/...',
+      fileCount: 100,
+      fileSize: 2048,
+      blockCount: 4,
+      error: null,
+    };
+    expect(sizeMatchesQuery(entry, '')).toBe(true);
+    expect(sizeMatchesQuery(entry, 'game')).toBe(true);
+    expect(sizeMatchesQuery(entry, 'US-WEST')).toBe(true);
+    expect(sizeMatchesQuery(entry, 'tools')).toBe(false);
+
+    const errored: PathSize = {
+      ...entry,
+      error: "You don't have permission for this operation.",
+    };
+    expect(sizeMatchesQuery(errored, 'permission')).toBe(true);
   });
 });
 
