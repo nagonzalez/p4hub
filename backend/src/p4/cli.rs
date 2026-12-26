@@ -1,11 +1,12 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::process::Command;
 
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     stamp_commit_groups, summarize_servers, validate_commit_group_label, validate_depot_name,
-    Changelist, ClientWorkspace, Depot, HealthStatus, P4Client, P4Error, P4User, ServerNode,
-    ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
+    validate_stream_name, Changelist, ClientWorkspace, Depot, HealthStatus, P4Client, P4Error,
+    P4User, ServerNode, ServerRole, SetCommitGroupResult, Stream, StreamLogBranch, StreamLogEntry,
+    StreamLogRevision, TopologySnapshot, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -379,6 +380,90 @@ impl CliP4Client {
             let name = canonical_path(ztag_field(record, &["name", "Depot"]).unwrap_or(""));
             name == wanted || name.starts_with(&format!("{wanted}/"))
         }))
+    }
+
+    /// Runs `p4 -ztag streamlog <stream>` for every stream of one commit
+    /// server (or for the single explicitly filtered stream) and maps the
+    /// records onto [`StreamLogEntry`] values.
+    ///
+    /// Strictly read-only: only `streams` enumeration and `streamlog` queries
+    /// are issued, never interactive or mutating flags. Every per-stream
+    /// `streamlog` query runs concurrently (Parallelize-First). A stream that
+    /// does not exist on this server (`Stream '...' doesn't exist.`) is
+    /// skipped instead of failing the whole request: commit servers in a
+    /// multi-commit deployment legitimately host disjoint streams, and a
+    /// stream deleted between enumeration and the log query is a benign race.
+    async fn stream_logs_for_target(
+        &self,
+        target: &CommitServerTarget,
+        stream_filter: Option<&str>,
+    ) -> Result<Vec<StreamLogEntry>, P4Error> {
+        // Resolve which streams to query on this server: the explicit filter,
+        // or every stream reported by `p4 -ztag streams`.
+        let streams: Vec<String> = match stream_filter {
+            Some(filter) => vec![filter.to_string()],
+            None => self
+                .run_ztag(target.port.as_deref(), &["streams"])
+                .await?
+                .iter()
+                .filter_map(|record| ztag_field(record, &["Stream", "stream"]).map(canonical_path))
+                .filter(|stream| !stream.is_empty())
+                .collect(),
+        };
+
+        // Parallelize-First: query every stream's spec history concurrently.
+        let mut queries = tokio::task::JoinSet::new();
+        for stream in streams {
+            let client = self.clone();
+            let port = target.port.clone();
+            queries.spawn(async move {
+                let outcome = client
+                    .run_ztag(port.as_deref(), &["streamlog", stream.as_str()])
+                    .await;
+                (stream, outcome)
+            });
+        }
+
+        let mut entries = Vec::new();
+        while let Some(joined) = queries.join_next().await {
+            let (stream, outcome) = joined.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 streamlog probe failed: {err}"))
+            })?;
+            match outcome {
+                Ok(records) => {
+                    for record in &records {
+                        if let Some(entry) = stream_log_from_record(record) {
+                            entries.push(entry);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let message = err.to_string().to_lowercase();
+                    if message.contains("doesn't exist")
+                        || message.contains("does not exist")
+                        || message.contains("not found")
+                    {
+                        tracing::debug!(
+                            commit_server = target.id,
+                            stream = stream,
+                            %err,
+                            "p4 -ztag streamlog skipped a stream this commit server \
+                             does not host"
+                        );
+                        continue;
+                    }
+                    return Err(P4Error::CommandFailed(format!(
+                        "p4 -ztag streamlog {stream} failed on commit server {}: {err}",
+                        target.id
+                    )));
+                }
+            }
+        }
+
+        // JoinSet completion order is arbitrary; sort by stream path so the
+        // merged output stays deterministic.
+        entries.sort_by(|a, b| a.stream.cmp(&b.stream));
+        Ok(entries)
     }
 }
 
@@ -947,6 +1032,143 @@ pub fn client_workspace_from_record(record: &HashMap<String, String>) -> Option<
     })
 }
 
+/// Splits a `p4 -ztag streamlog` ztag key into `(base, revision, sub-index)`.
+///
+/// Real `p4 -ztag streamlog` output numbers every per-revision field with the
+/// revision index (`change0`, `action1`, `desc12`, ...) and numbers the
+/// comma-indexed branch provenance sub-fields with both the revision and the
+/// sub-index (`how2,0`, `stream2,0`, `field2,1`, `startFromChange2,0`,
+/// `endFromChange2,3`). The record-identifying `stream` key carries no digits
+/// and returns `None`. Returns `None` for keys that are not `<base><N>[,<M>]`
+/// shaped.
+fn split_streamlog_key(key: &str) -> Option<(&str, u32, Option<u32>)> {
+    let (head, sub) = match key.split_once(',') {
+        Some((head, sub)) => (head, sub.parse::<u32>().ok()),
+        None => (key, None),
+    };
+    let digit_start = head.find(|c: char| c.is_ascii_digit())?;
+    let (base, number) = head.split_at(digit_start);
+    // The comma sub-index is required for provenance keys but tolerated as
+    // `None` here; callers only consult it for branch sub-fields.
+    Some((base, number.parse::<u32>().ok()?, sub))
+}
+
+/// Mutable per-revision accumulator used while mapping a
+/// `p4 -ztag streamlog` record.
+#[derive(Default)]
+struct StreamLogRevisionParts {
+    change: Option<u64>,
+    action: String,
+    time: Option<i64>,
+    user: Option<String>,
+    client: Option<String>,
+    associated_change: Option<u64>,
+    description: String,
+}
+
+/// Maps one `p4 -ztag streamlog <stream>` record onto a typed
+/// [`StreamLogEntry`], mirroring the complete indexed field set real output
+/// reports: the record `stream` spec path plus `change<N>`, `action<N>`,
+/// `time<N>`, `user<N>`, `client<N>`, `associatedChange<N>`, `desc<N>`, and
+/// the optional comma-indexed branch provenance sub-fields `how<N,M>`,
+/// `stream<N,M>`, `field<N,M>`, `startFromChange<N,M>`, and
+/// `endFromChange<N,M>`.
+///
+/// Real servers omit some fields for some revisions (unsubmitted edits report
+/// no `change`/`associatedChange`; `user`/`client` appear only when a user
+/// saved the spec), so those stay optional. Records without a `stream` spec
+/// path are skipped. [`StreamLogEntry::commit_server`] is stamped by the
+/// multi-commit fan-out in
+/// [`P4Client::list_stream_logs`](super::P4Client::list_stream_logs).
+///
+/// Revisions keep p4's newest-first order: revision index `0` is the newest
+/// revision of the stream spec.
+pub fn stream_log_from_record(record: &HashMap<String, String>) -> Option<StreamLogEntry> {
+    let stream = canonical_path(ztag_field(record, &["stream", "Stream"]).unwrap_or(""));
+    if stream.is_empty() {
+        return None;
+    }
+
+    let mut revisions: BTreeMap<u32, StreamLogRevisionParts> = BTreeMap::new();
+    // Branch provenance keyed by (revision, sub-index) so multiple provenance
+    // entries of one revision (e.g. several copied fields) keep p4 order.
+    let mut branches: BTreeMap<(u32, u32), StreamLogBranch> = BTreeMap::new();
+
+    for (key, value) in record {
+        let Some((base, revision, sub)) = split_streamlog_key(key) else {
+            continue;
+        };
+        match base.to_ascii_lowercase().as_str() {
+            "change" => {
+                revisions.entry(revision).or_default().change = value.trim().parse::<u64>().ok();
+            }
+            "action" => {
+                revisions.entry(revision).or_default().action = value.trim().to_string();
+            }
+            "time" => {
+                revisions.entry(revision).or_default().time = value.trim().parse::<i64>().ok();
+            }
+            "user" => {
+                revisions.entry(revision).or_default().user = Some(value.trim().to_string());
+            }
+            "client" => {
+                revisions.entry(revision).or_default().client = Some(value.trim().to_string());
+            }
+            "associatedchange" => {
+                revisions.entry(revision).or_default().associated_change =
+                    value.trim().parse::<u64>().ok();
+            }
+            "desc" => {
+                revisions.entry(revision).or_default().description = value.trim().to_string();
+            }
+            "how" | "stream" | "field" | "startfromchange" | "endfromchange" => {
+                // Provenance sub-fields are always comma-indexed
+                // (`how<N,M>`); a bare `stream` key is the record identity,
+                // handled above, and never reaches this arm with a revision.
+                let Some(sub_index) = sub else {
+                    continue;
+                };
+                let entry = branches.entry((revision, sub_index)).or_default();
+                match base.to_ascii_lowercase().as_str() {
+                    "how" => entry.how = Some(value.trim().to_string()),
+                    "stream" => entry.stream = Some(value.trim().to_string()),
+                    "field" => entry.field = Some(value.trim().to_string()),
+                    "startfromchange" => entry.start_from_change = Some(value.trim().to_string()),
+                    _ => entry.end_from_change = Some(value.trim().to_string()),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mapped = revisions
+        .into_iter()
+        .map(|(revision, parts)| StreamLogRevision {
+            revision,
+            change: parts.change,
+            action: parts.action,
+            time: parts.time,
+            user: parts.user,
+            client: parts.client,
+            associated_change: parts.associated_change,
+            description: parts.description,
+            branches: branches
+                .iter()
+                .filter(|((branch_revision, _), _)| *branch_revision == revision)
+                .map(|(_, branch)| branch.clone())
+                .collect(),
+        })
+        .collect();
+
+    Some(StreamLogEntry {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        stream,
+        revisions: mapped,
+    })
+}
+
 /// True when a per-server `p4` failure is a permission restriction (a
 /// protected installation or a `super`/`admin`-only command denial) rather
 /// than a connectivity, authentication, or configuration failure.
@@ -1334,6 +1556,111 @@ impl P4Client for CliP4Client {
         Ok(clients)
     }
 
+    /// Runs `p4 -ztag streamlog` across every selected commit server and
+    /// merges the per-stream spec histories, tagging each entry with the
+    /// `ServerID` of the connection it came from.
+    ///
+    /// Strictly read-only: never invokes interactive or mutating flags. An
+    /// empty or whitespace-only `stream` filter means "every stream": the
+    /// streams of each selected server are enumerated with `p4 -ztag streams`
+    /// and every stream's history is queried. Streams a server does not host
+    /// are skipped, so a stream that exists on only some commit servers never
+    /// fails the whole request.
+    ///
+    /// A server that denies the query (protected installation, insufficient
+    /// permissions) is logged and skipped while other commit servers succeed;
+    /// genuine failures (unreachable server, auth error) propagate instead of
+    /// being masked as an empty history list.
+    async fn list_stream_logs(
+        &self,
+        stream: Option<&str>,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<StreamLogEntry>, P4Error> {
+        let stream_filter = validate_stream_name(stream.unwrap_or(""))?;
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            let stream_filter = stream_filter.clone();
+            queries.spawn(async move {
+                let outcome = client
+                    .stream_logs_for_target(&target, stream_filter.as_deref())
+                    .await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(joined.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 streamlog probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        let mut succeeded = 0usize;
+        let mut denied = 0usize;
+        for (_, target, outcome) in ordered {
+            let target_entries = match outcome {
+                Ok(entries) => {
+                    succeeded += 1;
+                    entries
+                }
+                Err(err) if is_permission_error(&err) => {
+                    // A permission denial only justifies skipping while other
+                    // commit servers succeed; the all-denied case fails below.
+                    denied += 1;
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag streamlog denied (insufficient permissions); \
+                         skipping this commit server"
+                    );
+                    continue;
+                }
+                // Non-permission failures (unreachable server, missing
+                // binary, auth failure) must surface instead of being masked
+                // as an empty, cached history list.
+                Err(err) => {
+                    return Err(P4Error::CommandFailed(format!(
+                        "p4 -ztag streamlog failed on commit server {}: {err}",
+                        target.id
+                    )));
+                }
+            };
+            for mut entry in target_entries {
+                entry.commit_server.clone_from(&target.id);
+                entry.commit_group.clone_from(&target.commit_group);
+                entry.server_id.clone_from(&target.id);
+                // One server reports a stream spec history only once; other
+                // commit servers legitimately report the same stream path.
+                if seen.insert((target.id.clone(), entry.stream.clone())) {
+                    entries.push(entry);
+                }
+            }
+        }
+        if succeeded == 0 && denied > 0 {
+            // Every selected commit server denied the command: reporting an
+            // empty list would mask a fleet-wide permission misconfiguration.
+            return Err(P4Error::CommandFailed(
+                "p4 -ztag streamlog was denied by every selected commit server".to_string(),
+            ));
+        }
+        Ok(entries)
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -1440,7 +1767,8 @@ mod tests {
         depot_from_record, is_permission_error, is_property_permission_error, node_from_info,
         parse_ztag, resolve_commit_group_target, server_node_from_record,
         server_role_from_service_token, server_role_from_services, server_role_from_type,
-        stream_from_record, user_from_record, CommitServerTarget, HealthStatus, ServerRole,
+        split_streamlog_key, stream_from_record, stream_log_from_record, user_from_record,
+        CommitServerTarget, HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -2129,6 +2457,115 @@ Reviewed-by: QA. Fixes #4812.
     fn client_workspace_from_record_skips_records_without_a_client_name() {
         let record = HashMap::from([("Owner".to_string(), "alice".to_string())]);
         assert!(client_workspace_from_record(&record).is_none());
+    }
+
+    /// Realistic `p4 -ztag streamlog` reference output shaped like verbatim
+    /// server output: one stream spec history whose indexed revision fields
+    /// (`change<N>` ... `desc<N>`) all belong to a single record, a multiline
+    /// `desc` continuation line, and comma-indexed branch provenance
+    /// sub-fields (`how<N,M>`, `stream<N,M>`, `field<N,M>`,
+    /// `startFromChange<N,M>`, `endFromChange<N,M>`) on the oldest revision.
+    const STREAMLOG_FIXTURE: &str = "\
+... stream //game/proj/main
+... change0 8
+... action0 edit
+... time0 1798244846
+... user0 init
+... client0 b1007e853779
+... associatedChange0 8
+... desc0 Stream //game/proj/main saved.
+... change1 7
+... action1 edit
+... time1 1798244846
+... user1 init
+... client1 b1007e853779
+... associatedChange1 7
+... desc1 Branch from //game/proj/main at change 2.
+Reviewed-by: release-eng.
+... change2 1
+... action2 add
+... time2 1798244795
+... user2 init
+... client2 b1007e853779
+... associatedChange2 1
+... desc2 Stream //game/proj/main saved.
+... how2,0 branch into
+... stream2,0 //game/proj/dev
+... field2,0 Paths
+... startFromChange2,0 default
+... endFromChange2,0 2
+";
+
+    #[test]
+    fn split_streamlog_key_splits_indexed_keys() {
+        // Plain indexed revision fields.
+        assert_eq!(split_streamlog_key("change0"), Some(("change", 0, None)));
+        assert_eq!(split_streamlog_key("change12"), Some(("change", 12, None)));
+        // Comma-indexed provenance sub-fields carry a second index.
+        assert_eq!(split_streamlog_key("how2,0"), Some(("how", 2, Some(0))));
+        assert_eq!(
+            split_streamlog_key("startFromChange1,3"),
+            Some(("startFromChange", 1, Some(3)))
+        );
+        // The record identity key (no digits) and malformed keys are skipped.
+        assert_eq!(split_streamlog_key("stream"), None);
+        assert_eq!(split_streamlog_key("change"), None);
+        assert_eq!(split_streamlog_key("how2,x"), Some(("how", 2, None)));
+    }
+
+    #[test]
+    fn parses_ztag_streamlog_records() {
+        let records = parse_ztag(STREAMLOG_FIXTURE);
+        assert_eq!(
+            records.len(),
+            1,
+            "indexed streamlog keys (change0, change1, ...) belong to one record"
+        );
+
+        let entry = stream_log_from_record(&records[0]).expect("stream log entry");
+        assert_eq!(entry.stream, "//game/proj/main");
+        // Attribution is stamped by the multi-commit fan-out, not the mapper.
+        assert_eq!(entry.commit_server, "");
+
+        // Revisions keep p4's newest-first order.
+        let revisions = &entry.revisions;
+        assert_eq!(revisions.len(), 3);
+
+        let newest = &revisions[0];
+        assert_eq!(newest.revision, 0);
+        assert_eq!(newest.change, Some(8));
+        assert_eq!(newest.action, "edit");
+        assert_eq!(newest.time, Some(1_798_244_846));
+        assert_eq!(newest.user.as_deref(), Some("init"));
+        assert_eq!(newest.client.as_deref(), Some("b1007e853779"));
+        assert_eq!(newest.associated_change, Some(8));
+        assert_eq!(newest.description, "Stream //game/proj/main saved.");
+        assert!(newest.branches.is_empty());
+
+        // Multiline `desc` continuation lines stay intact on indexed keys.
+        assert_eq!(
+            revisions[1].description,
+            "Branch from //game/proj/main at change 2.\nReviewed-by: release-eng."
+        );
+
+        // The oldest revision reports the branch provenance sub-fields.
+        let oldest = &revisions[2];
+        assert_eq!(oldest.revision, 2);
+        assert_eq!(oldest.action, "add");
+        assert_eq!(oldest.change, Some(1));
+        assert_eq!(oldest.branches.len(), 1);
+        let branch = &oldest.branches[0];
+        assert_eq!(branch.how.as_deref(), Some("branch into"));
+        assert_eq!(branch.stream.as_deref(), Some("//game/proj/dev"));
+        assert_eq!(branch.field.as_deref(), Some("Paths"));
+        assert_eq!(branch.start_from_change.as_deref(), Some("default"));
+        assert_eq!(branch.end_from_change.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn stream_log_from_record_skips_records_without_a_stream() {
+        let record = HashMap::from([("change0".to_string(), "8".to_string())]);
+        assert!(stream_log_from_record(&record).is_none());
     }
 
     #[test]
@@ -3984,6 +4421,259 @@ esac"#,
                 .await
                 .expect("server name filter");
             assert_eq!(depot_names(&depots), vec!["//game"]);
+        }
+
+        /// `p4` stub modelling a two-commit-server deployment with stream
+        /// spec histories: commit-a hosts `//game/main` and `//game/dev`,
+        /// commit-b hosts `//tools/main`. Streams a server does not host
+        /// produce the same `doesn't exist` error a real p4d reports.
+        fn write_streamlog_p4(name: &str) -> String {
+            write_fake_p4(
+                name,
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*streams*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... Stream //game/main' '... Type mainline' '... Depot game' '... Stream //game/dev' '... Type development' '... Depot game' ;;
+  *) printf '%s\n' '... Stream //tools/main' '... Type mainline' '... Depot tools' ;;
+  esac
+  ;;
+*streamlog*)
+  case "$*" in
+  *p4a*)
+    case "$*" in
+    *"//game/main"*) printf '%s\n' \
+      '... stream //game/main' \
+      '... change0 48100' '... action0 edit' '... time0 1740000000' \
+      '... user0 alice' '... client0 alice_game_ws' '... associatedChange0 48100' \
+      '... desc0 Locked Options after the milestone freeze.' \
+      '... change1 46000' '... action1 add' '... time1 1700000000' \
+      '... user1 init' '... associatedChange1 46000' \
+      '... desc1 Stream //game/main saved.' ;;
+    *"//game/dev"*) printf '%s\n' \
+      '... stream //game/dev' \
+      '... change0 48020' '... action0 edit' '... time0 1739913600' \
+      '... user0 erin' '... client0 erin_game_ws' '... associatedChange0 48020' \
+      '... desc0 Relaxed lockdesc for daytime integration work.' \
+      '... change1 45200' '... action1 add' '... time1 1735000000' \
+      '... user1 gamedevs' '... client1 bob_engine_ws' '... associatedChange1 45200' \
+      '... desc1 Stream //game/dev saved.' \
+      '... how1,0 branch into' '... stream1,0 //game/main' \
+      '... field1,0 Paths' '... startFromChange1,0 default' '... endFromChange1,0 45199' ;;
+    *)
+      printf "Stream '%s' doesn't exist.\n" "${*##* }" >&2
+      exit 1 ;;
+    esac ;;
+  *)
+    case "$*" in
+    *"//tools/main"*) printf '%s\n' \
+      '... stream //tools/main' \
+      '... change0 47300' '... action0 edit' '... time0 1733888000' \
+      '... user0 franz' '... client0 franz_tools_ws' '... associatedChange0 47300' \
+      '... desc0 Enabled lockdesc on the tools mainline.' ;;
+    *)
+      printf "Stream '%s' doesn't exist.\n" "${*##* }" >&2
+      exit 1 ;;
+    esac ;;
+  esac
+  ;;
+esac"#,
+            )
+        }
+
+        /// Stream spec histories fan out across every configured commit
+        /// server: each stream on each server is queried concurrently, every
+        /// entry carries the originating commit server attribution, and a
+        /// stream a server does not host is skipped instead of failing the
+        /// whole request.
+        #[tokio::test]
+        async fn stream_logs_fan_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_streamlog_p4("streamlog-fanout"));
+
+            // No stream filter: every stream on every commit server, with
+            // the `(commitGroup, serverId)` composite identity stamped from
+            // the connection each history was read through.
+            let entries = client
+                .list_stream_logs(None, None)
+                .await
+                .expect("stream logs");
+            let attributed: Vec<(&str, &str)> = entries
+                .iter()
+                .map(|entry| (entry.stream.as_str(), entry.commit_server.as_str()))
+                .collect();
+            assert_eq!(
+                attributed,
+                vec![
+                    ("//game/dev", "commit-a"),
+                    ("//game/main", "commit-a"),
+                    ("//tools/main", "commit-b"),
+                ]
+            );
+            assert!(entries.iter().all(|entry| {
+                entry.commit_group == entry.commit_server && entry.server_id == entry.commit_server
+            }));
+
+            // The branch provenance of a branched stream survives the fan-out.
+            let dev = entries
+                .iter()
+                .find(|entry| entry.stream == "//game/dev")
+                .expect("//game/dev");
+            let added = dev.revisions.last().expect("add revision");
+            assert_eq!(added.action, "add");
+            assert_eq!(added.branches.len(), 1);
+            assert_eq!(added.branches[0].stream.as_deref(), Some("//game/main"));
+            assert_eq!(
+                added.branches[0].start_from_change.as_deref(),
+                Some("default")
+            );
+
+            // An explicit stream filter queries only that stream; commit
+            // servers that do not host it are skipped, not failed.
+            let entries = client
+                .list_stream_logs(Some("//tools/main"), None)
+                .await
+                .expect("filtered stream logs");
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].stream, "//tools/main");
+            assert_eq!(entries[0].commit_server, "commit-b");
+
+            // commitServer filters narrow the fan-out.
+            let entries = client
+                .list_stream_logs(None, Some(&filters("commit-b")))
+                .await
+                .expect("filtered by commit server");
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].stream, "//tools/main");
+
+            // Unknown commit servers match nothing (an empty list, not an
+            // error).
+            let entries = client
+                .list_stream_logs(None, Some(&filters("commit-nowhere")))
+                .await
+                .expect("unknown commit server");
+            assert!(entries.is_empty());
+
+            // Invalid stream specs are rejected before p4 is invoked: they
+            // can never be parsed as a CLI flag or wildcard.
+            assert!(matches!(
+                client.list_stream_logs(Some("//game/..."), None).await,
+                Err(P4Error::InvalidInput(_))
+            ));
+            assert!(matches!(
+                client.list_stream_logs(Some("-l"), None).await,
+                Err(P4Error::InvalidInput(_))
+            ));
+            assert!(matches!(
+                client
+                    .list_stream_logs(Some("//game/main#have"), None)
+                    .await,
+                Err(P4Error::InvalidInput(_))
+            ));
+        }
+
+        /// A commit server that denies `p4 streamlog` (insufficient
+        /// permissions, e.g. a `super`/`admin`-only installation) is skipped
+        /// while other commit servers succeed; only an all-denied fan-out
+        /// fails instead of returning a misleading empty history list.
+        #[tokio::test]
+        async fn stream_logs_skip_permission_denied_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "streamlog-permissions",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*streams*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... Stream //game/main' '... Type mainline' '... Depot game' ;;
+  *) printf '%s\n' '... Stream //tools/main' '... Type mainline' '... Depot tools' ;;
+  esac
+  ;;
+*streamlog*)
+  case "$*" in
+  *p4a*) printf "User '%s' doesn't have permission for operation.\n" "${*##* }" >&2; exit 1 ;;
+  *) printf '%s\n' \
+    '... stream //tools/main' \
+    '... change0 47300' '... action0 edit' '... time0 1733888000' \
+    '... user0 franz' '... client0 franz_tools_ws' '... associatedChange0 47300' \
+    '... desc0 Enabled lockdesc on the tools mainline.' ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            // commit-a denies the query; commit-b still reports its history.
+            let entries = client
+                .list_stream_logs(None, None)
+                .await
+                .expect("stream logs");
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].stream, "//tools/main");
+            assert_eq!(entries[0].commit_server, "commit-b");
+
+            // If every selected commit server denies the query, the request
+            // fails instead of returning a misleading empty history list.
+            let err = client
+                .list_stream_logs(None, Some(&filters("commit-a")))
+                .await
+                .expect_err("all-denied must fail");
+            assert!(
+                err.to_string()
+                    .contains("denied by every selected commit server"),
+                "{err}"
+            );
+        }
+
+        /// Genuine failures (unreachable server, auth error) propagate as
+        /// errors instead of being masked as an empty history list.
+        #[tokio::test]
+        async fn stream_logs_propagate_non_permission_failures() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "streamlog-failures",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*streams*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... Stream //game/main' '... Type mainline' '... Depot game' ;;
+  *) printf '%s\n' '... Stream //tools/main' '... Type mainline' '... Depot tools' ;;
+  esac
+  ;;
+*streamlog*)
+  case "$*" in
+  *p4a*) printf "Connect to server failed; check P4PORT configuration.\n" >&2; exit 1 ;;
+  *) printf '%s\n' \
+    '... stream //tools/main' \
+    '... change0 47300' '... action0 edit' '... time0 1733888000' \
+    '... user0 franz' '... client0 franz_tools_ws' '... associatedChange0 47300' \
+    '... desc0 Enabled lockdesc on the tools mainline.' ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let err = client
+                .list_stream_logs(None, None)
+                .await
+                .expect_err("connectivity failure must propagate");
+            assert!(err.to_string().contains("commit-a"), "{err}");
         }
     }
 }

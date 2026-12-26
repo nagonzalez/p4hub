@@ -35,6 +35,9 @@ unbounded prose).
 - Never rely on the `p4 <spec> -o` exit code for existence checks: it prints a
   template and exits `0` even for missing specs. Probe existence via
   `p4 -ztag <plural>` and inspect the returned records instead.
+- Commands with indexed repeating fields (`p4 streamlog` emits `change0`,
+  `change1`, ... plus comma-indexed provenance `how2,0`, `stream2,0`) need
+  key-index splitting beside `parse_ztag()`; never hand-roll record assembly.
 - Helix Core `2026.2` fresh servers (`configurationVersion=2`) enforce
   `security=4`, `dm.user.noautocreate=2`, and `dm.info.hide=1`, and require
   `ParentView: inherit` when running `p4 stream -i`.

@@ -5,9 +5,10 @@ use async_trait::async_trait;
 
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
-    summarize_servers, validate_commit_group_label, validate_depot_name, Changelist,
-    ClientWorkspace, Depot, HealthStatus, P4Client, P4Error, P4User, ServerNode, ServerRole,
-    SetCommitGroupResult, Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
+    summarize_servers, validate_commit_group_label, validate_depot_name, validate_stream_name,
+    Changelist, ClientWorkspace, Depot, HealthStatus, P4Client, P4Error, P4User, ServerNode,
+    ServerRole, SetCommitGroupResult, Stream, StreamLogBranch, StreamLogEntry, StreamLogRevision,
+    TopologySnapshot, COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -812,6 +813,286 @@ fn mock_clients() -> Vec<ClientWorkspace> {
     ]
 }
 
+/// Builds one branch/merge provenance entry for the `mock_stream_logs`
+/// fixture, mirroring the comma-indexed `how`/`stream`/`field`/
+/// `startFromChange`/`endFromChange` sub-fields real `p4 -ztag streamlog`
+/// output reports for branch actions.
+fn mock_stream_log_branch(
+    how: &str,
+    stream: &str,
+    field: &str,
+    start_from_change: &str,
+    end_from_change: &str,
+) -> StreamLogBranch {
+    StreamLogBranch {
+        how: Some(how.into()),
+        stream: Some(stream.into()),
+        field: Some(field.into()),
+        start_from_change: Some(start_from_change.into()),
+        end_from_change: Some(end_from_change.into()),
+    }
+}
+
+/// Stream spec histories (`p4 -ztag streamlog`) for every mock stream across
+/// both mock commit servers, mirroring real ztag field semantics: revisions
+/// are newest-first, the oldest revision of a branched stream carries the
+/// `branch into` provenance sub-fields, and unsubmitted spec edits report no
+/// `change`/`associatedChange`. Service-created streams omit the `client`
+/// field, exactly like real servers omit optional fields.
+fn mock_stream_logs() -> Vec<StreamLogEntry> {
+    vec![
+        StreamLogEntry {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            stream: "//game/main".into(),
+            revisions: vec![
+                StreamLogRevision {
+                    revision: 0,
+                    change: Some(48_100),
+                    action: "edit".into(),
+                    time: Some(1_740_000_000),
+                    user: Some("gamedevs".into()),
+                    client: Some("alice_game_ws".into()),
+                    associated_change: Some(48_100),
+                    description: "Locked Options after the 2025.2 milestone freeze.\nReviewed-by: release-eng.".into(),
+                    branches: vec![],
+                },
+                StreamLogRevision {
+                    revision: 1,
+                    change: Some(47_950),
+                    action: "edit".into(),
+                    time: Some(1_738_800_000),
+                    user: Some("gamedevs".into()),
+                    client: Some("bob_engine_ws".into()),
+                    associated_change: Some(47_950),
+                    description: "Enabled toparent change flow for the engine sync.".into(),
+                    branches: vec![],
+                },
+                StreamLogRevision {
+                    revision: 2,
+                    change: Some(46_000),
+                    action: "add".into(),
+                    time: Some(1_700_000_000),
+                    user: Some("init".into()),
+                    // Service-created streams omit the optional `client`.
+                    client: None,
+                    associated_change: Some(46_000),
+                    description: "Stream //game/main saved.".into(),
+                    branches: vec![],
+                },
+            ],
+        },
+        StreamLogEntry {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            stream: "//game/dev".into(),
+            revisions: vec![
+                StreamLogRevision {
+                    revision: 0,
+                    change: Some(48_020),
+                    action: "edit".into(),
+                    time: Some(1_739_913_600),
+                    user: Some("erin".into()),
+                    client: Some("erin_game_ws".into()),
+                    associated_change: Some(48_020),
+                    description: "Relaxed lockdesc for daytime integration work.".into(),
+                    branches: vec![],
+                },
+                StreamLogRevision {
+                    revision: 1,
+                    // Unsubmitted spec edits report no change number.
+                    change: None,
+                    action: "edit".into(),
+                    time: Some(1_739_000_000),
+                    user: Some("erin".into()),
+                    client: Some("erin_game_ws".into()),
+                    associated_change: None,
+                    description: "WIP: tighten Options before the release cut.".into(),
+                    branches: vec![],
+                },
+                StreamLogRevision {
+                    revision: 2,
+                    change: Some(45_200),
+                    action: "add".into(),
+                    time: Some(1_735_000_000),
+                    user: Some("gamedevs".into()),
+                    client: Some("bob_engine_ws".into()),
+                    associated_change: Some(45_200),
+                    description: "Stream //game/dev saved.".into(),
+                    branches: vec![mock_stream_log_branch(
+                        "branch into", "//game/main", "Paths", "default", "45199",
+                    )],
+                },
+            ],
+        },
+        StreamLogEntry {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            stream: "//game/rel/r2025.2".into(),
+            revisions: vec![
+                StreamLogRevision {
+                    revision: 0,
+                    change: Some(47_800),
+                    action: "edit".into(),
+                    time: Some(1_737_168_000),
+                    user: Some("release-eng".into()),
+                    client: Some("dave_engine_ws".into()),
+                    associated_change: Some(47_800),
+                    description: "Pinned Options for the 2025.2 shipping milestone.".into(),
+                    branches: vec![],
+                },
+                StreamLogRevision {
+                    revision: 1,
+                    change: Some(45_900),
+                    action: "add".into(),
+                    time: Some(1_736_900_000),
+                    user: Some("release-eng".into()),
+                    client: Some("dave_engine_ws".into()),
+                    associated_change: Some(45_900),
+                    description: "Stream //game/rel/r2025.2 saved.".into(),
+                    branches: vec![mock_stream_log_branch(
+                        "branch into", "//game/dev", "Paths", "default", "45899",
+                    )],
+                },
+            ],
+        },
+        StreamLogEntry {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            stream: "//engine/main".into(),
+            revisions: vec![
+                StreamLogRevision {
+                    revision: 0,
+                    change: Some(47_500),
+                    action: "edit".into(),
+                    time: Some(1_736_480_000),
+                    user: Some("engine-team".into()),
+                    client: Some("bob_engine_ws".into()),
+                    associated_change: Some(47_500),
+                    description: "Added Description field to the engine mainline spec.".into(),
+                    branches: vec![],
+                },
+                StreamLogRevision {
+                    revision: 1,
+                    change: Some(44_000),
+                    action: "add".into(),
+                    time: Some(1_730_000_000),
+                    user: Some("init".into()),
+                    client: None,
+                    associated_change: Some(44_000),
+                    description: "Stream //engine/main saved.".into(),
+                    branches: vec![],
+                },
+            ],
+        },
+        StreamLogEntry {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            stream: "//engine/dev".into(),
+            revisions: vec![
+                StreamLogRevision {
+                    revision: 0,
+                    change: Some(47_450),
+                    action: "edit".into(),
+                    time: Some(1_736_393_600),
+                    user: Some("dave".into()),
+                    client: Some("dave_engine_ws".into()),
+                    associated_change: Some(47_450),
+                    description: "Switched engine dev integration to mergedown.".into(),
+                    branches: vec![],
+                },
+                StreamLogRevision {
+                    revision: 1,
+                    change: Some(44_100),
+                    action: "add".into(),
+                    time: Some(1_730_100_000),
+                    user: Some("engine-team".into()),
+                    client: Some("bob_engine_ws".into()),
+                    associated_change: Some(44_100),
+                    description: "Stream //engine/dev saved.".into(),
+                    branches: vec![mock_stream_log_branch(
+                        "branch into", "//engine/main", "Paths", "default", "44099",
+                    )],
+                },
+            ],
+        },
+        StreamLogEntry {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            stream: "//tools/main".into(),
+            revisions: vec![
+                StreamLogRevision {
+                    revision: 0,
+                    change: Some(47_300),
+                    action: "edit".into(),
+                    time: Some(1_733_888_000),
+                    user: Some("tools-team".into()),
+                    client: Some("franz_tools_ws".into()),
+                    associated_change: Some(47_300),
+                    description: "Enabled lockdesc on the tools mainline.".into(),
+                    branches: vec![],
+                },
+                StreamLogRevision {
+                    revision: 1,
+                    change: Some(43_000),
+                    action: "add".into(),
+                    time: Some(1_725_000_000),
+                    user: Some("init".into()),
+                    client: None,
+                    associated_change: Some(43_000),
+                    description: "Stream //tools/main saved.".into(),
+                    branches: vec![],
+                },
+            ],
+        },
+        StreamLogEntry {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            stream: "//tools/integration".into(),
+            revisions: vec![
+                StreamLogRevision {
+                    revision: 0,
+                    change: Some(48_230),
+                    action: "edit".into(),
+                    time: Some(1_740_172_800),
+                    user: Some("eu-devops".into()),
+                    client: Some("carol_tools_ws".into()),
+                    associated_change: Some(48_230),
+                    description: "Widened Paths for the regional release pipeline.".into(),
+                    branches: vec![],
+                },
+                StreamLogRevision {
+                    revision: 1,
+                    change: Some(46_500),
+                    action: "add".into(),
+                    time: Some(1_738_000_000),
+                    user: Some("eu-devops".into()),
+                    client: Some("franz_tools_ws".into()),
+                    associated_change: Some(46_500),
+                    description: "Stream //tools/integration saved.".into(),
+                    // Multiple provenance sub-fields of one revision (several
+                    // copied spec fields) are all reported.
+                    branches: vec![
+                        mock_stream_log_branch(
+                            "branch into", "//tools/main", "Paths", "default", "46499",
+                        ),
+                        mock_stream_log_branch(
+                            "branch into", "//tools/main", "Options", "46400", "46499",
+                        ),
+                    ],
+                },
+            ],
+        },
+    ]
+}
+
 #[async_trait]
 impl P4Client for MockP4Client {
     fn provider_name(&self) -> &'static str {
@@ -907,6 +1188,28 @@ impl P4Client for MockP4Client {
             .into_iter()
             .filter(|workspace| {
                 mock_commit_server_matches(&workspace.commit_server, commit_servers)
+            })
+            .collect())
+    }
+
+    async fn list_stream_logs(
+        &self,
+        stream: Option<&str>,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<StreamLogEntry>, P4Error> {
+        // Mirror the CLI provider: validate the stream spec so wildcards,
+        // revisions, and flag lookalikes are rejected identically.
+        let filter = validate_stream_name(stream.unwrap_or(""))?;
+        Ok(mock_stream_logs()
+            .into_iter()
+            .filter(|entry| mock_commit_server_matches(&entry.commit_server, commit_servers))
+            .filter(|entry| match &filter {
+                Some(stream) => entry.stream.eq_ignore_ascii_case(stream),
+                None => true,
+            })
+            .map(|mut entry| {
+                entry.commit_group = self.commit_group_for(&entry.commit_server);
+                entry
             })
             .collect())
     }
@@ -1352,6 +1655,147 @@ mod tests {
         assert!(client.list_clients(Some(&[])).await.unwrap().is_empty());
         assert!(client
             .list_clients(filters(Some("commit-ap-south")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// Every mock stream spec history is attributed to one of the two mock
+    /// commit servers, carries the complete `p4 -ztag streamlog` field set
+    /// (newest-first revisions, branch provenance, and the optional fields
+    /// real servers omit), and answers to `stream` / `commitServer` filters.
+    #[tokio::test]
+    async fn mock_stream_logs_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client::default();
+        let entries = client
+            .list_stream_logs(None, None)
+            .await
+            .expect("stream logs");
+        assert_eq!(entries.len(), 7);
+        for entry in &entries {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == entry.commit_server),
+                "unattributed stream log {}",
+                entry.stream
+            );
+            assert_eq!(entry.commit_group, entry.commit_server);
+            assert_eq!(entry.server_id, entry.commit_server);
+            assert!(!entry.revisions.is_empty());
+        }
+        let us_west: Vec<&str> = entries
+            .iter()
+            .filter(|entry| entry.commit_server == COMMIT_US_WEST)
+            .map(|entry| entry.stream.as_str())
+            .collect();
+        assert_eq!(
+            us_west,
+            vec![
+                "//game/main",
+                "//game/dev",
+                "//game/rel/r2025.2",
+                "//engine/main",
+                "//engine/dev"
+            ]
+        );
+
+        // The newest revision of a mainline stream carries the full indexed
+        // field set; service-created revisions omit the optional client.
+        let main = entries
+            .iter()
+            .find(|entry| entry.stream == "//game/main")
+            .expect("//game/main");
+        let newest = &main.revisions[0];
+        assert_eq!(newest.revision, 0);
+        assert_eq!(newest.change, Some(48_100));
+        assert_eq!(newest.action, "edit");
+        assert_eq!(newest.time, Some(1_740_000_000));
+        assert_eq!(newest.user.as_deref(), Some("gamedevs"));
+        assert_eq!(newest.client.as_deref(), Some("alice_game_ws"));
+        assert_eq!(newest.associated_change, Some(48_100));
+        assert_eq!(
+            newest.description,
+            "Locked Options after the 2025.2 milestone freeze.\nReviewed-by: release-eng."
+        );
+        assert!(newest.branches.is_empty());
+        let oldest = main.revisions.last().expect("add revision");
+        assert_eq!(oldest.action, "add");
+        assert_eq!(oldest.client, None);
+
+        // Unsubmitted spec edits report no change number.
+        let dev = entries
+            .iter()
+            .find(|entry| entry.stream == "//game/dev")
+            .expect("//game/dev");
+        let unsubmitted = &dev.revisions[1];
+        assert_eq!(unsubmitted.change, None);
+        assert_eq!(unsubmitted.associated_change, None);
+
+        // Branched streams report the branch provenance sub-fields; one
+        // revision may report several provenance entries.
+        let dev_added = dev.revisions.last().expect("add revision");
+        assert_eq!(dev_added.branches.len(), 1);
+        assert_eq!(dev_added.branches[0].how.as_deref(), Some("branch into"));
+        assert_eq!(dev_added.branches[0].stream.as_deref(), Some("//game/main"));
+        assert_eq!(dev_added.branches[0].field.as_deref(), Some("Paths"));
+        assert_eq!(
+            dev_added.branches[0].start_from_change.as_deref(),
+            Some("default")
+        );
+        let integration = entries
+            .iter()
+            .find(|entry| entry.stream == "//tools/integration")
+            .expect("//tools/integration");
+        let integration_added = integration.revisions.last().expect("add revision");
+        assert_eq!(integration_added.branches.len(), 2);
+
+        // The stream filter accepts the full spec path and the shortened
+        // form; unknown streams match nothing.
+        let filtered = client
+            .list_stream_logs(Some("//game/dev"), None)
+            .await
+            .expect("filtered stream logs");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].stream, "//game/dev");
+        let short = client
+            .list_stream_logs(Some("game/dev"), None)
+            .await
+            .expect("shortened stream filter");
+        assert_eq!(short, filtered);
+        assert!(client
+            .list_stream_logs(Some("//game/nonexistent"), None)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Wildcards, revisions, and flag lookalikes are rejected identically
+        // to the CLI provider.
+        for invalid in ["//game/...", "//game/*", "//game/main#have", "-l"] {
+            assert!(
+                matches!(
+                    client.list_stream_logs(Some(invalid), None).await,
+                    Err(P4Error::InvalidInput(_))
+                ),
+                "{invalid} must be rejected"
+            );
+        }
+
+        // `commitServer` filters accept the ServerID or the p4 server name.
+        let eu = client
+            .list_stream_logs(None, filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("filtered stream logs");
+        let names: Vec<&str> = eu.iter().map(|entry| entry.stream.as_str()).collect();
+        assert_eq!(names, vec!["//tools/main", "//tools/integration"]);
+
+        assert!(client
+            .list_stream_logs(None, Some(&[]))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(client
+            .list_stream_logs(None, filters(Some("commit-ap-south")).as_deref())
             .await
             .unwrap()
             .is_empty());

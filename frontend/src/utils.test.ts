@@ -10,10 +10,20 @@ import {
   formatUptime,
   clientMatchesQuery,
   streamKind,
+  streamLogMatchesQuery,
   uniqueCommitServers,
   userMatchesQuery,
 } from './utils';
-import type { Changelist, ClientWorkspace, P4User, Stream } from './types';
+import type {
+  Changelist,
+  ClientWorkspace,
+  P4User,
+  Stream,
+  StreamLogBranch,
+  StreamLogEntry,
+  StreamLogRevision,
+  StreamLogRow,
+} from './types';
 
 describe('formatters', () => {
   it('formats uptime across minutes, hours, and days', () => {
@@ -224,6 +234,88 @@ describe('clientMatchesQuery', () => {
     expect(clientMatchesQuery(sparse, 'alice_game_ws')).toBe(true);
     expect(clientMatchesQuery(sparse, 'alice')).toBe(true);
     expect(clientMatchesQuery(sparse, '//game')).toBe(false);
+  });
+});
+
+describe('streamLogMatchesQuery', () => {
+  const branch = (overrides: Partial<StreamLogBranch> = {}): StreamLogBranch => ({
+    how: 'branch into',
+    stream: '//game/main',
+    field: 'Paths',
+    startFromChange: 'default',
+    endFromChange: '45199',
+    ...overrides,
+  });
+
+  const revision = (overrides: Partial<StreamLogRevision> = {}): StreamLogRevision => ({
+    revision: 0,
+    change: 48_100,
+    action: 'edit',
+    time: 1_740_000_000,
+    user: 'gamedevs',
+    client: 'alice_game_ws',
+    associatedChange: 48_100,
+    description: 'Locked Options after the 2025.2 milestone freeze.',
+    branches: [],
+    ...overrides,
+  });
+
+  const entry = (overrides: Partial<StreamLogEntry> = {}): StreamLogEntry => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    stream: '//game/main',
+    revisions: [revision()],
+    ...overrides,
+  });
+
+  const row = (
+    entryOverrides: Partial<StreamLogEntry> = {},
+    revisionOverrides: Partial<StreamLogRevision> = {},
+  ): StreamLogRow => ({ entry: entry(entryOverrides), revision: revision(revisionOverrides) });
+
+  it('matches every row when the query is empty or blank', () => {
+    expect(streamLogMatchesQuery(row(), '')).toBe(true);
+    expect(streamLogMatchesQuery(row(), '   ')).toBe(true);
+  });
+
+  it('matches stream, action, change, user, client, and description case-insensitively', () => {
+    const target = row();
+    expect(streamLogMatchesQuery(target, '//GAME/MAIN')).toBe(true);
+    expect(streamLogMatchesQuery(target, 'EDIT')).toBe(true);
+    expect(streamLogMatchesQuery(target, '48100')).toBe(true);
+    expect(streamLogMatchesQuery(target, 'GAMEDEVS')).toBe(true);
+    expect(streamLogMatchesQuery(target, 'alice_game')).toBe(true);
+    expect(streamLogMatchesQuery(target, 'milestone freeze')).toBe(true);
+  });
+
+  it('matches branch provenance fields (how, stream, field, change ranges)', () => {
+    const target = row({}, { branches: [branch()] });
+    expect(streamLogMatchesQuery(target, 'branch into')).toBe(true);
+    expect(streamLogMatchesQuery(target, '//game/main')).toBe(true);
+    expect(streamLogMatchesQuery(target, 'paths')).toBe(true);
+    expect(streamLogMatchesQuery(target, 'default')).toBe(true);
+    expect(streamLogMatchesQuery(target, '45199')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(streamLogMatchesQuery(row(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates revisions with missing optional fields', () => {
+    // Unsubmitted spec edits omit the change number, client, and user.
+    const sparse = row(
+      {},
+      { change: null, associatedChange: null, user: null, client: null, description: '' },
+    );
+    expect(streamLogMatchesQuery(sparse, '//game/main')).toBe(true);
+    expect(streamLogMatchesQuery(sparse, 'edit')).toBe(true);
+    expect(streamLogMatchesQuery(sparse, '48100')).toBe(false);
+  });
+
+  it('matches the associated change even when the change number is absent', () => {
+    const target = row({}, { change: null, associatedChange: 46_000 });
+    expect(streamLogMatchesQuery(target, '46000')).toBe(true);
   });
 });
 

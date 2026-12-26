@@ -1,4 +1,11 @@
-import type { Changelist, ClientWorkspace, P4User, ServerRole, Stream } from './types';
+import type {
+  Changelist,
+  ClientWorkspace,
+  P4User,
+  ServerRole,
+  Stream,
+  StreamLogRow,
+} from './types';
 
 export function formatUptime(seconds: number): string {
   if (seconds <= 0) return '0m';
@@ -76,6 +83,36 @@ export function clientMatchesQuery(client: ClientWorkspace, query: string): bool
     (client.root?.toLowerCase().includes(needle) ?? false) ||
     (client.stream?.toLowerCase().includes(needle) ?? false) ||
     client.description.toLowerCase().includes(needle)
+  );
+}
+
+/**
+ * Case-insensitive stream spec history search across the stream path, action,
+ * change numbers, user, client, description, and branch provenance. Every
+ * revision row of a stream is matched against its own fields, so searching
+ * for one stream's user never surfaces another stream's rows.
+ */
+export function streamLogMatchesQuery(row: StreamLogRow, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  const { entry, revision } = row;
+  return (
+    entry.stream.toLowerCase().includes(needle) ||
+    revision.action.toLowerCase().includes(needle) ||
+    (revision.change !== null && String(revision.change).includes(needle)) ||
+    (revision.associatedChange !== null && String(revision.associatedChange).includes(needle)) ||
+    (revision.user?.toLowerCase().includes(needle) ?? false) ||
+    (revision.client?.toLowerCase().includes(needle) ?? false) ||
+    revision.description.toLowerCase().includes(needle) ||
+    revision.branches.some(
+      (branch) =>
+        (branch.how?.toLowerCase().includes(needle) ?? false) ||
+        (branch.stream?.toLowerCase().includes(needle) ?? false) ||
+        (branch.field?.toLowerCase().includes(needle) ?? false) ||
+        (branch.startFromChange?.toLowerCase().includes(needle) ?? false) ||
+        (branch.endFromChange?.toLowerCase().includes(needle) ?? false),
+    )
   );
 }
 

@@ -35,7 +35,7 @@ use tracing::warn;
 
 use super::{
     Changelist, ClientWorkspace, Depot, P4Client, P4Error, P4User, SetCommitGroupResult, Stream,
-    TopologySnapshot,
+    StreamLogEntry, TopologySnapshot,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -72,6 +72,7 @@ pub struct CacheTtls {
     pub changes: Duration,
     pub users: Duration,
     pub clients: Duration,
+    pub streamlog: Duration,
 }
 
 impl Default for CacheTtls {
@@ -86,6 +87,10 @@ impl Default for CacheTtls {
             // share that cadence.
             users: Duration::from_secs(300),
             clients: Duration::from_secs(300),
+            // Stream spec histories change only when a stream spec is saved,
+            // which happens as rarely as stream creation itself; the short
+            // TTL keeps dashboards fresh without extra p4 load.
+            streamlog: Duration::from_secs(30),
         }
     }
 }
@@ -101,6 +106,7 @@ impl CacheTtls {
             changes: env_duration("P4HUB_CACHE_TTL_CHANGES_SECS", 10),
             users: env_duration("P4HUB_CACHE_TTL_USERS_SECS", 300),
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
+            streamlog: env_duration("P4HUB_CACHE_TTL_STREAMLOG_SECS", 30),
         }
     }
 }
@@ -1195,8 +1201,35 @@ impl CachedP4Client {
         .await
     }
 
+    pub async fn list_stream_logs_cached(
+        &self,
+        stream: Option<&str>,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<StreamLogEntry>, CacheOutcome, &'static str), P4Error> {
+        let stream = stream.map(str::to_string);
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&(stream.clone(), servers.clone()));
+        self.cached(
+            "streamlog",
+            &params,
+            self.ttls.streamlog,
+            refresh,
+            move || {
+                let stream = stream.clone();
+                let servers = servers.clone();
+                async move {
+                    self.inner
+                        .list_stream_logs(stream.as_deref(), servers.as_deref())
+                        .await
+                }
+            },
+        )
+        .await
+    }
+
     /// Invalidates every cached entry belonging to this provider (topology,
-    /// depots, streams, changes, and users).
+    /// depots, streams, changes, users, clients, and stream logs).
     pub async fn invalidate_all(&self) {
         let prefix = format!("p4hub:{}:", self.inner.provider_name());
         self.store.invalidate_prefix(&prefix).await;
@@ -1269,6 +1302,16 @@ impl P4Client for CachedP4Client {
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<ClientWorkspace>, P4Error> {
         self.list_clients_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_stream_logs(
+        &self,
+        stream: Option<&str>,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<StreamLogEntry>, P4Error> {
+        self.list_stream_logs_cached(stream, commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1372,6 +1415,16 @@ mod tests {
             &self,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<ClientWorkspace>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_stream_logs(
+            &self,
+            _stream: Option<&str>,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<StreamLogEntry>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
@@ -2294,6 +2347,34 @@ mod tests {
         let (_, outcome, _) = client.list_clients_cached(None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
         assert_eq!(inner.calls(), 5);
+
+        // Stream logs are keyed by their own endpoint name, and the stream
+        // filter is part of the key: the same stream filter is a hit while a
+        // different stream (or no filter) is a miss.
+        let (_, outcome, _) = client
+            .list_stream_logs_cached(None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 6);
+        let (_, outcome, _) = client
+            .list_stream_logs_cached(None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 6);
+        let (_, outcome, _) = client
+            .list_stream_logs_cached(Some("//game/main"), None, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 7);
+        let (_, outcome, _) = client
+            .list_stream_logs_cached(Some("//game/main"), None, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 7);
     }
 
     #[tokio::test]
@@ -2414,5 +2495,6 @@ mod tests {
         assert_eq!(ttls.changes, Duration::from_secs(10));
         assert_eq!(ttls.users, Duration::from_secs(300));
         assert_eq!(ttls.clients, Duration::from_secs(300));
+        assert_eq!(ttls.streamlog, Duration::from_secs(30));
     }
 }

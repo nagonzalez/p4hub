@@ -75,11 +75,11 @@ Return the Perforce commit/edge/replica topology snapshot with replication lag, 
   - `groups` — one entry per commit server, each with the `commitServer` node, its `members` (edge/forwarding/build replicas), and `memberCount`.
   - Each `ServerNode` includes `id`, `name`, `role` (`commit-server` | `edge-server` | `forwarding-replica` | `build-replica`), `region`, `address`, `version`, `status` (`healthy` | `degraded` | `offline`), `parentId`, `replicationLagMs`, `activeUsers`, `activeCommands`, `uptimeSeconds`, `cpuPercent`, and `memoryPercent`.
 
-The three list tools (`p4_list_depots`, `p4_list_streams`, `p4_list_changes`)
-query **every configured commit server** and attribute each returned entity to
-the commit server it came from via `commitServer`. Each tool also accepts an
-optional `commitServer` argument (one `ServerID` or several comma-separated) to
-narrow the fan-out to specific commit servers.
+The list tools (`p4_list_depots`, `p4_list_streams`, `p4_list_changes`,
+`p4_get_streamlog`) query **every configured commit server** and attribute each
+returned entity to the commit server it came from via `commitServer`. Each
+tool also accepts an optional `commitServer` argument (one `ServerID` or
+several comma-separated) to narrow the fan-out to specific commit servers.
 
 ### `p4_list_depots`
 
@@ -127,6 +127,29 @@ number) across commit servers before `limit` is applied.
 
 Non-string `depot` or `commitServer` arguments are rejected with JSON-RPC error
 `-32602` (invalid params).
+
+### `p4_get_streamlog`
+
+List Perforce stream spec histories (`p4 -ztag streamlog`) across every
+configured commit server with commit server attribution. Strictly read-only:
+p4hub never invokes interactive or mutating `p4 streamlog` flags. One entry is
+returned per stream, each carrying its full revision history (newest-first,
+as p4 reports it). Streams a commit server does not host are skipped, and a
+commit server that denies `p4 streamlog` with insufficient permissions is
+skipped while other commit servers succeed.
+
+- **Input schema:**
+
+  | Argument | Type | Required | Description |
+  | --- | --- | --- | --- |
+  | `stream` | string | no | Optional stream spec filter (e.g. `"//game/main"` or the shortened `"game/main"`). Wildcard, revision, and flag-lookalike specifiers are rejected with `-32602`. Omit to list every stream on every selected commit server. |
+  | `commitServer` | string | no | Optional commit server identifier(s) (e.g. `"commit-eu-central"` or `"commit-us-west,commit-eu-central"`) to limit histories to those commit servers. |
+  | `commitGroup` | string | no | Optional commit group filter; combined with `commitServer` (both match the same entity identity fields). |
+
+- **Output:** JSON array of stream spec history entries, each with `commitServer`, `commitGroup`, `serverId`, `stream` (e.g. `//game/main`), and `revisions` — an array of `{ revision, change, action, time, user, client, associatedChange, description, branches }` objects. `change`/`time`/`user`/`client`/`associatedChange` are `null` when p4 omits them; `branches` carries the branch/merge provenance (`how`, `stream`, `field`, `startFromChange`, `endFromChange`) and is empty for revisions without provenance.
+
+Non-string `stream`, `commitServer`, or `commitGroup` arguments are rejected
+with JSON-RPC error `-32602` (invalid params).
 
 ## Example `curl` requests
 
@@ -265,6 +288,35 @@ curl -s http://localhost:3001/mcp \
     "id": 8,
     "method": "tools/call",
     "params": { "name": "p4_list_changes", "arguments": { "limit": 10, "depot": "game" } }
+  }'
+```
+
+### Call `p4_get_streamlog` (all streams)
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 10,
+    "method": "tools/call",
+    "params": { "name": "p4_get_streamlog", "arguments": { } }
+  }'
+```
+
+### Call `p4_get_streamlog` (filtered by stream and commit server)
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 11,
+    "method": "tools/call",
+    "params": {
+      "name": "p4_get_streamlog",
+      "arguments": { "stream": "game/main", "commitServer": "commit-us-west" }
+    }
   }'
 ```
 

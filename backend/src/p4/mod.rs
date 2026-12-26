@@ -348,6 +348,89 @@ pub struct ClientWorkspace {
     pub access: Option<i64>,
 }
 
+/// One branch/merge provenance entry attached to a stream spec revision, from
+/// the comma-indexed `how<N,M>` / `stream<N,M>` / `field<N,M>` /
+/// `startFromChange<N,M>` / `endFromChange<N,M>` sub-fields real
+/// `p4 -ztag streamlog` output reports for branch actions.
+///
+/// All fields are optional: real servers omit the whole provenance block for
+/// most revisions and only report the sub-fields that apply.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamLogBranch {
+    /// Direction reported by `how<N,M>` (`branch into` / `branch from`).
+    pub how: Option<String>,
+    /// Peer stream involved in the branch (`stream<N,M>`); optional.
+    pub stream: Option<String>,
+    /// Stream spec field carried over (`field<N,M>`, e.g. `Paths`);
+    /// optional.
+    pub field: Option<String>,
+    /// Starting change reported by `startFromChange<N,M>`; the literal
+    /// `default` or a change number; optional.
+    pub start_from_change: Option<String>,
+    /// Ending change reported by `endFromChange<N,M>`; optional.
+    pub end_from_change: Option<String>,
+}
+
+/// One revision of a stream spec as reported by `p4 -ztag streamlog <stream>`.
+///
+/// Mirrors the complete indexed field set (`change<N>`, `action<N>`,
+/// `time<N>`, `user<N>`, `client<N>`, `associatedChange<N>`, `desc<N>`) plus
+/// the optional comma-indexed branch provenance sub-fields. `Option` fields
+/// are those real servers omit for some revisions (for example unsubmitted
+/// edits report no `change`/`associatedChange`, and `user`/`client` are only
+/// reported when a user saved the spec).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamLogRevision {
+    /// Zero-based revision index within the stream spec history; `p4`
+    /// reports revisions newest-first, so `0` is the newest revision.
+    pub revision: u32,
+    /// Change number reported by `change<N>`; `null` for revisions p4 does
+    /// not attribute to a changelist.
+    pub change: Option<u64>,
+    /// Action reported by `action<N>` (`add`, `edit`, `branch`, ...).
+    pub action: String,
+    /// Epoch seconds reported by `time<N>`.
+    pub time: Option<i64>,
+    /// User who saved the revision (`user<N>`); optional.
+    pub user: Option<String>,
+    /// Client workspace the revision was saved from (`client<N>`);
+    /// optional.
+    pub client: Option<String>,
+    /// Associated changelist reported by `associatedChange<N>`; `null` when
+    /// p4 does not report one.
+    pub associated_change: Option<u64>,
+    /// Multiline-safe revision description mapped from `desc<N>` and made
+    /// multiline-safe by [`parse_ztag`](crate::p4::cli::parse_ztag).
+    pub description: String,
+    /// Branch/merge provenance entries (comma-indexed `how`/`stream`/`field`
+    /// sub-fields); empty for revisions p4 reports without provenance.
+    pub branches: Vec<StreamLogBranch>,
+}
+
+/// The stream spec history of one stream on one commit server, as reported by
+/// `p4 -ztag streamlog <stream>`.
+///
+/// Mirrors the complete field set real `p4 -ztag streamlog` output reports:
+/// the `stream` spec path plus the indexed per-revision fields, tagged with
+/// the commit server that reported the history.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamLogEntry {
+    /// Commit server that reported this stream's history (`ServerID`).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this stream's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this stream's history.
+    pub server_id: String,
+    /// Stream spec path reported by the `stream` field (e.g. `//game/main`).
+    pub stream: String,
+    /// Stream spec revisions, newest-first (p4 order).
+    pub revisions: Vec<StreamLogRevision>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -573,6 +656,39 @@ pub fn validate_depot_name(raw: &str) -> Result<String, P4Error> {
     }
 }
 
+/// Normalizes and validates an optional stream spec filter before it is passed
+/// to `p4 streamlog <stream>`.
+///
+/// Returns `Ok(None)` for an empty or whitespace-only filter ("no filter":
+/// query every stream). Otherwise returns the canonical `//depot/stream`
+/// path. Stream names containing Perforce metacharacters or wildcard/revision
+/// specifiers (`*`, `%`, `@`, `#`, `...`, whitespace, a leading `-`) are
+/// rejected with [`P4Error::InvalidInput`] so they never reach the `p4` CLI
+/// (and so a filter can never be parsed as a CLI flag).
+pub fn validate_stream_name(raw: &str) -> Result<Option<String>, P4Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let safe = !trimmed.starts_with('-')
+        && !trimmed.contains("...")
+        && !trimmed.chars().any(char::is_whitespace)
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.'));
+    if !safe {
+        return Err(P4Error::InvalidInput(format!(
+            "invalid stream name {raw:?}: stream names must not contain wildcard, revision, or flag specifiers"
+        )));
+    }
+    let normalized = if trimmed.starts_with("//") {
+        trimmed.trim_end_matches('/').to_string()
+    } else {
+        format!("//{}", trimmed.trim_start_matches('/'))
+    };
+    Ok(Some(normalized))
+}
+
 /// Validates a `commitGroup` display label before writing it via `p4 property`.
 ///
 /// Labels are trimmed, must be non-empty, at most [`MAX_COMMIT_GROUP_LEN`]
@@ -648,6 +764,18 @@ pub trait P4Client: Send + Sync {
         &self,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<ClientWorkspace>, P4Error>;
+    /// Lists Perforce stream spec histories (`p4 -ztag streamlog <stream>`) for
+    /// one stream or every stream of every configured commit server.
+    ///
+    /// Strictly read-only: never invokes interactive or mutating flags. An
+    /// empty or whitespace-only `stream` means "every stream". `commit_servers`
+    /// optionally limits the fan-out to the given commit server identifiers;
+    /// `None` queries every configured server.
+    async fn list_stream_logs(
+        &self,
+        stream: Option<&str>,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<StreamLogEntry>, P4Error>;
     /// Persists a new `commitGroup` display label for a commit server via
     /// `p4 property -a -n p4hub.commitGroup -v <new_commit_group>`.
     async fn set_commit_group(
@@ -1381,6 +1509,46 @@ mod tests {
         ] {
             assert!(
                 matches!(validate_depot_name(invalid), Err(P4Error::InvalidInput(_))),
+                "{invalid:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_stream_names_against_spec_metacharacters() {
+        // Empty/whitespace filters mean "no filter".
+        assert_eq!(validate_stream_name("").unwrap(), None);
+        assert_eq!(validate_stream_name("  ").unwrap(), None);
+
+        // Safe stream paths pass through, canonicalized to `//depot/stream`.
+        assert_eq!(
+            validate_stream_name("//game/main").unwrap().as_deref(),
+            Some("//game/main")
+        );
+        assert_eq!(
+            validate_stream_name("game/main").unwrap().as_deref(),
+            Some("//game/main")
+        );
+        assert_eq!(
+            validate_stream_name(" //game/dev-1.2/ ")
+                .unwrap()
+                .as_deref(),
+            Some("//game/dev-1.2")
+        );
+
+        // Wildcards, revisions, flags, and whitespace are rejected so they
+        // never reach the `p4` CLI.
+        for invalid in [
+            "//game/...",
+            "//game/*",
+            "//game/main#have",
+            "//game/main@1",
+            "//game/main%20",
+            "-l",
+            "//game /main",
+        ] {
+            assert!(
+                matches!(validate_stream_name(invalid), Err(P4Error::InvalidInput(_))),
                 "{invalid:?} should be rejected"
             );
         }
