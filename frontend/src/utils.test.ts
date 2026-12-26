@@ -11,6 +11,7 @@ import {
   clientMatchesQuery,
   groupMatchesQuery,
   licenseMatchesQuery,
+  monitorMatchesQuery,
   streamKind,
   uniqueCommitServers,
   userMatchesQuery,
@@ -19,6 +20,7 @@ import type {
   Changelist,
   ClientWorkspace,
   License,
+  MonitorProcess,
   P4Group,
   P4User,
   Stream,
@@ -215,6 +217,46 @@ describe('licenseMatchesQuery', () => {
     expect(licenseMatchesQuery(unlicensed, 'osdc')).toBe(false);
     expect(licenseMatchesQuery(unlicensed, 'false')).toBe(true);
     expect(licenseMatchesQuery(unlicensed, '5')).toBe(true);
+  });
+});
+
+describe('monitorMatchesQuery', () => {
+  const monitor = (overrides: Partial<MonitorProcess> = {}): MonitorProcess => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    id: 22652,
+    status: 'R',
+    user: 'alice',
+    time: '0:02:41',
+    prog: 'p4',
+    args: 'submit -c 48233 //game/main/...',
+    ...overrides,
+  });
+
+  it('matches an empty or whitespace-only query', () => {
+    expect(monitorMatchesQuery(monitor(), '')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), '   ')).toBe(true);
+  });
+
+  it('matches PID, status, user, elapsed time, program, and args case-insensitively', () => {
+    expect(monitorMatchesQuery(monitor(), '22652')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'r')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'ALICE')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), '0:02:41')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'P4')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'SUBMIT')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'changelist')).toBe(false);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(monitorMatchesQuery(monitor(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates monitor processes with missing optional fields', () => {
+    const sparse = monitor({ time: null, args: null });
+    expect(monitorMatchesQuery(sparse, '22652')).toBe(true);
+    expect(monitorMatchesQuery(sparse, 'submit')).toBe(false);
   });
 });
 
