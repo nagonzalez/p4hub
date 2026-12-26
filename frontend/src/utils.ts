@@ -1,4 +1,12 @@
-import type { Changelist, ClientWorkspace, P4User, PathSize, ServerRole, Stream } from './types';
+import type {
+  Changelist,
+  ClientWorkspace,
+  P4Group,
+  P4User,
+  PathSize,
+  ServerRole,
+  Stream,
+} from './types';
 
 export function formatUptime(seconds: number): string {
   if (seconds <= 0) return '0m';
@@ -102,6 +110,17 @@ export function clientMatchesQuery(client: ClientWorkspace, query: string): bool
     (client.root?.toLowerCase().includes(needle) ?? false) ||
     (client.stream?.toLowerCase().includes(needle) ?? false) ||
     client.description.toLowerCase().includes(needle)
+  );
+}
+
+/** Case-insensitive group search across the group name and the optional user tag. */
+export function groupMatchesQuery(group: P4Group, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    group.group.toLowerCase().includes(needle) ||
+    (group.user?.toLowerCase().includes(needle) ?? false)
   );
 }
 
