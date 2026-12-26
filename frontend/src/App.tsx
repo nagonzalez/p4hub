@@ -32,6 +32,7 @@ import ChangesView from './ChangesView';
 import ClientsView from './ClientsView';
 import CommitServerFilter from './CommitServerFilter';
 import DepotsStreamsView from './DepotsStreamsView';
+import SizesView from './SizesView';
 import GroupsView from './GroupsView';
 import LicenseView from './LicenseView';
 import MonitorView from './MonitorView';
@@ -86,6 +87,7 @@ type Tab =
   | 'upgrades'
   | 'clients'
   | 'users'
+  | 'sizes'
   | 'groups';
 
 const TABS: { id: Tab; label: string }[] = [
@@ -100,6 +102,7 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'upgrades', label: 'Upgrades' },
   { id: 'clients', label: 'Clients' },
   { id: 'users', label: 'Users' },
+  { id: 'sizes', label: 'Sizes' },
   { id: 'groups', label: 'Groups' },
 ];
 
@@ -908,6 +911,7 @@ export default function App() {
         {tab === 'upgrades' && <UpgradesView />}
         {tab === 'clients' && <ClientsView />}
         {tab === 'users' && <UsersView />}
+        {tab === 'sizes' && <SizesView />}
         {tab === 'groups' && <GroupsView />}
       </main>
     </div>
