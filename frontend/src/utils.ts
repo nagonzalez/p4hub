@@ -7,6 +7,7 @@ import type {
   P4User,
   ServerRole,
   Stream,
+  UpgradeStep,
 } from './types';
 
 export function formatUptime(seconds: number): string {
@@ -107,6 +108,17 @@ export function monitorMatchesQuery(monitor: MonitorProcess, query: string): boo
     (monitor.time?.toLowerCase().includes(needle) ?? false) ||
     monitor.prog.toLowerCase().includes(needle) ||
     (monitor.args?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/** Case-insensitive upgrade step search across step name and state. */
+export function upgradeMatchesQuery(step: UpgradeStep, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    step.upgrade.toLowerCase().includes(needle) ||
+    step.state.toLowerCase().includes(needle)
   );
 }
 
