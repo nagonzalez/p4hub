@@ -36,6 +36,7 @@ use tracing::warn;
 use super::{
     Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
     P4User, ProtectTable, SetCommitGroupResult, Stream, StreamLogEntry, TopologySnapshot,
+    UpgradeStep,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -74,6 +75,7 @@ pub struct CacheTtls {
     pub clients: Duration,
     pub streamlog: Duration,
     pub groups: Duration,
+    pub upgrades: Duration,
 }
 
 impl Default for CacheTtls {
@@ -93,6 +95,9 @@ impl Default for CacheTtls {
             // TTL keeps dashboards fresh without extra p4 load.
             streamlog: Duration::from_secs(30),
             groups: Duration::from_secs(300),
+            // Server upgrade steps change only around server upgrades, so
+            // they are slow-moving data like users/clients/groups.
+            upgrades: Duration::from_secs(300),
         }
     }
 }
@@ -110,6 +115,7 @@ impl CacheTtls {
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
             streamlog: env_duration("P4HUB_CACHE_TTL_STREAMLOG_SECS", 30),
             groups: env_duration("P4HUB_CACHE_TTL_GROUPS_SECS", 300),
+            upgrades: env_duration("P4HUB_CACHE_TTL_UPGRADES_SECS", 300),
         }
     }
 }
@@ -1245,6 +1251,29 @@ impl CachedP4Client {
         .await
     }
 
+    /// Cached `p4 -ztag upgrades` fan-out across every configured commit
+    /// server. Upgrade steps change only around server upgrades, so this is
+    /// slow-moving data keyed by the optional commit server filter.
+    pub async fn list_upgrades_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<UpgradeStep>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached(
+            "upgrades",
+            &params,
+            self.ttls.upgrades,
+            refresh,
+            move || {
+                let servers = servers.clone();
+                async move { self.inner.list_upgrades(servers.as_deref()).await }
+            },
+        )
+        .await
+    }
+
     /// Invalidates every cached entry belonging to this provider (topology,
     /// depots, streams, changes, users, clients, and stream logs).
     pub async fn invalidate_all(&self) {
@@ -1373,6 +1402,15 @@ impl P4Client for CachedP4Client {
         // Strictly read-only monitor views are never cached: fan out directly
         // to the inner provider on every request.
         self.inner.list_monitor(commit_servers).await
+    }
+
+    async fn list_upgrades(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<UpgradeStep>, P4Error> {
+        self.list_upgrades_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
     }
 }
 
@@ -1525,6 +1563,14 @@ mod tests {
             &self,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<MonitorProcess>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![])
+        }
+
+        async fn list_upgrades(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<UpgradeStep>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(vec![])
         }
@@ -2459,6 +2505,32 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
         assert_eq!(inner.calls(), 7);
+
+        // Upgrade steps are keyed by their own endpoint name as well: the
+        // first load misses, an identical filter set hits, and a different
+        // `commitServer` filter is a different cache key.
+        let (_, outcome, _) = client.list_upgrades_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 8);
+        let (_, outcome, _) = client.list_upgrades_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 8);
+        let filtered = vec!["commit-a".to_string()];
+        let (_, outcome, _) = client
+            .list_upgrades_cached(Some(&filtered), false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 9);
+
+        // `?refresh=true` bypasses the cached read (BYPASS) while still
+        // refreshing the entry for subsequent normal loads.
+        let (_, outcome, _) = client.list_upgrades_cached(None, true).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Bypass);
+        assert_eq!(inner.calls(), 10);
+        let (_, outcome, _) = client.list_upgrades_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 10);
     }
 
     #[tokio::test]
