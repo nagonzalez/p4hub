@@ -39,6 +39,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/clients", get(api::clients))
         .route("/api/v1/sizes", get(api::sizes))
         .route("/api/v1/groups", get(api::groups))
+        .route("/api/v1/counters", get(api::counters))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -161,6 +162,7 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["clientsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["groupsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["upgradesSecs"], 300);
+        assert_eq!(json["cache"]["ttls"]["countersSecs"], 30);
     }
 
     #[tokio::test]
@@ -255,6 +257,18 @@ mod tests {
         assert_eq!(res.headers()["x-cache"], "BYPASS");
         // Filtered and unfiltered upgrade queries are distinct cache keys.
         let res = get(app.clone(), "/api/v1/upgrades?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+
+        // Server counters carry the same cache semantics, including
+        // ?refresh=true.
+        let res = get(app.clone(), "/api/v1/counters").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/counters").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/counters?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        // Filtered and unfiltered counter queries are distinct cache keys.
+        let res = get(app.clone(), "/api/v1/counters?commitServer=commit-us-west").await;
         assert_eq!(res.headers()["x-cache"], "MISS");
     }
 
@@ -584,10 +598,11 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(tool_names.len(), 15);
+        assert_eq!(tool_names.len(), 16);
         assert!(tool_names.contains(&"p4_get_sizes".to_string()));
         assert!(tool_names.contains(&"p4_get_triggers".to_string()));
         assert!(tool_names.contains(&"p4_list_upgrades".to_string()));
+        assert!(tool_names.contains(&"p4_list_counters".to_string()));
 
         let call_req = Request::builder()
             .method("POST")
@@ -1357,6 +1372,9 @@ mod tests {
             ("p4_list_groups", json!({ "commitServer": 123 })),
             ("p4_list_groups", json!({ "commitGroup": ["commit-a"] })),
             ("p4_list_groups", json!({ "commitServer": null })),
+            ("p4_list_counters", json!({ "commitServer": 123 })),
+            ("p4_list_counters", json!({ "commitGroup": ["commit-a"] })),
+            ("p4_list_counters", json!({ "commitServer": null })),
         ] {
             let req = Request::builder()
                 .method("POST")
@@ -1463,6 +1481,7 @@ mod tests {
             "p4_list_users",
             "p4_list_clients",
             "p4_list_groups",
+            "p4_list_counters",
         ] {
             let tool = tools
                 .iter()
@@ -2570,6 +2589,149 @@ mod tests {
             .map(|group| group["group"].as_str().unwrap())
             .collect();
         assert_eq!(names, vec!["gamedevs", "release-managers", "ci-runners"]);
+
+        let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
+        let text = unknown["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    /// `GET /api/v1/counters` returns the mock server counters across both
+    /// commit servers with the full `p4 -ztag counters` field set.
+    #[tokio::test]
+    async fn counters_endpoint_returns_mock_counters_with_full_field_set() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/counters")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let counters = json.as_array().unwrap();
+        // The mock dataset has 5 counters on each of the 2 commit servers.
+        assert_eq!(counters.len(), 10);
+
+        let commit_counter = counters
+            .iter()
+            .find(|counter| {
+                counter["name"] == "db.stat.commit" && counter["commitServer"] == "commit-us-west"
+            })
+            .expect("us-west db.stat.commit counter");
+        assert_eq!(commit_counter["value"], 2_481_930);
+        assert_eq!(commit_counter["description"], "Total changelists committed");
+        assert_eq!(commit_counter["commitServer"], "commit-us-west");
+        assert_eq!(commit_counter["commitGroup"], "commit-us-west");
+        assert_eq!(commit_counter["serverId"], "commit-us-west");
+
+        // Counters without the optional description serialize it as null
+        // without breaking the record.
+        let reopen = counters
+            .iter()
+            .find(|counter| counter["name"] == "db.stat.reopen")
+            .expect("db.stat.reopen counter");
+        assert!(reopen["description"].is_null());
+        assert!(reopen["value"].is_number());
+    }
+
+    /// `?commitServer=` / `?commitGroup=` narrow the counter list to the
+    /// requested commit servers; unknown identifiers match nothing.
+    #[tokio::test]
+    async fn counters_endpoint_supports_commit_server_filter() {
+        async fn get_json(uri: &str) -> Value {
+            let res = test_app()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        // Either spelling of the commit server identifier is accepted.
+        let by_id = get_json("/api/v1/counters?commitServer=commit-eu-central").await;
+        let by_name = get_json("/api/v1/counters?commitServer=p4-commit-02").await;
+        assert_eq!(by_id, by_name);
+        let names: Vec<&str> = by_id
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|counter| counter["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "db.stat.commit",
+                "db.stat.reopen",
+                "counters.commands",
+                "counters.users",
+                "counters.files.open"
+            ]
+        );
+
+        // Comma-separated filters aggregate both commit servers.
+        let combined =
+            get_json("/api/v1/counters?commitServer=commit-us-west,commit-eu-central").await;
+        assert_eq!(combined.as_array().unwrap().len(), 10);
+
+        let unknown = get_json("/api/v1/counters?commitServer=commit-nowhere").await;
+        assert_eq!(unknown.as_array().unwrap().len(), 0);
+    }
+
+    /// The `p4_list_counters` MCP tool returns the full counter field set and
+    /// honors the shared `commitServer` / `commitGroup` filters.
+    #[tokio::test]
+    async fn mcp_p4_list_counters_tool_works() {
+        async fn call(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_list_counters", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let all = call(json!({})).await;
+        assert!(all["error"].is_null(), "{all:?}");
+        let text = all["result"]["content"][0]["text"].as_str().unwrap();
+        let counters: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(counters.as_array().unwrap().len(), 10);
+        assert!(text.contains("db.stat.commit"));
+        assert!(text.contains("commit-us-west"));
+        assert!(text.contains("commit-eu-central"));
+
+        let filtered = call(json!({ "commitServer": "commit-eu-central" })).await;
+        assert!(filtered["error"].is_null(), "{filtered:?}");
+        let text = filtered["result"]["content"][0]["text"].as_str().unwrap();
+        let counters: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(counters.as_array().unwrap().len(), 5);
+        assert!(counters
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|counter| counter["commitServer"] == "commit-eu-central"));
 
         let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
         let text = unknown["result"]["content"][0]["text"].as_str().unwrap();

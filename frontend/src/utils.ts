@@ -1,6 +1,7 @@
 import type {
   Changelist,
   ClientWorkspace,
+  Counter,
   License,
   MonitorProcess,
   P4Group,
@@ -218,6 +219,19 @@ export function groupMatchesQuery(group: P4Group, query: string): boolean {
   return (
     group.group.toLowerCase().includes(needle) ||
     (group.user?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/** Case-insensitive counter search across the counter name, the numeric
+ * value, and the optional description. */
+export function counterMatchesQuery(counter: Counter, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    counter.name.toLowerCase().includes(needle) ||
+    (counter.value === null ? false : String(counter.value).includes(needle)) ||
+    (counter.description?.toLowerCase().includes(needle) ?? false)
   );
 }
 

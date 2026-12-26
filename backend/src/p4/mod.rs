@@ -653,6 +653,34 @@ pub struct P4Group {
     pub user: Option<String>,
 }
 
+/// One Perforce server counter as reported by the strictly read-only
+/// `p4 -ztag counters` command, tagged with the commit server that reported
+/// it.
+///
+/// Mirrors the field set real `p4 -ztag counters` output reports per counter
+/// record: `name` (the counter name), `value` (the numeric counter value),
+/// and `description` (reported by some server versions/configurations). The
+/// `Option` fields are those only some servers report, so they stay optional.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Counter {
+    /// Commit server that reported this counter (`ServerID` / commit root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this counter's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this counter.
+    pub server_id: String,
+    /// Counter name reported by `p4 -ztag counters` (`name`).
+    pub name: String,
+    /// Numeric counter value reported by p4 (`value`); `None` when the
+    /// server reports the counter without a value.
+    pub value: Option<i64>,
+    /// Optional counter description reported by p4 (`description`); only
+    /// some server versions/configurations report it.
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -1064,6 +1092,19 @@ pub trait P4Client: Send + Sync {
     /// server identifiers; `None` queries every configured server.
     async fn list_groups(&self, commit_servers: Option<&[String]>)
         -> Result<Vec<P4Group>, P4Error>;
+    /// Lists Perforce server counters (`p4 -ztag counters`, strictly
+    /// read-only) across every configured commit server, each counter
+    /// attributed to the commit server that reported it.
+    ///
+    /// `p4 counters` requires `super`/`admin` access on most servers: commit
+    /// servers that refuse it are logged and skipped individually and never
+    /// break the other servers' results. `commit_servers` optionally limits
+    /// the fan-out to the given commit server identifiers; `None` queries
+    /// every configured server.
+    async fn list_counters(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Counter>, P4Error>;
     /// Persists a new `commitGroup` display label for a commit server via
     /// `p4 property -a -n p4hub.commitGroup -v <new_commit_group>`.
     async fn set_commit_group(
