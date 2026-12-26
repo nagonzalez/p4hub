@@ -12,6 +12,18 @@ worker (capped via FACTORY_MAX_PR_FIX_ATTEMPTS, tracked per PR + head SHA in
 FACTORY_PR_RECOVERY_STATE_FILE), then escalated to a human (`needs-human`) if
 recovery attempts are exhausted. Set FACTORY_PR_RECOVERY=false to disable.
 
+And DIRTY-PR auto-update: open factory PRs whose mergeStateStatus turns
+DIRTY (or mergeable CONFLICTING) after a sibling PR merges into main are
+automatically updated by recover_dirty_prs(): origin/main is merged into the
+PR branch in a detached worktree, a clean merge that passes the verification
+gate is pushed immediately (zero LLM tokens), and a conflicted merge is
+resolved by a conflict-resolution worker (local Basalt `pi`, cloud burst when
+Basalt is offline, escalate-role cloud model on the final attempt). Attempts
+are bounded per PR + origin/main SHA via FACTORY_MAX_CONFLICT_ATTEMPTS
+(default 2, tracked in CONFLICT_RECOVERY_STATE_FILE); exhausted conflicts
+label the linked issue `needs-human` with the conflicting files listed. Set
+FACTORY_CONFLICT_RECOVERY=false to disable.
+
 And an isolated adversarial PR review loop: once a factory PR's CI is fully
 green, Gemini Neon (XHigh) reviews it read-only in a fresh `agy` context
 (AGENTS.md + linked issue + PR diff only). APPROVE arms GitHub auto-merge;
@@ -213,6 +225,27 @@ PR_RECOVERY_STATE_FILE = Path(
     os.environ.get("FACTORY_PR_RECOVERY_STATE_FILE", "/tmp/p4hub-pr-recovery.json")
 )
 FAILED_CI_LOG_TAIL_CHARS = 2500
+
+# DIRTY PR auto-update: when a sibling factory PR merges into main and turns
+# open factory PRs mergeStateStatus=DIRTY (or mergeable=CONFLICTING), the
+# orchestrator merges the latest origin/main into the PR branch itself. A
+# clean `git merge --no-edit origin/main` that passes the verification gate is
+# pushed immediately (zero LLM tokens); a conflicted merge is dispatched to a
+# conflict-resolution worker (local Basalt `pi`, cloud burst when Basalt is
+# offline, escalate-role cloud model as the final-attempt fallback). Attempts
+# are tracked per PR + origin/main SHA in CONFLICT_RECOVERY_STATE_FILE, so a
+# genuinely stuck conflict cannot loop forever: once
+# FACTORY_MAX_CONFLICT_ATTEMPTS is exhausted the linked issue is labeled
+# `needs-human` with a comment listing the conflicting files.
+CONFLICT_RECOVERY_ENABLED = os.environ.get("FACTORY_CONFLICT_RECOVERY", "true").strip().lower() not in (
+    "false",
+    "0",
+)
+MAX_CONFLICT_ATTEMPTS = int(os.environ.get("FACTORY_MAX_CONFLICT_ATTEMPTS", "2"))
+CONFLICT_RECOVERY_STATE_FILE = Path(
+    os.environ.get("FACTORY_CONFLICT_RECOVERY_STATE_FILE", "/tmp/p4hub-pr-conflicts.json")
+)
+CONFLICT_DIFF_MAX_CHARS = int(os.environ.get("FACTORY_CONFLICT_DIFF_MAX_CHARS", "120000"))
 
 # Isolated adversarial PR review: an isolated cloud reviewer (Gemini Neon
 # (XHigh) preferred, Claude Opus fallback) must approve every factory PR in a
@@ -1855,7 +1888,7 @@ def fetch_open_factory_prs() -> list[dict]:
             "--state",
             "open",
             "--json",
-            "number,title,url,body,headRefName,headRefOid,author,statusCheckRollup",
+            "number,title,url,body,headRefName,headRefOid,author,statusCheckRollup,mergeStateStatus,mergeable",
             "--limit",
             "100",
         ]
@@ -2256,6 +2289,433 @@ def recover_failed_prs() -> bool:
                 all_ok = False
 
     return all_ok
+
+
+# ---------------------------------------------------------------------------
+# DIRTY PR auto-update: merge origin/main into conflicting factory PRs
+# ---------------------------------------------------------------------------
+
+
+def pr_is_dirty(pr: dict) -> bool:
+    """True when GitHub reports the PR branch conflicts with main and cannot
+    merge as-is (mergeStateStatus `DIRTY` or mergeable `CONFLICTING`)."""
+    if (pr.get("mergeStateStatus") or "").upper() == "DIRTY":
+        return True
+    return (pr.get("mergeable") or "").upper() == "CONFLICTING"
+
+
+def load_pr_conflict_state() -> dict:
+    """Load {"<pr_number>@<main_sha>": {"attempts": int, "files": [...]}} from
+    the conflict state file (bounded per-PR + origin/main-SHA tracker)."""
+    return _read_json_dict(CONFLICT_RECOVERY_STATE_FILE)
+
+
+def update_pr_conflict_state(mutate: Callable[[dict], None]) -> None:
+    """Apply `mutate` to the conflict state under a cross-process lock (fresh
+    load + atomic replace), so overlapping ticks updating DISTINCT PRs can
+    never clobber each other's attempt counters."""
+    _locked_update_state_file(CONFLICT_RECOVERY_STATE_FILE, mutate)
+
+
+def build_conflict_prompt(
+    pr: dict,
+    files: list[str],
+    main_sha: str,
+    attempt: int,
+    diff_context: str,
+    retry_error: str | None = None,
+) -> str:
+    """Build the conflict-resolution worker prompt: conflicted file list +
+    merge diff context, with both sides (PR feature + latest origin/main)
+    required to survive the resolution."""
+    retry_text = ""
+    if retry_error:
+        retry_text = (
+            "\n\n## Previous Resolution Failure (Fix This Too)\n"
+            f"```\n{retry_error[:4000]}\n```"
+        )
+    files_list = "\n".join(f"- {f}" for f in files) or "- (could not enumerate; inspect git status in the worktree)"
+    if len(diff_context) > CONFLICT_DIFF_MAX_CHARS:
+        diff_context = diff_context[:CONFLICT_DIFF_MAX_CHARS] + "\n\n... (diff context truncated) ..."
+    return (
+        f"You are resolving a git merge conflict between an existing factory PR branch "
+        f"and the latest origin/main in {REPO}.\n"
+        "Follow AGENTS.md strictly. Only edit files inside the current repository directory.\n"
+        "Do NOT run git commit or git push — the host orchestrator handles git.\n\n"
+        f"## PR: {pr.get('title', '')}\n"
+        f"Branch: {pr.get('headRefName', '')}\n"
+        f"Merging origin/main ({main_sha[:12]}) into this branch.\n\n"
+        "## Task\n"
+        "A `git merge --no-edit origin/main` in your worktree stopped with conflicts. "
+        "Resolve EVERY conflicted file below by integrating BOTH sides: keep the PR's "
+        "feature changes AND the latest origin/main changes, remove all conflict "
+        "markers, and keep the result minimal and focused (multi-commit-server "
+        "conventions and the p4 -ztag parser rules in AGENTS.md still apply).\n\n"
+        f"## Conflicted files\n{files_list}\n\n"
+        f"## Merge diff context (last {CONFLICT_DIFF_MAX_CHARS} chars)\n"
+        f"```\n{diff_context or '(no diff context captured)'}\n```"
+        f"{retry_text}"
+        f"{lessons_prompt_block()}\n"
+        f"Conflict-resolution attempt {attempt}/{MAX_CONFLICT_ATTEMPTS}.\n"
+        "All existing tests must keep passing (the full verification gate runs next).\n"
+        "Summarize how you resolved each conflicted file."
+    )
+
+
+def escalate_conflict_to_human(pr: dict, files: list[str], reason: str) -> None:
+    """Stop the conflict loop: comment the conflicting files on the linked
+    issue (or the PR when there is none) and label the linked issue
+    `needs-human` so a human maintainer rebases the branch."""
+    num = pr["number"]
+    issue_num = linked_issue_number(pr)
+    files_list = "\n".join(f"- {f}" for f in files[:50]) or "- (conflicting files could not be enumerated)"
+    body = (
+        "Factory conflict auto-resolution exhausted its attempts merging "
+        f"origin/main into `{pr.get('headRefName', '?')}`. "
+        "Handing off to a human maintainer.\n\n"
+        f"## Conflicting files\n{files_list[:2000]}\n\n"
+        f"```\n{reason[:1200]}\n```"
+    )
+    if issue_num:
+        run(
+            ["gh", "issue", "comment", str(issue_num), "--repo", REPO, "--body", body],
+            check=False,
+        )
+        set_labels(issue_num, add=["needs-human"])
+        log(f"[PR #{num}] Linked issue #{issue_num} labeled needs-human (conflict resolution).")
+    else:
+        run(
+            ["gh", "pr", "comment", str(num), "--repo", REPO, "--body", body],
+            check=False,
+        )
+    log(f"[PR #{num}] Escalated DIRTY-PR conflict to a human after exhausting attempts.")
+
+
+def recover_dirty_prs() -> bool:
+    """Auto-update open factory PRs that went DIRTY after a sibling PR merged:
+    merge the latest origin/main into each branch (clean merge pushed with
+    zero LLM tokens, conflicted merge resolved by a worker), verified and
+    re-armed for auto-merge.
+
+    Each PR is guarded by its own non-blocking pr-<N>.lock (shared with CI
+    recovery and the review loop) so the same PR is never updated twice
+    concurrently while distinct PRs update concurrently — DIRTY recovery
+    never serializes behind reviews or issue dispatch (parallelize-first).
+
+    Attempts are tracked per PR + origin/main SHA in
+    CONFLICT_RECOVERY_STATE_FILE, bounded by FACTORY_MAX_CONFLICT_ATTEMPTS;
+    exhausted conflicts are escalated (`needs-human` + conflicting-files
+    comment) so the loop cannot run forever.
+    """
+    if not CONFLICT_RECOVERY_ENABLED:
+        log("Conflict recovery: disabled (FACTORY_CONFLICT_RECOVERY=false); skipping.")
+        return True
+
+    try:
+        prs = fetch_open_factory_prs()
+    except subprocess.CalledProcessError as exc:
+        log(f"Conflict recovery: could not list PRs: {(exc.stderr or exc.stdout or '').strip()[:200]}")
+        return False
+
+    dirty = [pr for pr in prs if pr_is_dirty(pr)]
+    if not dirty:
+        log(f"Conflict recovery: {len(prs)} open factory PR(s), none DIRTY against main.")
+        return True
+
+    fetch_main = run(["git", "fetch", "origin", "main"], cwd=REPO_ROOT, check=False)
+    if fetch_main.returncode != 0:
+        log("Conflict recovery: git fetch origin main failed; skipping this tick.")
+        return False
+    main_sha = run(
+        ["git", "rev-parse", "origin/main"], cwd=REPO_ROOT, check=False
+    ).stdout.strip()
+    if not main_sha:
+        log("Conflict recovery: could not resolve origin/main SHA; skipping this tick.")
+        return False
+    log(
+        f"Conflict recovery: {len(dirty)} DIRTY PR(s) to update against "
+        f"origin/main {main_sha[:12]}."
+    )
+
+    all_ok = True
+    for pr in dirty:
+        num = pr["number"]
+        with stage_lock(f"pr-{num}.lock", metadata="conflict") as acquired:
+            if not acquired:
+                log(
+                    f"[PR #{num}] Conflict recovery skipped (PR lock held by the "
+                    "review/CI-recovery loop in another factory tick); retry next tick."
+                )
+                continue
+            try:
+                ok = _recover_dirty_pr_locked(pr, main_sha)
+            except Exception as exc:
+                # One failing PR must never abort the batch or crash main().
+                log(
+                    f"[PR #{num}] Conflict recovery error: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                ok = False
+            if not ok:
+                all_ok = False
+    return all_ok
+
+
+def _recover_dirty_pr_locked(pr: dict, main_sha: str) -> bool:
+    """Merge origin/main into one DIRTY PR branch inside a detached worktree.
+
+    Clean merges are verified and pushed immediately (zero LLM tokens);
+    conflicted merges dispatch a conflict-resolution worker (local Basalt,
+    cloud burst when Basalt is offline, escalate-role cloud model on the
+    final attempt) before the same verification gate + push. Returns True
+    when the branch was updated (or cleanly skipped for capacity reasons)."""
+    num = pr["number"]
+    branch = pr["headRefName"]
+    url = pr.get("url", "")
+    key = f"{num}@{main_sha}"
+    entry = load_pr_conflict_state().get(key) or {}
+    attempts = int(entry.get("attempts", 0))
+    last_files = [str(f) for f in (entry.get("files") or [])]
+
+    if attempts >= MAX_CONFLICT_ATTEMPTS:
+        if entry.get("escalated"):
+            log(
+                f"[PR #{num}] Conflict resolution already escalated to human for "
+                f"main {main_sha[:12]}; skipping."
+            )
+            return False
+        escalate_conflict_to_human(
+            pr,
+            last_files,
+            f"Conflict resolution attempted {attempts} time(s) against main "
+            f"{main_sha[:12]} without producing a mergeable branch.",
+        )
+        _k, _a, _f = key, attempts, last_files
+        update_pr_conflict_state(
+            lambda s: s.update({_k: {"attempts": _a, "files": _f, "escalated": True}})
+        )
+        return False
+
+    log(
+        f"[PR #{num}] DIRTY against origin/main {main_sha[:12]}; merging {branch} "
+        f"in a detached worktree."
+    )
+    worktree = WORKTREES_DIR / f"pr-conflict-{num}"
+    WORKTREES_DIR.mkdir(parents=True, exist_ok=True)
+    retry_error: str | None = None
+    conflicting_files = last_files
+    diff_context = ""
+    prev_attempts = attempts
+
+    try:
+        run(["git", "fetch", "origin", branch], cwd=REPO_ROOT)
+        if worktree.exists():
+            run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
+        run(
+            ["git", "worktree", "add", "--detach", str(worktree), f"origin/{branch}"],
+            cwd=REPO_ROOT,
+        )
+
+        merge_res = run(["git", "merge", "--no-edit", "origin/main"], cwd=worktree, check=False)
+        if merge_res.returncode == 0:
+            # Clean auto-merge: zero LLM tokens needed — verify and push.
+            ok, gate_msg = run_verification_gate(worktree)
+            if ok:
+                log(
+                    f"[PR #{num}] Clean auto-merge of origin/main passed the "
+                    f"verification gate; pushing {branch} (no worker needed)."
+                )
+                push_res = run(["git", "push", "origin", f"HEAD:{branch}"], cwd=worktree, check=False)
+                if push_res.returncode != 0:
+                    detail = (push_res.stderr or push_res.stdout or "git push failed").strip()
+                    log(f"[PR #{num}] {detail[:300]}")
+                    return False
+                was_approved = bool(
+                    pr.get("headRefOid")
+                    and (load_pr_review_state().get(str(num)) or {}).get("approved_sha")
+                    == pr.get("headRefOid")
+                )
+                if AUTO_MERGE and (not REVIEW_ENABLED or was_approved):
+                    arm_auto_merge(
+                        url,
+                        label=f"PR #{num}",
+                        auto_ok_msg="Re-armed GitHub auto-merge (squash) after conflict-free main update.",
+                        fail_prefix="Could not re-arm auto-merge after main update",
+                    )
+                elif AUTO_MERGE and REVIEW_ENABLED:
+                    log(
+                        f"[PR #{num}] Updated branch cleanly; deferring auto-merge "
+                        "until isolated cloud reviewer approves the PR."
+                    )
+                _prefix = f"{num}@"
+                update_pr_conflict_state(
+                    lambda s: [
+                        s.pop(k, None)
+                        for k in [k for k in s if k.startswith(_prefix)]
+                    ]
+                )
+                return True
+            retry_error = f"Clean merge of origin/main failed the verification gate:\n{gate_msg}"
+            log(f"[PR #{num}] {retry_error[:300]}")
+        else:
+            u_res = run(
+                ["git", "diff", "--name-only", "--diff-filter=U"],
+                cwd=worktree,
+                check=False,
+            )
+            conflicting_files = [f for f in (u_res.stdout or "").split() if f]
+            diff_res = run(["git", "diff"], cwd=worktree, check=False)
+            diff_context = (diff_res.stdout or "").strip()
+            log(
+                f"[PR #{num}] Merge conflict on "
+                f"{', '.join(conflicting_files[:8]) or '(unknown files)'}; "
+                "dispatching conflict-resolution worker."
+            )
+
+        # Worker tier selection (before any attempt counter is consumed):
+        # local Basalt `pi` preferred; cloud burst when Basalt is offline;
+        # escalate-role cloud model as the final-attempt fallback.
+        cloud_model: str | None = None
+        basalt_ok, basalt_msg = check_basalt_available()
+        if not basalt_ok:
+            burst_ok, burst_msg = burst_fallback_enabled()
+            if burst_ok:
+                cloud_model, quota_msg = select_cloud_model("burst")
+                if cloud_model:
+                    log(
+                        f"[PR #{num}] Basalt unavailable ({basalt_msg}); resolving the "
+                        f"conflict on cloud burst — {quota_msg}."
+                    )
+            if cloud_model is None and attempts + 1 >= MAX_CONFLICT_ATTEMPTS:
+                cloud_model, esc_msg = select_cloud_model("escalate")
+                if cloud_model:
+                    log(
+                        f"[PR #{num}] Final conflict attempt with Basalt unavailable "
+                        f"({basalt_msg}) and burst unavailable ({burst_msg}); "
+                        f"escalating to cloud model {cloud_model}."
+                    )
+            if cloud_model is None:
+                log(
+                    f"[PR #{num}] Basalt unavailable ({basalt_msg}) and cloud fallback "
+                    f"unavailable ({burst_msg}); skipping conflict recovery until "
+                    "capacity returns (no attempt consumed)."
+                )
+                return True
+
+        for attempt in range(attempts + 1, MAX_CONFLICT_ATTEMPTS + 1):
+            attempts = attempt
+            _k, _a, _f = key, attempts, conflicting_files
+            update_pr_conflict_state(lambda s: s.update({_k: {"attempts": _a, "files": _f}}))
+
+            prompt = build_conflict_prompt(
+                pr, conflicting_files, main_sha, attempt, diff_context, retry_error=retry_error
+            )
+            if cloud_model:
+                ok, output, quota_hit = run_cloud_burst(
+                    {"number": num}, worktree, prompt, cloud_model
+                )
+                if quota_hit:
+                    log(
+                        f"[PR #{num}] Cloud quota hit during conflict resolution; "
+                        "cooldown recorded. Skipping until quota replenishes."
+                    )
+                    # Roll the attempt counter back so the cooldown does not
+                    # burn a conflict-resolution attempt.
+                    _k, _a = key, prev_attempts
+                    update_pr_conflict_state(
+                        lambda s: s.update({_k: {"attempts": _a, "files": conflicting_files}})
+                        if _a
+                        else s.pop(_k, None)
+                    )
+                    return True
+                worker_rc, worker_err = (0, output) if ok else (1, output)
+            else:
+                # Gate behind the shared Basalt concurrency cap so conflict
+                # workers respect BASALT_MAX_CONCURRENCY alongside dispatch
+                # and review-fix workers running in parallel.
+                with BASALT_WORKER_SEMAPHORE:
+                    worker_rc, worker_err = run_pi_worker(
+                        prompt,
+                        worktree,
+                        f"p4hub-worker-pr-{num}-conflict-a{attempt}",
+                    )
+            if worker_rc != 0:
+                retry_error = worker_err
+                log(f"[PR #{num}] Conflict-resolution worker error: {retry_error[:300]}")
+                continue
+
+            ok, gate_msg = run_verification_gate(worktree)
+            if not ok:
+                retry_error = gate_msg
+                log(f"[PR #{num}] Verification gate failed after conflict resolution: {gate_msg[:300]}")
+                continue
+
+            diff = run(["git", "status", "--porcelain"], cwd=worktree).stdout.strip()
+            if not diff:
+                retry_error = "Conflict-resolution worker produced no changes."
+                log(f"[PR #{num}] {retry_error}")
+                continue
+            marker_check = run(["git", "diff", "--check"], cwd=worktree, check=False)
+            if marker_check.returncode != 0 and "leftover conflict marker" in (
+                (marker_check.stdout or "") + (marker_check.stderr or "")
+            ).lower():
+                retry_error = (
+                    "Leftover git conflict markers detected:\n"
+                    f"{(marker_check.stdout or marker_check.stderr or '').strip()[:1500]}"
+                )
+                log(f"[PR #{num}] {retry_error[:300]}")
+                continue
+            run(["git", "add", "-A"], cwd=worktree)
+            run(
+                [
+                    "git",
+                    "commit",
+                    "-m",
+                    f"merge: resolve conflicts with origin/main for {branch}",
+                ],
+                cwd=worktree,
+            )
+            push_res = run(["git", "push", "origin", f"HEAD:{branch}"], cwd=worktree, check=False)
+            if push_res.returncode != 0:
+                retry_error = f"git push failed: {(push_res.stderr or push_res.stdout).strip()[:300]}"
+                log(f"[PR #{num}] {retry_error}")
+                continue
+            log(f"[PR #{num}] Pushed conflict resolution to {branch}; CI will re-run.")
+            if AUTO_MERGE and not REVIEW_ENABLED:
+                arm_auto_merge(
+                    url,
+                    label=f"PR #{num}",
+                    auto_ok_msg="Re-armed GitHub auto-merge (squash) after conflict resolution.",
+                    fail_prefix="Could not re-arm auto-merge after conflict resolution",
+                )
+            elif AUTO_MERGE and REVIEW_ENABLED:
+                log(
+                    f"[PR #{num}] Deferred auto-merge after worker conflict edits "
+                    "until isolated cloud reviewer approves the new head SHA."
+                )
+            # Head SHA changed: clear stale attempt counters for this PR.
+            _prefix = f"{num}@"
+            update_pr_conflict_state(
+                lambda s: [
+                    s.pop(k, None)
+                    for k in [k for k in s if k.startswith(_prefix)]
+                ]
+            )
+            return True
+
+        escalate_conflict_to_human(
+            pr,
+            conflicting_files,
+            retry_error or f"Conflict resolution failed against main {main_sha[:12]}.",
+        )
+        _k, _a, _f = key, attempts, conflicting_files
+        update_pr_conflict_state(
+            lambda s: s.update({_k: {"attempts": _a, "files": _f, "escalated": True}})
+        )
+        return False
+    finally:
+        if worktree.exists():
+            run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
 
 
 # ---------------------------------------------------------------------------
@@ -3774,11 +4234,14 @@ def main() -> int:
     sync_and_deploy_if_needed()
     recover_failed_prs()
 
-    # Run Neon PR reviews CONCURRENTLY with local Basalt issue dispatch so
-    # local Basalt stays busy on new `ready` issues while the ~3-minute
-    # Gemini reviews run on cloud quota (parallelize-first factory rule).
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    # Run Neon PR reviews and DIRTY-PR conflict recovery CONCURRENTLY with
+    # local Basalt issue dispatch so local Basalt stays busy on new `ready`
+    # issues while the ~3-minute Gemini reviews run on cloud quota and
+    # sibling PRs stuck DIRTY after a main merge update in parallel
+    # (parallelize-first factory rule).
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         review_future = pool.submit(review_open_prs)
+        conflict_future = pool.submit(recover_dirty_prs)
         dispatch_future = pool.submit(dispatch_ready_issues, args)
         try:
             review_ok = review_future.result()
@@ -3786,10 +4249,18 @@ def main() -> int:
             # A crashing review loop must never mask the dispatch result.
             log(f"PR review loop raised: {type(exc).__name__}: {exc}")
             review_ok = False
+        try:
+            conflict_ok = conflict_future.result()
+        except Exception as exc:
+            # A crashing conflict loop must never mask the dispatch result.
+            log(f"Conflict recovery loop raised: {type(exc).__name__}: {exc}")
+            conflict_ok = False
         dispatch_ok = dispatch_future.result()
 
     if not review_ok:
         log("PR review loop reported failures this tick; will retry next tick.")
+    if not conflict_ok:
+        log("Conflict recovery loop reported failures this tick; will retry next tick.")
 
     return 0 if dispatch_ok else 1
 
