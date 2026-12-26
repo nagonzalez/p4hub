@@ -2,6 +2,7 @@ import {
   Activity,
   ArrowLeftRight,
   Boxes,
+  Check,
   Copy,
   Cpu,
   Database,
@@ -13,6 +14,7 @@ import {
   Monitor,
   Moon,
   Network,
+  Pencil,
   Power,
   RefreshCcw,
   RefreshCw,
@@ -29,8 +31,15 @@ import ChangesView from './ChangesView';
 import CommitServerFilter from './CommitServerFilter';
 import DepotsStreamsView from './DepotsStreamsView';
 import ProtectView from './ProtectView';
+import UsersView from './UsersView';
 import { useTheme, type ThemeMode } from './theme';
-import type { HealthStatus, ServerNode, ServerRole, TopologySnapshot } from './types';
+import type {
+  HealthStatus,
+  ServerNode,
+  ServerRole,
+  SetCommitGroupResult,
+  TopologySnapshot,
+} from './types';
 import {
   formatLag,
   formatRole,
@@ -58,13 +67,14 @@ const STATUS_BADGE: Record<HealthStatus, string> = {
     'bg-rose-500/10 text-rose-700 ring-1 ring-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300',
 };
 
-type Tab = 'topology' | 'depots' | 'changes' | 'protect';
+type Tab = 'topology' | 'depots' | 'changes' | 'protect' | 'users';
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'topology', label: 'Topology' },
   { id: 'depots', label: 'Depots & Streams' },
   { id: 'changes', label: 'Changelists' },
   { id: 'protect', label: 'Protections' },
+  { id: 'users', label: 'Users' },
 ];
 
 const ROLE_ICON: Record<ServerRole, typeof Server> = {
@@ -236,33 +246,178 @@ function CommitGroupTree({
   root,
   selectedKey,
   onSelect,
+  onRelabeled,
 }: {
   root: TopologyTreeNode;
   selectedKey: string | null;
   onSelect: (node: ServerNode) => void;
+  onRelabeled: (previousGroup: string, nextGroup: string) => Promise<void>;
 }) {
   const descendantCount = countDescendants(root);
+  const currentGroup = commitGroupOf(root.node);
+  const rootServerId = root.node.serverId || root.node.id;
+
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(currentGroup);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<{ status?: number; message: string } | null>(null);
+
+  useEffect(() => {
+    if (!editing) {
+      setDraft(currentGroup);
+    }
+  }, [currentGroup, editing]);
+
+  const startEditing = () => {
+    setDraft(currentGroup);
+    setSaveError(null);
+    setEditing(true);
+  };
+
+  const cancelEditing = () => {
+    setDraft(currentGroup);
+    setSaveError(null);
+    setEditing(false);
+  };
+
+  const submitLabel = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const nextGroup = draft.trim();
+    if (!nextGroup) {
+      setSaveError({ status: 400, message: 'commitGroup label must not be empty.' });
+      return;
+    }
+    if (nextGroup === currentGroup) {
+      cancelEditing();
+      return;
+    }
+
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const res = await fetch('/api/v1/topology/commit-group', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serverId: rootServerId,
+          currentCommitGroup: currentGroup,
+          newCommitGroup: nextGroup,
+        }),
+      });
+      if (!res.ok) {
+        const message = (await res.text()).trim() || `HTTP ${res.status}`;
+        setSaveError({ status: res.status, message });
+        return;
+      }
+      const result: SetCommitGroupResult = await res.json();
+      // Keep the edit form open (showing the new label) until the topology
+      // refresh has landed, so the old label never flashes while reloading.
+      await onRelabeled(currentGroup, result.commitGroup);
+      setEditing(false);
+    } catch (err) {
+      setSaveError({
+        message: err instanceof Error ? err.message : 'Failed to update commitGroup label',
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900/40 dark:shadow-none">
-      <div className="mb-4 flex flex-wrap items-center gap-2">
-        <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-          Commit Group · {root.node.name}
-        </h2>
-        <span
-          className="rounded-full bg-violet-500/10 px-2.5 py-0.5 font-mono text-[11px] font-medium text-violet-700 ring-1 ring-violet-500/30 dark:bg-violet-500/15 dark:text-violet-300"
-          title="Commit group (commit root ServerID)"
-        >
-          group: {commitGroupOf(root.node)}
-        </span>
-        <span
-          className="rounded-full bg-slate-100 px-2.5 py-0.5 font-mono text-[11px] text-slate-600 ring-1 ring-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:ring-slate-700/60"
-          title="Server ID (p4 -ztag info)"
-        >
-          id: {root.node.serverId || root.node.id}
-        </span>
-        <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-400">
-          {descendantCount} downstream {descendantCount === 1 ? 'server' : 'servers'}
-        </span>
+      <div className="mb-4 space-y-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            Commit Group · {root.node.name}
+          </h2>
+          {editing ? (
+            <form
+              onSubmit={(event) => void submitLabel(event)}
+              className="inline-flex flex-wrap items-center gap-1.5"
+            >
+              <label className="sr-only" htmlFor={`commit-group-${rootServerId}`}>
+                Commit group label for {root.node.name}
+              </label>
+              <input
+                id={`commit-group-${rootServerId}`}
+                type="text"
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') {
+                    event.preventDefault();
+                    cancelEditing();
+                  }
+                }}
+                disabled={saving}
+                maxLength={64}
+                autoFocus
+                placeholder="e.g. studio-us-west"
+                className="w-44 rounded-md border border-violet-500/50 bg-white px-2 py-0.5 font-mono text-xs text-slate-900 shadow-sm focus:border-violet-500 focus:outline-none focus:ring-2 focus:ring-violet-500/30 disabled:opacity-60 dark:bg-slate-950 dark:text-slate-100"
+              />
+              <button
+                type="submit"
+                disabled={saving}
+                aria-label={`Save commit group label for ${root.node.name}`}
+                title="Save label"
+                className="inline-flex items-center justify-center rounded-md bg-violet-600 p-1 text-white transition hover:bg-violet-500 disabled:opacity-60"
+              >
+                <Check className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={cancelEditing}
+                disabled={saving}
+                aria-label={`Cancel editing commit group label for ${root.node.name}`}
+                title="Cancel"
+                className="inline-flex items-center justify-center rounded-md border border-slate-200 bg-slate-100 p-1 text-slate-600 transition hover:bg-slate-200 hover:text-slate-900 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </form>
+          ) : (
+            <span className="inline-flex items-center gap-1">
+              <span
+                className="rounded-full bg-violet-500/10 px-2.5 py-0.5 font-mono text-[11px] font-medium text-violet-700 ring-1 ring-violet-500/30 dark:bg-violet-500/15 dark:text-violet-300"
+                title="Commit group label (persisted via p4 property p4hub.commitGroup)"
+              >
+                group: {currentGroup}
+              </span>
+              <button
+                type="button"
+                onClick={startEditing}
+                aria-label={`Edit commit group label for ${root.node.name}`}
+                title="Edit commitGroup label (saved to p4 property p4hub.commitGroup)"
+                className="rounded-md p-1 text-slate-400 transition hover:bg-slate-100 hover:text-violet-600 dark:hover:bg-slate-800 dark:hover:text-violet-300"
+              >
+                <Pencil className="h-3.5 w-3.5" />
+              </button>
+            </span>
+          )}
+          <span
+            className="rounded-full bg-slate-100 px-2.5 py-0.5 font-mono text-[11px] text-slate-600 ring-1 ring-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:ring-slate-700/60"
+            title="Server ID (p4 -ztag info)"
+          >
+            id: {rootServerId}
+          </span>
+          <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+            {descendantCount} downstream {descendantCount === 1 ? 'server' : 'servers'}
+          </span>
+        </div>
+
+        {saveError && (
+          <div
+            role="alert"
+            className={`rounded-lg border px-3 py-2 text-xs ${
+              saveError.status === 403
+                ? 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                : 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-200'
+            }`}
+          >
+            {saveError.status === 403 ? 'Permission required: ' : 'Unable to save label: '}
+            {saveError.message}
+          </div>
+        )}
       </div>
       <ul className="space-y-2">
         <TreeNodeView treeNode={root} selectedKey={selectedKey} onSelect={onSelect} />
@@ -537,6 +692,24 @@ function TopologyView() {
     [visibleServers, regionFilter, activeRoleFilter],
   );
 
+  const handleRelabeled = useCallback(
+    async (previousGroup: string, nextGroup: string) => {
+      setSelectedGroups((current) =>
+        current.map((group) => (group === previousGroup ? nextGroup : group)),
+      );
+      // Refresh the selected node's commit group too, so an open detail
+      // drawer (or tree selection) never displays a stale label while the
+      // topology reload is in flight.
+      setSelectedNode((node) =>
+        node && commitGroupOf(node) === previousGroup
+          ? { ...node, commitGroup: nextGroup }
+          : node,
+      );
+      await loadTopology();
+    },
+    [loadTopology],
+  );
+
   return (
     <div className="space-y-8">
       <div className="flex items-center justify-between gap-3">
@@ -631,6 +804,7 @@ function TopologyView() {
                 root={root}
                 selectedKey={selectedNode ? serverKey(selectedNode) : null}
                 onSelect={setSelectedNode}
+                onRelabeled={handleRelabeled}
               />
             ))
           ) : (
@@ -701,6 +875,7 @@ export default function App() {
         {tab === 'depots' && <DepotsStreamsView />}
         {tab === 'changes' && <ChangesView />}
         {tab === 'protect' && <ProtectView />}
+        {tab === 'users' && <UsersView />}
       </main>
     </div>
   );
