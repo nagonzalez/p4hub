@@ -172,6 +172,18 @@ pub async fn handle_mcp(
                         }
                     },
                     {
+                        "name": "p4_list_monitor",
+                        "description": "List currently monitored Perforce server processes (read-only p4 monitor show) across every configured commit server, merged newest-first, with commit server attribution, process id (PID), status, user, elapsed time, program, and command arguments. May require super or admin privileges on the commit servers.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    {
                         "name": "p4_list_users",
                         "description": "List Perforce users across every configured commit server, each attributed to the commit server that reported it, with name, email, full name, last update/access timestamps, access count, user type, and authentication method.",
                         "inputSchema": {
@@ -198,6 +210,18 @@ pub async fn handle_mcp(
                     {
                         "name": "p4_list_clients",
                         "description": "List Perforce client workspaces across every configured commit server (strictly read-only p4 clients query), each attributed to the commit server that reported it, with workspace name, owner, host, root, spec-feed stream, spec options, submit options, line-end type, optional client type/stream-at-change/backup/client-bound ServerID, last update/access timestamps, and (multiline-safe) description.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "name": "p4_list_groups",
+                        "description": "List Perforce groups across every configured commit server, each attributed to the commit server that reported it, with the group name, per-group limits (max results, max scan rows, max lock time, max open files, and optional max memory), timeouts, the isSubGroup/isOwner/isUser role flags, and the optional user tag some servers report.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -392,6 +416,29 @@ pub async fn handle_mcp(
                         )),
                     }
                 }
+                "p4_list_monitor" => {
+                    let commit_servers =
+                        match commit_server_argument(req.params.get("arguments")) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state.p4.list_monitor(commit_servers.as_deref()).await {
+                        Ok(monitors) => {
+                            let text = serde_json::to_string_pretty(&monitors).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
                 "p4_list_users" => {
                     let commit_servers =
                         match commit_server_argument(req.params.get("arguments")) {
@@ -451,6 +498,29 @@ pub async fn handle_mcp(
                     match state.p4.list_clients(commit_servers.as_deref()).await {
                         Ok(clients) => {
                             let text = serde_json::to_string_pretty(&clients).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
+                "p4_list_groups" => {
+                    let commit_servers =
+                        match commit_server_argument(req.params.get("arguments")) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state.p4.list_groups(commit_servers.as_deref()).await {
+                        Ok(groups) => {
+                            let text = serde_json::to_string_pretty(&groups).unwrap_or_default();
                             Json(JsonRpcResponse::ok(
                                 id,
                                 json!({
