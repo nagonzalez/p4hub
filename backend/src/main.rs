@@ -39,6 +39,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/clients", get(api::clients))
         .route("/api/v1/sizes", get(api::sizes))
         .route("/api/v1/groups", get(api::groups))
+        .route("/api/v1/remotes", get(api::remotes))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -160,6 +161,7 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["usersSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["clientsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["groupsSecs"], 300);
+        assert_eq!(json["cache"]["ttls"]["remotesSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["upgradesSecs"], 300);
     }
 
@@ -243,6 +245,17 @@ mod tests {
         assert_eq!(res.headers()["x-cache"], "BYPASS");
         // Filtered and unfiltered group queries are distinct cache keys.
         let res = get(app.clone(), "/api/v1/groups?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+
+        // Remotes carry the same cache semantics, including ?refresh=true.
+        let res = get(app.clone(), "/api/v1/remotes").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/remotes").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/remotes?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        // Filtered and unfiltered remote queries are distinct cache keys.
+        let res = get(app.clone(), "/api/v1/remotes?commitServer=commit-us-west").await;
         assert_eq!(res.headers()["x-cache"], "MISS");
 
         // Upgrade steps carry the same cache semantics, including
@@ -461,6 +474,13 @@ mod tests {
         assert!(groups
             .iter()
             .all(|group| group["commitGroup"] == "commit-us-west"));
+
+        let remotes = get_json("/api/v1/remotes?commitGroup=p4-commit-01").await;
+        let remotes = remotes.as_array().unwrap();
+        assert!(!remotes.is_empty());
+        assert!(remotes
+            .iter()
+            .all(|remote| remote["commitGroup"] == "commit-us-west"));
     }
 
     #[tokio::test]
@@ -584,9 +604,10 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(tool_names.len(), 15);
+        assert_eq!(tool_names.len(), 16);
         assert!(tool_names.contains(&"p4_get_sizes".to_string()));
         assert!(tool_names.contains(&"p4_get_triggers".to_string()));
+        assert!(tool_names.contains(&"p4_list_remotes".to_string()));
         assert!(tool_names.contains(&"p4_list_upgrades".to_string()));
 
         let call_req = Request::builder()
@@ -1357,6 +1378,9 @@ mod tests {
             ("p4_list_groups", json!({ "commitServer": 123 })),
             ("p4_list_groups", json!({ "commitGroup": ["commit-a"] })),
             ("p4_list_groups", json!({ "commitServer": null })),
+            ("p4_list_remotes", json!({ "commitServer": 123 })),
+            ("p4_list_remotes", json!({ "commitGroup": ["commit-a"] })),
+            ("p4_list_remotes", json!({ "commitServer": null })),
         ] {
             let req = Request::builder()
                 .method("POST")
@@ -1463,6 +1487,7 @@ mod tests {
             "p4_list_users",
             "p4_list_clients",
             "p4_list_groups",
+            "p4_list_remotes",
         ] {
             let tool = tools
                 .iter()
@@ -2570,6 +2595,145 @@ mod tests {
             .map(|group| group["group"].as_str().unwrap())
             .collect();
         assert_eq!(names, vec!["gamedevs", "release-managers", "ci-runners"]);
+
+        let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
+        let text = unknown["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    /// `GET /api/v1/remotes` exposes every mock remote spec with the complete
+    /// `p4 -ztag remotes` field set and commit server attribution.
+    #[tokio::test]
+    async fn remotes_endpoint_returns_mock_remotes_with_full_field_set() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/remotes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let remotes = json.as_array().unwrap();
+        // The mock dataset has 3 remotes across both commit servers.
+        assert_eq!(remotes.len(), 3);
+
+        let p4webs = remotes
+            .iter()
+            .find(|remote| remote["remote"] == "p4webs")
+            .expect("p4webs");
+        assert_eq!(p4webs["service"], "p4web");
+        assert!(p4webs["address"].is_string());
+        assert_eq!(p4webs["description"], "Web access to depot browsing");
+        assert!(p4webs["update"].is_number());
+        assert!(p4webs["access"].is_number());
+        assert_eq!(p4webs["commitServer"], "commit-us-west");
+        assert_eq!(p4webs["commitGroup"], "commit-us-west");
+        assert_eq!(p4webs["serverId"], "commit-us-west");
+
+        // Bare remotes serialize the optional tags as null without breaking
+        // the record.
+        let proxy = remotes
+            .iter()
+            .find(|remote| remote["remote"] == "p4p-proxy")
+            .expect("p4p-proxy");
+        assert!(proxy["service"].is_null());
+        assert!(proxy["address"].is_null());
+        assert!(proxy["update"].is_null());
+        assert!(proxy["access"].is_null());
+        assert_eq!(proxy["description"], "");
+        assert_eq!(proxy["commitServer"], "commit-eu-central");
+    }
+
+    /// `?commitServer=` / `?commitGroup=` narrow the remote list to the
+    /// requested commit servers; unknown identifiers match nothing.
+    #[tokio::test]
+    async fn remotes_endpoint_supports_commit_server_filter() {
+        async fn get_json(uri: &str) -> Value {
+            let res = test_app()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        // Either spelling of the commit server identifier is accepted.
+        let by_id = get_json("/api/v1/remotes?commitServer=commit-us-west").await;
+        let by_name = get_json("/api/v1/remotes?commitServer=p4-commit-01").await;
+        assert_eq!(by_id, by_name);
+        let names: Vec<&str> = by_id
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|remote| remote["remote"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["p4webs", "secure-build-proxy"]);
+
+        // Comma-separated filters aggregate both commit servers.
+        let combined =
+            get_json("/api/v1/remotes?commitServer=commit-us-west,commit-eu-central").await;
+        assert_eq!(combined.as_array().unwrap().len(), 3);
+
+        let unknown = get_json("/api/v1/remotes?commitServer=commit-nowhere").await;
+        assert_eq!(unknown.as_array().unwrap().len(), 0);
+    }
+
+    /// The `p4_list_remotes` MCP tool returns the full remote field set and
+    /// honors the shared `commitServer` / `commitGroup` filters.
+    #[tokio::test]
+    async fn mcp_p4_list_remotes_tool_works() {
+        async fn call(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_list_remotes", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let all = call(json!({})).await;
+        assert!(all["error"].is_null(), "{all:?}");
+        let text = all["result"]["content"][0]["text"].as_str().unwrap();
+        let remotes: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(remotes.as_array().unwrap().len(), 3);
+        assert!(text.contains("p4webs"));
+        assert!(text.contains("p4p-proxy"));
+
+        let filtered = call(json!({ "commitServer": "commit-eu-central" })).await;
+        assert!(filtered["error"].is_null(), "{filtered:?}");
+        let text = filtered["result"]["content"][0]["text"].as_str().unwrap();
+        let remotes: Value = serde_json::from_str(text).unwrap();
+        let names: Vec<&str> = remotes
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|remote| remote["remote"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["p4p-proxy"]);
 
         let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
         let text = unknown["result"]["content"][0]["text"].as_str().unwrap();

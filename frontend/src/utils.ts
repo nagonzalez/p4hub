@@ -4,6 +4,7 @@ import type {
   License,
   MonitorProcess,
   P4Group,
+  P4Remote,
   P4User,
   PathSize,
   ProtectEntry,
@@ -218,6 +219,22 @@ export function groupMatchesQuery(group: P4Group, query: string): boolean {
   return (
     group.group.toLowerCase().includes(needle) ||
     (group.user?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/**
+ * Case-insensitive client-side search over a remote server spec: matches the
+ * remote name, service type, address, and description.
+ */
+export function remoteMatchesQuery(remote: P4Remote, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    remote.remote.toLowerCase().includes(needle) ||
+    (remote.service?.toLowerCase().includes(needle) ?? false) ||
+    (remote.address?.toLowerCase().includes(needle) ?? false) ||
+    remote.description.toLowerCase().includes(needle)
   );
 }
 

@@ -7,7 +7,7 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
     validate_depot_name, validate_sizes_path, Changelist, ClientWorkspace, Depot, HealthStatus,
-    License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectEntry,
+    License, MonitorProcess, P4Client, P4Error, P4Group, P4Remote, P4User, PathSize, ProtectEntry,
     ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
     UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
@@ -1042,6 +1042,49 @@ fn mock_groups() -> Vec<P4Group> {
     ]
 }
 
+/// Realistic remote server specs spanning both mock commit servers, mirroring
+/// the complete `p4 -ztag remotes` field set: name, service, address, and the
+/// multiline description. The `p4p-proxy` remote omits the optional
+/// `Service`/`Address`/`Update`/`Access` tags the way some server
+/// versions/configurations do.
+fn mock_remotes() -> Vec<P4Remote> {
+    vec![
+        P4Remote {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            remote: "p4webs".into(),
+            service: Some("p4web".into()),
+            address: Some("http://p4webs.internal.example.com:1667/".into()),
+            update: Some(1_738_150_000),
+            access: Some(1_740_086_400),
+            description: "Web access to depot browsing".into(),
+        },
+        P4Remote {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            remote: "secure-build-proxy".into(),
+            service: Some("p4p".into()),
+            address: Some("https://build-proxy.internal.example.com:443/".into()),
+            update: Some(1_736_480_000),
+            access: Some(1_740_000_000),
+            description: "P4P proxy for remote build farms".into(),
+        },
+        P4Remote {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            remote: "p4p-proxy".into(),
+            service: None,
+            address: None,
+            update: None,
+            access: None,
+            description: "".into(),
+        },
+    ]
+}
+
 /// Realistic Perforce users spanning both mock commit servers, mirroring the
 /// complete `p4 -ztag users` field set. Human users match the changelist
 /// authors above; service/monitor accounts omit the optional `email` and
@@ -1572,6 +1615,16 @@ impl P4Client for MockP4Client {
             .collect())
     }
 
+    async fn list_remotes(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<P4Remote>, P4Error> {
+        Ok(mock_remotes()
+            .into_iter()
+            .filter(|remote| mock_commit_server_matches(&remote.commit_server, commit_servers))
+            .collect())
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -2026,6 +2079,95 @@ mod tests {
             .is_empty());
         // An empty filter list matches nothing.
         assert!(client.list_groups(Some(&[])).await.unwrap().is_empty());
+    }
+
+    /// Every mock remote is attributed to one of the two mock commit servers
+    /// with the full `(commitServer, commitGroup, serverId)` identity, carries
+    /// the complete `p4 -ztag remotes` field set (including the optional
+    /// fields bare remotes omit), and answers to `commitServer` filters
+    /// spelled either as the `ServerID` or the `p4` server name.
+    #[tokio::test]
+    async fn mock_remotes_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client::default();
+        let remotes = client.list_remotes(None).await.expect("remotes");
+        assert_eq!(remotes.len(), 3);
+        for remote in &remotes {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == remote.commit_server),
+                "unattributed remote {}",
+                remote.remote
+            );
+            assert_eq!(remote.commit_group, remote.commit_server);
+            assert_eq!(remote.server_id, remote.commit_server);
+        }
+
+        // Fully populated remotes report every field.
+        let p4webs = remotes
+            .iter()
+            .find(|remote| remote.remote == "p4webs")
+            .expect("p4webs");
+        assert_eq!(p4webs.service.as_deref(), Some("p4web"));
+        assert!(p4webs
+            .address
+            .as_deref()
+            .is_some_and(|a| a.starts_with("http://")));
+        assert!(p4webs.update.is_some());
+        assert!(p4webs.access.is_some());
+        assert_eq!(p4webs.description, "Web access to depot browsing");
+
+        // Bare remotes omit the optional tags without breaking the record.
+        let proxy = remotes
+            .iter()
+            .find(|remote| remote.remote == "p4p-proxy")
+            .expect("p4p-proxy");
+        assert!(proxy.service.is_none());
+        assert!(proxy.address.is_none());
+        assert!(proxy.update.is_none());
+        assert!(proxy.access.is_none());
+        assert_eq!(proxy.description, "");
+    }
+
+    /// `commitServer` filters narrow the mock remotes to the matching commit
+    /// servers (filters arrive normalized upstream, like every other endpoint);
+    /// unknown or empty filters match nothing.
+    #[tokio::test]
+    async fn mock_remotes_filter_by_commit_server() {
+        let client = MockP4Client::default();
+        let us_west = client
+            .list_remotes(filters(Some("commit-us-west")).as_deref())
+            .await
+            .expect("filtered remotes");
+        let names: Vec<&str> = us_west
+            .iter()
+            .map(|remote| remote.remote.as_str())
+            .collect();
+        assert_eq!(names, vec!["p4webs", "secure-build-proxy"]);
+
+        // The p4 server-name spelling matches the same servers.
+        let eu = client
+            .list_remotes(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("filtered remotes");
+        assert_eq!(eu.len(), 1);
+        assert_eq!(eu[0].remote, "p4p-proxy");
+
+        // Comma-joined filters are split into multiple servers.
+        let both = client
+            .list_remotes(filters(Some("commit-us-west,commit-eu-central")).as_deref())
+            .await
+            .expect("filtered remotes");
+        assert_eq!(both.len(), 3);
+
+        // Unknown identifiers match nothing.
+        assert!(client
+            .list_remotes(filters(Some("nowhere")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+        // An empty filter list matches nothing.
+        assert!(client.list_remotes(Some(&[])).await.unwrap().is_empty());
     }
 
     /// Every mock user is attributed to one of the two mock commit servers,

@@ -436,3 +436,25 @@ export interface P4Group {
   user: string | null;
 }
 
+/** A remote server spec reported by `p4 -ztag remotes`. */
+export interface P4Remote {
+  /** Identifier of the commit server that reported this remote (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this remote's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server that reported this remote. */
+  serverId: string;
+  /** Remote server name reported by `p4 -ztag remotes`. */
+  remote: string;
+  /** Service type (`p4web`, `p4p`, ...); `null` when not reported. */
+  service: string | null;
+  /** Address reported for this remote; `null` when not reported. */
+  address: string | null;
+  /** Epoch seconds when the remote spec was last updated; `null` when not reported. */
+  update: number | null;
+  /** Epoch seconds of the remote server's last access; `null` when not reported. */
+  access: number | null;
+  /** Multiline-safe description reported by the server. */
+  description: string;
+}
+
