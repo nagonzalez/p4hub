@@ -13,6 +13,14 @@
           "input": ["text"],
           "contextWindow": 131072,
           "maxTokens": 16384
+        },
+        {
+          "id": "deepseek-review",
+          "name": "DeepSeek Review (Basalt Local)",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": 131072,
+          "maxTokens": 16384
         }
       ]
     }

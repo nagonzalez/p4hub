@@ -1865,5 +1865,160 @@ class DraftPrFilterTests(unittest.TestCase):
         self.assertEqual([p["number"] for p in prs], [11])
 
 
+class BasaltDeepSeekReviewTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.state_dir = Path(self._tmp.name)
+        for attr in ("STATE_DIR",):
+            p = mock.patch.object(factory, attr, self.state_dir)
+            p.start()
+            self.addCleanup(p.stop)
+        for attr in (
+            "PR_RECOVERY_STATE_FILE",
+            "PR_REVIEW_STATE_FILE",
+            "CONFLICT_RECOVERY_STATE_FILE",
+        ):
+            p = mock.patch.object(
+                factory, attr, self.state_dir / f"test-{attr}.json"
+            )
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_parse_review_json_strips_deepseek_think_block(self) -> None:
+        raw = (
+            "<think>Considering edge case {foo: bar} in diff...</think>\n"
+            '```json\n{"verdict": "APPROVE", "summary": "Looks solid", "findings": []}\n```'
+        )
+        parsed = factory.parse_review_json(raw)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["verdict"], "APPROVE")
+        self.assertEqual(parsed["summary"], "Looks solid")
+
+    def test_run_basalt_pr_review_sends_explicit_model(self) -> None:
+        captured: dict = {}
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": '{"verdict": "APPROVE", "summary": "ok", "findings": []}'
+                                }
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+
+        def _fake_urlopen(req, timeout=None):
+            captured["url"] = req.full_url
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeResp()
+
+        with (
+            mock.patch.dict(
+                factory.os.environ,
+                {
+                    "BASALT_OPENAI_BASE_URL": "http://basalt.example:8080/v1",
+                    "BASALT_API_KEY": "test-key",
+                },
+            ),
+            mock.patch.object(factory.urllib.request, "urlopen", side_effect=_fake_urlopen),
+        ):
+            rc, content = factory.run_basalt_pr_review("review this diff", "deepseek-review")
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["url"], "http://basalt.example:8080/v1/chat/completions")
+        self.assertEqual(captured["body"]["model"], "deepseek-review")
+        self.assertIn("APPROVE", content)
+
+    def test_basalt_review_defers_while_qwen4_queue_has_work(self) -> None:
+        pr = {
+            "number": 55,
+            "title": "feat: thing (#55)",
+            "url": "https://github.com/nagonzalez/p4hub/pull/55",
+            "body": "Closes #55",
+            "headRefName": "factory/issue-55",
+            "headRefOid": "1" * 40,
+            "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+            "mergeStateStatus": "CLEAN",
+            "mergeable": "MERGEABLE",
+        }
+        with (
+            mock.patch.object(factory, "REVIEW_ENABLED", True),
+            mock.patch.object(factory, "BASALT_REVIEW_ENABLED", True),
+            mock.patch.object(factory, "fetch_open_factory_prs", return_value=[pr]),
+            mock.patch.object(factory, "select_cloud_model", return_value=(None, "quota low")),
+            mock.patch.object(factory, "check_basalt_available", return_value=(True, "ok")),
+            mock.patch.object(
+                factory,
+                "has_pending_qwen4_work",
+                return_value=(True, "2 unblocked ready issue(s) queued for qwen4"),
+            ),
+            mock.patch.object(factory, "review_single_pr") as mock_review,
+            mock.patch.object(factory, "log"),
+        ):
+            ok = factory.review_open_prs()
+        self.assertTrue(ok)
+        mock_review.assert_not_called()
+
+    def test_basalt_review_runs_when_qwen4_empty_and_defers_fixes(self) -> None:
+        pr = {
+            "number": 56,
+            "title": "feat: another (#56)",
+            "url": "https://github.com/nagonzalez/p4hub/pull/56",
+            "body": "Closes #56",
+            "headRefName": "factory/issue-56",
+            "headRefOid": "2" * 40,
+            "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+            "mergeStateStatus": "CLEAN",
+            "mergeable": "MERGEABLE",
+        }
+        verdict_json = json.dumps(
+            {
+                "verdict": "REQUEST_CHANGES",
+                "summary": "Fix nil check",
+                "findings": [{"severity": "high", "file": "a.rs", "comment": "check"}],
+            }
+        )
+        with (
+            mock.patch.object(factory, "REVIEW_ENABLED", True),
+            mock.patch.object(factory, "BASALT_REVIEW_ENABLED", True),
+            mock.patch.object(factory, "fetch_open_factory_prs", return_value=[pr]),
+            mock.patch.object(factory, "select_cloud_model", return_value=(None, "quota low")),
+            mock.patch.object(factory, "check_basalt_available", return_value=(True, "ok")),
+            mock.patch.object(
+                factory,
+                "has_pending_qwen4_work",
+                return_value=(False, "qwen4 queue is completely empty"),
+            ),
+            mock.patch.object(
+                factory,
+                "fetch_linked_issue",
+                return_value={"number": 56, "title": "t", "body": "b"},
+            ),
+            mock.patch.object(factory, "fetch_pr_diff", return_value="diff --git a/a.rs b/a.rs"),
+            mock.patch.object(factory, "run_basalt_pr_review", return_value=(0, verdict_json)) as mock_basalt_rev,
+            mock.patch.object(factory, "apply_review_fixes") as mock_fix,
+            mock.patch.object(factory, "run"),
+            mock.patch.object(factory, "log"),
+        ):
+            ok = factory.review_open_prs()
+        self.assertTrue(ok)
+        mock_basalt_rev.assert_called_once()
+        # Must NOT spawn qwen4 mid-deepseek-review batch; saves pending_fix_verdict instead.
+        mock_fix.assert_not_called()
+        saved = factory.load_pr_review_state().get("56") or {}
+        self.assertIn("pending_fix_verdict", saved)
+        self.assertEqual(saved["pending_fix_verdict"]["verdict"], "REQUEST_CHANGES")
+
+
 if __name__ == "__main__":
     unittest.main()

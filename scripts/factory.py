@@ -114,6 +114,17 @@ ALLOWED_AUTHORS = {
 }
 WORKER_IMAGE = os.environ.get("FACTORY_WORKER_IMAGE", "p4hub-worker")
 BASALT_MODEL = os.environ.get("BASALT_MODEL", "qwen4")
+# Local Basalt PR review fallback (used when both Gemini & Claude cloud pools
+# are depleted). Single-model GPU batching drains all qwen4 work before
+# switching Basalt to BASALT_REVIEW_MODEL, then drains all pending PR reviews
+# before switching back to qwen4.
+BASALT_REVIEW_MODEL = os.environ.get("BASALT_REVIEW_MODEL", "deepseek-review")
+BASALT_REVIEW_ENABLED = os.environ.get(
+    "FACTORY_BASALT_REVIEW_ENABLED", "true"
+).strip().lower() not in ("false", "0")
+BASALT_REVIEW_TIMEOUT_SECONDS = int(
+    os.environ.get("FACTORY_BASALT_REVIEW_TIMEOUT_SECONDS", "600")
+)
 MAX_CONCURRENCY = int(os.environ.get("BASALT_MAX_CONCURRENCY", "2"))
 # Shared hard cap on concurrent local Basalt workers. Gates both issue
 # dispatch (process_issue in basalt mode) and review-fix workers
@@ -2072,6 +2083,12 @@ def recover_failed_prs() -> bool:
     if not PR_RECOVERY_ENABLED:
         log("PR recovery: disabled (FACTORY_PR_RECOVERY=false); skipping.")
         return True
+    if basalt_review_active():
+        log(
+            f"PR recovery: deferring {BASALT_MODEL} CI fixes while "
+            f"{BASALT_REVIEW_MODEL} batch is active on Basalt."
+        )
+        return True
 
     try:
         prs = fetch_open_factory_prs()
@@ -2411,6 +2428,12 @@ def recover_dirty_prs() -> bool:
     """
     if not CONFLICT_RECOVERY_ENABLED:
         log("Conflict recovery: disabled (FACTORY_CONFLICT_RECOVERY=false); skipping.")
+        return True
+    if basalt_review_active():
+        log(
+            f"Conflict recovery: deferring {BASALT_MODEL} conflict fixes while "
+            f"{BASALT_REVIEW_MODEL} batch is active on Basalt."
+        )
         return True
 
     try:
@@ -2840,7 +2863,9 @@ REVIEW_JSON_SCHEMA = json.dumps(
 
 def parse_review_json(text: str) -> dict | None:
     """Robustly extract the reviewer's JSON verdict from agy JSON envelopes or raw/fenced JSON."""
-    stripped = text.strip()
+    # Strip DeepSeek/reasoning <think>...</think> blocks so braces inside
+    # internal reasoning never interfere with JSON extraction.
+    stripped = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
     # Unwrap `agy --output-format json` envelope if present
     try:
         envelope = json.loads(stripped)
@@ -2941,6 +2966,119 @@ def run_cloud_pr_review(
             return res.returncode, combined, True
         return res.returncode, combined, False
     return 0, (res.stdout or "").strip(), False
+
+
+def run_basalt_pr_review(
+    prompt: str, model: str = BASALT_REVIEW_MODEL
+) -> tuple[int, str]:
+    """Run an isolated, strictly read-only PR review against Basalt's
+    OpenAI-compatible `/chat/completions` endpoint, explicitly passing
+    `"model": model` (default `"deepseek-review"`)."""
+    base_url = os.environ.get("BASALT_OPENAI_BASE_URL", "http://localhost:8080/v1").rstrip("/")
+    api_key = os.environ.get("BASALT_API_KEY", "").strip()
+    url = f"{base_url}/chat/completions"
+    payload = {
+        "model": model,
+        "temperature": 0.1,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are an isolated, strictly read-only code reviewer. "
+                    "Do NOT assume access to tools or files beyond what is provided. "
+                    "Return ONLY a single valid JSON object matching the verdict schema "
+                    '({"verdict": "APPROVE" | "REQUEST_CHANGES", "summary": "...", "findings": [...]}).'
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ],
+    }
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=BASALT_REVIEW_TIMEOUT_SECONDS) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace")[:500]
+        except Exception:
+            pass
+        return 1, f"Basalt HTTP {exc.code}: {body or exc.reason}"
+    except Exception as exc:
+        return 1, f"Basalt review request failed ({type(exc).__name__}): {exc}"
+
+    try:
+        data = json.loads(raw)
+        choices = data.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            return 1, f"Basalt returned no choices: {raw[:300]}"
+        msg = choices[0].get("message") or {}
+        content = str(msg.get("content") or "").strip()
+        if not content:
+            return 1, f"Basalt returned empty message content: {raw[:300]}"
+        return 0, content
+    except ValueError as exc:
+        return 1, f"Basalt returned non-JSON response ({exc}): {raw[:300]}"
+
+
+def basalt_review_active() -> bool:
+    """True when another overlapping tick is currently running a local Basalt
+    `deepseek-review` batch (holding a pr-<N>.lock tagged `basalt-review`)."""
+    return any(meta.strip() == "basalt-review" for meta in live_pr_locks().values())
+
+
+def has_pending_qwen4_work(prs: list[dict], review_state: dict) -> tuple[bool, str]:
+    """Return (True, reason) when any local `qwen4` work is currently running
+    or queued so Basalt stays on `qwen4` and finishes draining the coding queue
+    before switching the GPU to `deepseek-review`."""
+    active_issues = count_active_issue_locks()
+    if active_issues.get("basalt", 0) > 0:
+        return True, f"{active_issues['basalt']} active local qwen4 worker(s) running"
+
+    live_pr = live_pr_locks()
+    active_pr_fixes = sum(
+        1 for meta in live_pr.values() if meta.strip() in ("recovery", "conflict")
+    )
+    if active_pr_fixes > 0:
+        return True, f"{active_pr_fixes} active PR recovery/conflict worker(s) running"
+
+    # Any open PR with a deferred REQUEST_CHANGES fix waiting for qwen4?
+    for pr in prs:
+        num = pr["number"]
+        head = pr.get("headRefOid") or ""
+        entry = review_state.get(str(num)) or {}
+        if head and head == entry.get("last_reviewed_sha") and entry.get("pending_fix_verdict"):
+            return True, f"PR #{num} has a deferred review fix waiting for qwen4"
+
+    # Any open PR needing DIRTY conflict resolution or failed-CI recovery?
+    for pr in prs:
+        if pr_is_dirty(pr):
+            return True, f"PR #{pr['number']} is DIRTY and needs qwen4 conflict resolution"
+        if failed_run_ids(pr):
+            return True, f"PR #{pr['number']} has failed CI waiting for qwen4 recovery"
+
+    # Any unblocked ready issue waiting for qwen4?
+    try:
+        ready_issues = fetch_ready_issues()
+        if ready_issues:
+            if DAG_ENABLED:
+                dispatchable, _blocked, _cycles, _meta = resolve_dependency_dag(ready_issues)
+                if dispatchable:
+                    return True, f"{len(dispatchable)} unblocked ready issue(s) queued for qwen4"
+            else:
+                return True, f"{len(ready_issues)} ready issue(s) queued for qwen4"
+    except Exception:
+        pass
+
+    return False, "qwen4 queue is completely empty"
 
 
 def run_pi_worker(prompt: str, worktree: Path, container_name: str) -> tuple[int, str]:
@@ -3243,9 +3381,11 @@ def apply_cloud_review_escalation(
 
 def reviewer_description(model: str) -> str:
     """Human-readable reviewer label for PR comments, naming the fallback
-    model & pool when the Gemini reviewer was replaced by Claude."""
+    model & pool when the Gemini reviewer was replaced by Claude or Basalt."""
+    if model == BASALT_REVIEW_MODEL:
+        return f"Basalt local reviewer (`{model}`)"
     if model == REVIEW_MODEL:
-        return f"Gemini Neon (XHigh) (`{model}`)"
+        return f"Gemini Neon (`{model}`)"
     pool_label = QUOTA_POOLS[cloud_pool_for_model(model)]["label"]
     return f"cloud fallback reviewer (`{model}`, {pool_label} pool)"
 
@@ -3553,29 +3693,30 @@ def _open_lessons_pr(pr: dict, num: int, updated_markdown: str, summary: str) ->
             run(["git", "worktree", "remove", "--force", str(worktree)], cwd=REPO_ROOT, check=False)
 
 
-def review_single_pr(pr: dict, review_model: str) -> bool:
+def review_single_pr(
+    pr: dict, review_model: str, *, use_basalt: bool = False
+) -> bool:
     """Review one open factory PR, guarded by its per-PR lock (pr-<N>.lock,
-    tagged "review" for cross-tick FACTORY_REVIEW_CONCURRENCY counting) so
-    the same PR is never reviewed/fixed concurrently by two factory ticks;
-    distinct PRs review fully concurrently (bounded by
-    FACTORY_REVIEW_CONCURRENCY across overlapping ticks)."""
+    tagged "review" for cloud reviews or "basalt-review" for local Basalt
+    reviews so overlapping ticks never start qwen4 workers mid-batch)."""
     num = pr["number"]
-    with stage_lock(f"pr-{num}.lock", metadata="review") as acquired:
+    lock_tag = "basalt-review" if use_basalt else "review"
+    with stage_lock(f"pr-{num}.lock", metadata=lock_tag) as acquired:
         if not acquired:
             log(
                 f"[PR #{num}] Review/fix loop already running in another "
                 "factory tick (PR lock held); skipping this tick."
             )
             return True
-        return _review_single_pr_locked(pr, review_model)
+        return _review_single_pr_locked(pr, review_model, use_basalt=use_basalt)
 
 
-def _review_single_pr_locked(pr: dict, review_model: str) -> bool:
-    """Review one open factory PR with the isolated cloud reviewer (Gemini
-    preferred, Claude fallback per select_cloud_model("review")) and act on
-    the verdict. Every state mutation is a locked cross-process
-    read-modify-write (update_pr_review_state), so overlapping ticks working
-    on distinct PRs never clobber each other's entries."""
+def _review_single_pr_locked(
+    pr: dict, review_model: str, *, use_basalt: bool = False
+) -> bool:
+    """Review one open factory PR with the isolated reviewer (cloud Gemini /
+    Claude preferred, or local Basalt `deepseek-review` when cloud quota is
+    depleted) and act on the verdict."""
     num = pr["number"]
     head = pr.get("headRefOid") or "unknown"
     url = pr.get("url", "")
@@ -3601,7 +3742,12 @@ def _review_single_pr_locked(pr: dict, review_model: str) -> bool:
         return True
 
     prompt = build_review_prompt(pr, issue, fetch_pr_diff(num))
-    rc, output, quota_hit = run_cloud_pr_review(prompt, review_model)
+    if use_basalt:
+        with BASALT_WORKER_SEMAPHORE:
+            rc, output = run_basalt_pr_review(prompt, review_model)
+        quota_hit = False
+    else:
+        rc, output, quota_hit = run_cloud_pr_review(prompt, review_model)
     if quota_hit:
         log(
             f"[PR #{num}] {QUOTA_POOLS[cloud_pool_for_model(review_model)]['label']} "
@@ -3763,6 +3909,24 @@ def _review_single_pr_locked(pr: dict, review_model: str) -> bool:
         log(f"[PR #{num}] Stopped after {rounds} review round(s).")
         return False
 
+    if use_basalt:
+        # Single-model GPU batching: do NOT immediately spawn a qwen4 fix
+        # worker while Basalt has deepseek-review loaded. Persist the verdict
+        # so the entire deepseek-review batch completes first, then qwen4
+        # drains all accumulated REQUEST_CHANGES fixes together on the next
+        # qwen4 phase.
+        update_pr_review_state(
+            lambda s, k=key, v=verdict: s.setdefault(k, {}).update(
+                {"pending_fix_verdict": v}
+            )
+        )
+        log(
+            f"[PR #{num}] REQUEST_CHANGES (round {rounds}/{MAX_REVIEW_ROUNDS}) from "
+            f"{review_model}; deferring {BASALT_MODEL} fix until the {review_model} "
+            "review batch finishes."
+        )
+        return True
+
     log(f"[PR #{num}] REQUEST_CHANGES (round {rounds}/{MAX_REVIEW_ROUNDS}); dispatching fix worker.")
     fix_status = apply_review_fixes(pr, issue, verdict, rounds)
     if fix_status == "applied":
@@ -3872,9 +4036,15 @@ def review_open_prs() -> bool:
         candidates.append(pr)
 
     all_ok = True
-    for pr, _entry in deferred:
-        if not retry_deferred_review_fix(pr):
-            all_ok = False
+    if deferred and basalt_review_active():
+        log(
+            f"PR review: skipping {len(deferred)} deferred {BASALT_MODEL} fix(es) "
+            f"while {BASALT_REVIEW_MODEL} batch is active on Basalt."
+        )
+    else:
+        for pr, _entry in deferred:
+            if not retry_deferred_review_fix(pr):
+                all_ok = False
 
     if not candidates:
         if deferred:
@@ -3925,26 +4095,54 @@ def review_open_prs() -> bool:
         candidates = candidates[:review_slots]
 
     review_model, review_msg = select_cloud_model("review")
+    use_basalt_review = False
     if review_model is None:
-        log(
-            f"PR review: pausing for {len(candidates)} PR(s) — {review_msg}. "
-            "PRs stay open without auto-merge until a cloud quota pool replenishes."
-        )
-        return all_ok
-    log(f"PR review: reviewer selection — {review_msg}")
+        if BASALT_REVIEW_ENABLED:
+            basalt_ok, basalt_msg = check_basalt_available()
+            if not basalt_ok:
+                log(
+                    f"PR review: pausing for {len(candidates)} PR(s) — {review_msg}; "
+                    f"local Basalt fallback unavailable ({basalt_msg})."
+                )
+                return all_ok
+            qwen_busy, qwen_reason = has_pending_qwen4_work(prs, load_pr_review_state())
+            if qwen_busy:
+                log(
+                    f"PR review: cloud quota low ({review_msg}); draining {BASALT_MODEL} "
+                    f"queue before switching Basalt to {BASALT_REVIEW_MODEL} "
+                    f"({qwen_reason}). Deferring {len(candidates)} PR review(s)."
+                )
+                return all_ok
+            review_model = BASALT_REVIEW_MODEL
+            use_basalt_review = True
+            log(
+                f"PR review: cloud quota low ({review_msg}) and {BASALT_MODEL} queue "
+                f"drained — switching Basalt to {BASALT_REVIEW_MODEL} for "
+                f"{len(candidates)} PR(s)."
+            )
+        else:
+            log(
+                f"PR review: pausing for {len(candidates)} PR(s) — {review_msg}. "
+                "PRs stay open without auto-merge until a cloud quota pool replenishes."
+            )
+            return all_ok
+    else:
+        log(f"PR review: reviewer selection — {review_msg}")
 
-    # Review eligible PRs concurrently (capped by FACTORY_REVIEW_CONCURRENCY,
-    # including reviews already in flight in other overlapping ticks) so
-    # multiple ~3-minute Neon reviews overlap instead of serializing; every
-    # state mutation inside the review threads is an atomic cross-process
-    # read-modify-write (update_pr_review_state).
-    if REVIEW_CONCURRENCY > 1 and len(candidates) > 1:
+    # Review eligible PRs concurrently (capped by FACTORY_REVIEW_CONCURRENCY
+    # for cloud reviews, or BASALT_MAX_CONCURRENCY for local Basalt reviews).
+    max_review_workers = (
+        min(MAX_CONCURRENCY, len(candidates))
+        if use_basalt_review
+        else min(REVIEW_CONCURRENCY, len(candidates))
+    )
+    if max_review_workers > 1:
         results: list[bool] = []
         with concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(REVIEW_CONCURRENCY, len(candidates))
+            max_workers=max_review_workers
         ) as pool:
             futures = [
-                pool.submit(review_single_pr, pr, review_model)
+                pool.submit(review_single_pr, pr, review_model, use_basalt=use_basalt_review)
                 for pr in candidates
             ]
             for pr, future in zip(candidates, futures):
@@ -3961,7 +4159,7 @@ def review_open_prs() -> bool:
         all_ok = all_ok and all(results)
     else:
         for pr in candidates:
-            if not review_single_pr(pr, review_model):
+            if not review_single_pr(pr, review_model, use_basalt=use_basalt_review):
                 all_ok = False
     return all_ok
 
@@ -4128,12 +4326,22 @@ def dispatch_ready_issues(args: argparse.Namespace) -> bool:
     # switch to burst-only mode (cloud: Gemini preferred, Claude fallback)
     # while quota holds; normal Basalt-first routing resumes automatically on
     # a later tick once Basalt answers HTTP 200 again.
-    basalt_ok, basalt_msg = check_basalt_available()
-    if basalt_ok:
-        local_capacity = MAX_CONCURRENCY
-    else:
-        log(f"Basalt unavailable ({basalt_msg}); entering burst-only mode.")
+    # Also respect single-model GPU batching: while a local `deepseek-review`
+    # batch is actively running on Basalt, do not start `qwen4` workers that
+    # would thrash the loaded model.
+    if basalt_review_active():
+        log(
+            f"Basalt currently running a {BASALT_REVIEW_MODEL} review batch; "
+            f"pausing local {BASALT_MODEL} dispatch until the review batch completes."
+        )
         local_capacity = 0
+    else:
+        basalt_ok, basalt_msg = check_basalt_available()
+        if basalt_ok:
+            local_capacity = MAX_CONCURRENCY
+        else:
+            log(f"Basalt unavailable ({basalt_msg}); entering burst-only mode.")
+            local_capacity = 0
 
     # Live slot counting: count issue-<N>.lock flocks held by other factory
     # processes per tier so overlapping 60s ticks stay within
