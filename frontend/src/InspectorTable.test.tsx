@@ -237,6 +237,22 @@ describe('InspectorTable', () => {
     expect(screen.queryByRole('table')).not.toBeInTheDocument();
   });
 
+  it('renders a clean error banner without a dangling `from` when no endpoint is given', () => {
+    render(
+      <InspectorTable
+        rows={FIXTURE_ROWS}
+        columns={COUNTER_COLUMNS}
+        title="Server Counters"
+        error="HTTP 500"
+        resourceLabel="server counters"
+      />,
+    );
+
+    const banner = screen.getByRole('alert');
+    expect(banner).toHaveTextContent('Unable to load server counters: HTTP 500');
+    expect(banner.textContent).not.toMatch(/from\s*:|from\s*$/);
+  });
+
   it('exports the currently filtered rows as JSON and CSV', async () => {
     const user = userEvent.setup();
     const createObjectURL = vi.fn((_blob: Blob) => 'blob:mock-url');

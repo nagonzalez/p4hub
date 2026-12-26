@@ -51,6 +51,11 @@ function RoleBadges({ group }: { group: P4Group }) {
  * Declarative `p4 -ztag groups` columns rendered through the shared
  * `InspectorTable` (search, sorting, commit-server attribution, and export
  * come for free).
+ *
+ * Search intentionally mirrors the pre-InspectorTable `groupMatchesQuery`
+ * semantics: only the group name and user columns are searchable. Numeric
+ * limits/timeouts and role badges are marked `searchable: false` so searching
+ * e.g. `100` or `owner` never matches rows the old matcher ignored.
  */
 const GROUP_COLUMNS: InspectorColumn<P4Group>[] = [
   {
@@ -67,6 +72,7 @@ const GROUP_COLUMNS: InspectorColumn<P4Group>[] = [
   {
     key: 'roles',
     label: 'Roles',
+    searchable: false,
     value: (group) => activeRoles(group).join(', ') || null,
     render: (group) => <RoleBadges group={group} />,
   },
@@ -74,6 +80,7 @@ const GROUP_COLUMNS: InspectorColumn<P4Group>[] = [
     key: 'maxResults',
     label: 'Max Results',
     sortable: true,
+    searchable: false,
     mono: true,
     render: (group) => <NumericCell value={group.maxResults} />,
   },
@@ -81,6 +88,7 @@ const GROUP_COLUMNS: InspectorColumn<P4Group>[] = [
     key: 'maxScanRows',
     label: 'Max Scan Rows',
     sortable: true,
+    searchable: false,
     mono: true,
     render: (group) => <NumericCell value={group.maxScanRows} />,
   },
@@ -88,6 +96,7 @@ const GROUP_COLUMNS: InspectorColumn<P4Group>[] = [
     key: 'maxLockTime',
     label: 'Max Lock Time',
     sortable: true,
+    searchable: false,
     mono: true,
     render: (group) => <NumericCell value={group.maxLockTime} />,
   },
@@ -95,6 +104,7 @@ const GROUP_COLUMNS: InspectorColumn<P4Group>[] = [
     key: 'maxOpenFiles',
     label: 'Max Open Files',
     sortable: true,
+    searchable: false,
     mono: true,
     render: (group) => <NumericCell value={group.maxOpenFiles} />,
   },
@@ -102,6 +112,7 @@ const GROUP_COLUMNS: InspectorColumn<P4Group>[] = [
     key: 'timeout',
     label: 'Timeout',
     sortable: true,
+    searchable: false,
     mono: true,
     render: (group) => <NumericCell value={group.timeout} />,
   },
@@ -109,6 +120,7 @@ const GROUP_COLUMNS: InspectorColumn<P4Group>[] = [
     key: 'passwordTimeout',
     label: 'Password Timeout',
     sortable: true,
+    searchable: false,
     mono: true,
     render: (group) => <NumericCell value={group.passwordTimeout} />,
   },
@@ -116,6 +128,7 @@ const GROUP_COLUMNS: InspectorColumn<P4Group>[] = [
     key: 'maxMemory',
     label: 'Max Memory',
     sortable: true,
+    searchable: false,
     mono: true,
     render: (group) => <NumericCell value={group.maxMemory} />,
   },
@@ -293,9 +306,11 @@ export default function GroupsView() {
       columns={GROUP_COLUMNS}
       rowKey={(group) => `${group.commitServer}:${group.group}`}
       title="Perforce Groups"
-      // Attribution stays visible while a single-server pill filter narrows
-      // the rows, so the column never pops in and out mid-interaction.
-      showCommitServer={uniqueCommitServers(groups).length > 1}
+      // Attribution is computed from the unfiltered/topology server union
+      // (topology + unfiltered loads + current rows), so selecting a single
+      // server pill narrows rows without hiding the attribution column even
+      // when the topology spans multiple commit servers.
+      showCommitServer={commitServerOptions.length > 1}
       loading={loading}
       error={error}
       resourceLabel="Perforce groups"

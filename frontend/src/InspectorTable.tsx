@@ -396,8 +396,12 @@ export default function InspectorTable<T>({
           role="alert"
           className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-700 dark:text-rose-200"
         >
-          Unable to load {resourceLabel} from {endpoint && <code className="font-mono">{endpoint}</code>}
-          {endpoint ? ': ' : null}
+          Unable to load {resourceLabel}
+          {endpoint ? (
+            <> from <code className="font-mono">{endpoint}</code>: </>
+          ) : (
+            ': '
+          )}
           {error}
           {errorHint ? <span> {errorHint}</span> : null}
         </div>

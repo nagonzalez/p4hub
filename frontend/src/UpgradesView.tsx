@@ -61,6 +61,11 @@ function TimestampCell({ seconds }: { seconds: number | null }) {
  * Declarative `p4 -ztag upgrades` columns rendered through the shared
  * `InspectorTable` (search, sorting, commit-server attribution, and export
  * come for free).
+ *
+ * Search intentionally mirrors the pre-InspectorTable `upgradeMatchesQuery`
+ * semantics: only the upgrade step name and state are searchable. The
+ * `began`/`finished` epoch timestamps are marked `searchable: false` so a
+ * year or numeric fragment never matches a timestamp column unexpectedly.
  */
 const UPGRADE_COLUMNS: InspectorColumn<UpgradeStep>[] = [
   {
@@ -93,6 +98,7 @@ const UPGRADE_COLUMNS: InspectorColumn<UpgradeStep>[] = [
     key: 'began',
     label: 'Began',
     sortable: true,
+    searchable: false,
     mono: true,
     render: (step) => <TimestampCell seconds={step.began} />,
   },
@@ -100,6 +106,7 @@ const UPGRADE_COLUMNS: InspectorColumn<UpgradeStep>[] = [
     key: 'finished',
     label: 'Finished',
     sortable: true,
+    searchable: false,
     mono: true,
     render: (step) => <TimestampCell seconds={step.finished} />,
   },
@@ -251,14 +258,22 @@ export default function UpgradesView() {
       // the row key includes the row index.
       rowKey={(step, index) => `${step.commitServer}:${step.upgrade}:${index}`}
       title="Server Upgrade Steps"
-      // Attribution stays visible while a single-server pill filter narrows
-      // the rows, so the column never pops in and out mid-interaction.
-      showCommitServer={uniqueCommitServers(steps.map(upgradeIdentity)).length > 1}
+      // Attribution is computed from the unfiltered/topology server union
+      // (topology + unfiltered loads + current rows), so selecting a single
+      // server pill narrows rows without hiding the attribution column even
+      // when the topology spans multiple commit servers.
+      showCommitServer={commitServerOptions.length > 1}
       loading={loading}
       error={error}
       resourceLabel="upgrade steps"
       endpoint="/api/v1/upgrades"
-      errorHint="Servers that refuse p4 upgrades (e.g. without super privileges) are reported individually; a refusing server never hides the results of the others."
+      errorHint={
+        <>
+          Servers that refuse <code className="font-mono">p4 upgrades</code> (e.g. without super
+          privileges) are reported individually; a refusing server never hides the results of the
+          others.
+        </>
+      }
       searchPlaceholder="Search upgrade step, state…"
       searchLabel="Search upgrade steps"
       emptyTitle="No upgrade steps reported. p4 upgrades requires super access; servers that refuse it contribute nothing here."
