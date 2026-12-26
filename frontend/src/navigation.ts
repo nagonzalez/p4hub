@@ -2,6 +2,7 @@ import {
   Activity,
   BellRing,
   Boxes,
+  Fingerprint,
   FolderGit2,
   GitPullRequestArrow,
   HardDrive,
@@ -11,9 +12,9 @@ import {
   Rocket,
   ScrollText,
   Shield,
-  ShieldCheck,
   UserCog,
   Users,
+  Waypoints,
   Workflow,
   type LucideIcon,
 } from 'lucide-react';
@@ -72,7 +73,9 @@ export const WORKSPACES: readonly Workspace[] = [
     id: 'topology',
     label: 'Topology',
     description: 'Commit & edge server topology and health',
-    icon: Network,
+    // Deliberately distinct from the `topology` view icon (`Network`) so the
+    // collapsed sidebar icon rail never shows the same icon twice (issue #183).
+    icon: Waypoints,
   },
   {
     id: 'code-storage',
@@ -84,7 +87,9 @@ export const WORKSPACES: readonly Workspace[] = [
     id: 'identity-access',
     label: 'Identity & Access',
     description: 'Users, groups, clients, and protections',
-    icon: ShieldCheck,
+    // Distinct from every child view icon (incl. `Shield` on Protections) so
+    // the collapsed sidebar icon rail never confuses sections with items.
+    icon: Fingerprint,
   },
   {
     id: 'config-automation',

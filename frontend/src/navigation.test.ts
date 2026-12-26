@@ -96,6 +96,14 @@ describe('navigation registry', () => {
     }
   });
 
+  it('uses globally unique icons so workspace separators never duplicate view icons', () => {
+    // Issue #183: in the collapsed icon rail, section separators must never
+    // show the same icon as one of their clickable sub-items (or any other
+    // workspace/view), so operators can tell separators from links at a glance.
+    const all = [...WORKSPACES, ...NAV_VIEWS].map((entry) => entry.icon);
+    expect(new Set(all).size).toBe(all.length);
+  });
+
   it('validates view ids with the isViewId guard', () => {
     expect(isViewId('users')).toBe(true);
     expect(isViewId('topology')).toBe(true);

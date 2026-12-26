@@ -123,11 +123,19 @@ function SidebarNav({
         return (
           <section key={workspace.id} aria-label={workspace.label}>
             {collapsed ? (
+              // Collapsed rail: the workspace icon is a non-interactive section
+              // chip (badge), never a button, so section separators are clearly
+              // distinguishable from the clickable view buttons below (issue #183).
               <div
-                className="mb-1 flex justify-center text-slate-400 dark:text-slate-500"
-                title={workspace.label}
+                className="mb-1.5 flex justify-center"
+                title={`${workspace.label} (section separator)`}
               >
-                <WorkspaceIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                <span
+                  aria-hidden="true"
+                  className="flex h-7 w-7 items-center justify-center rounded-md border border-slate-200/80 bg-slate-100 text-slate-400 dark:border-slate-700/80 dark:bg-slate-800/70 dark:text-slate-500"
+                >
+                  <WorkspaceIcon className="h-3.5 w-3.5" />
+                </span>
               </div>
             ) : (
               <h2 className="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
