@@ -5,9 +5,9 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
     validate_commit_group_label, validate_depot_name, validate_sizes_path, Changelist,
-    ClientWorkspace, Depot, HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult,
-    Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
+    ClientWorkspace, Configurable, Depot, HealthStatus, License, MonitorProcess, P4Client, P4Error,
+    P4Group, P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole,
+    SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -1111,6 +1111,27 @@ pub fn triggers_from_record(record: &HashMap<String, String>) -> Vec<Trigger> {
         .collect()
 }
 
+/// Maps one `p4 -ztag configure show` record onto a typed [`Configurable`],
+/// mirroring the complete field set real `-ztag` output reports per record:
+/// the `Configurable` name and its current `Value`.
+///
+/// The keys are matched case-insensitively because `-ztag` key casing is not
+/// stable across p4 versions. Records with no configurable name (or only
+/// whitespace) are skipped, and a missing or empty `Value` maps to `None` so
+/// callers can render an empty cell. Attribution fields (`commit_server`,
+/// `commit_group`, `server_id`) are stamped by the caller from the commit
+/// server the record came from.
+pub fn configurable_from_record(record: &HashMap<String, String>) -> Option<Configurable> {
+    let name = ztag_field_ci(record, &["Configurable"])?;
+    Some(Configurable {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        configurable: name.to_string(),
+        value: ztag_field_ci(record, &["Value"]).map(str::to_string),
+    })
+}
+
 /// True when `err` is a per-server privileges refusal (e.g. `triggers` is
 /// super/admin-only on that commit server) rather than a transport or
 /// execution failure. `p4` reports refusals as "User <name> does not have
@@ -1835,6 +1856,108 @@ impl P4Client for CliP4Client {
         Ok(triggers)
     }
 
+    /// Read-only `p4 -ztag configure show allservers` across every selected
+    /// commit server, each configurable attributed to the `ServerID` of the
+    /// connection it came from.
+    async fn list_configurables(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Configurable>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected = Self::selected_targets(&targets, commit_servers);
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each server sequentially. Completion order is
+        // arbitrary, so results are re-assembled in selection order to keep
+        // the merged configurable list deterministic.
+        let mut probes = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            // Own the target so each spawned probe is independent.
+            let target = target.clone();
+            probes.spawn(async move {
+                // Strictly read-only: `configure show` never mutates or
+                // prompts. `configure` can require super/admin privileges on
+                // some commit servers, so a per-server failure is returned
+                // for the caller to skip gracefully instead of failing the
+                // whole request.
+                let result = client
+                    .run_ztag(target.port.as_deref(), &["configure", "show", "allservers"])
+                    .await;
+                (index, target, result)
+            });
+        }
+
+        let mut ordered: Vec<(
+            usize,
+            CommitServerTarget,
+            Result<Vec<HashMap<String, String>>, P4Error>,
+        )> = Vec::with_capacity(probes.len());
+        while let Some(probed) = probes.join_next().await {
+            ordered.push(probed.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 configure probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut configurables = Vec::new();
+        let mut succeeded = 0usize;
+        // Failures are kept per-server so the total-failure guard below can
+        // tell a graceful permission skip from a transport/execution error.
+        let mut failures: Vec<(String, P4Error)> = Vec::new();
+        for (_, target, result) in ordered {
+            match result {
+                Ok(records) => {
+                    succeeded += 1;
+                    for record in &records {
+                        if let Some(mut configurable) = configurable_from_record(record) {
+                            configurable.commit_server.clone_from(&target.id);
+                            configurable.commit_group.clone_from(&target.commit_group);
+                            configurable.server_id.clone_from(&target.id);
+                            configurables.push(configurable);
+                        }
+                    }
+                }
+                Err(err) => failures.push((target.id, err)),
+            }
+        }
+
+        // Permission-denied commit servers are skipped gracefully so the
+        // remaining servers still report their configurables (requirement:
+        // `configure` is super/admin-only on some deployments). But when
+        // *every* selected server fails and at least one failure is a
+        // transport/execution error rather than a privilege refusal, the
+        // failure must surface instead of being swallowed as an empty list
+        // (which the cache would persist and the UI would render as
+        // "No configurables found." instead of its error banner).
+        let mut transport_failures: Vec<String> = Vec::new();
+        for (server, err) in &failures {
+            if is_permission_denied(err) {
+                tracing::warn!(
+                    commit_server = %server,
+                    %err,
+                    "p4 -ztag configure show allservers was refused on this commit server (insufficient privileges); skipping it so the remaining commit servers still report their configurables"
+                );
+            } else {
+                transport_failures.push(format!("{server}: {err}"));
+                tracing::warn!(
+                    commit_server = %server,
+                    %err,
+                    "p4 -ztag configure show allservers failed on this commit server"
+                );
+            }
+        }
+
+        if succeeded == 0 && !transport_failures.is_empty() {
+            return Err(P4Error::CommandFailed(format!(
+                "p4 -ztag configure show allservers failed on every selected commit server: {}",
+                transport_failures.join("; ")
+            )));
+        }
+
+        Ok(configurables)
+    }
+
     async fn get_protect(
         &self,
         commit_servers: Option<&[String]>,
@@ -2482,13 +2605,13 @@ fn resolve_commit_group_target<'a>(
 mod tests {
     use super::{
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
-        depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
-        license_from_record, merge_licenses, monitor_from_record, node_from_info,
-        parse_protect_entry, parse_ztag, path_size_from_record, protect_table_from_record,
-        resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
-        server_role_from_services, server_role_from_type, stream_from_record, trigger_from_entry,
-        triggers_from_record, upgrade_from_record, user_from_record, CommitServerTarget,
-        HealthStatus, ServerRole,
+        configurable_from_record, depot_from_record, group_from_record, is_permission_error,
+        is_property_permission_error, license_from_record, merge_licenses, monitor_from_record,
+        node_from_info, parse_protect_entry, parse_ztag, path_size_from_record,
+        protect_table_from_record, resolve_commit_group_target, server_node_from_record,
+        server_role_from_service_token, server_role_from_services, server_role_from_type,
+        stream_from_record, trigger_from_entry, triggers_from_record, upgrade_from_record,
+        user_from_record, CommitServerTarget, HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -2923,6 +3046,54 @@ mod tests {
 
         // A record without any `TriggersN` field yields no triggers.
         assert!(triggers_from_record(&HashMap::new()).is_empty());
+    }
+
+    /// Realistic `p4 -ztag configure show allservers` reference output shaped
+    /// like verbatim server output: every configured setting is one record
+    /// with a `Configurable` name and its current `Value`.
+    const CONFIGURE_SHOW_FIXTURE: &str = "\
+... Configurable commit-cache
+... Value 1
+... Configurable commit-check
+... Value 0
+... Configurable commit-timeout
+... Value 30
+";
+
+    #[test]
+    fn parse_ztag_configure_show_fixture_maps_full_and_partial_records() {
+        let records = parse_ztag(CONFIGURE_SHOW_FIXTURE);
+        assert_eq!(records.len(), 3);
+
+        // Fully populated records mirror every reported field.
+        let first = configurable_from_record(&records[0]).expect("commit-cache record");
+        assert_eq!(first.configurable, "commit-cache");
+        assert_eq!(first.value.as_deref(), Some("1"));
+        let second = configurable_from_record(&records[1]).expect("commit-check record");
+        assert_eq!(second.configurable, "commit-check");
+        assert_eq!(second.value.as_deref(), Some("0"));
+
+        // A record whose `Value` is missing or empty maps to `None` instead
+        // of failing, so partially reported configurables still render.
+        let mut valueless = HashMap::new();
+        valueless.insert("Configurable".to_string(), "unicode".to_string());
+        let parsed = configurable_from_record(&valueless).expect("valueless record");
+        assert_eq!(parsed.configurable, "unicode");
+        assert_eq!(parsed.value, None);
+
+        let mut empty_value = HashMap::new();
+        empty_value.insert("Configurable".to_string(), "journalprefix".to_string());
+        empty_value.insert("Value".to_string(), String::new());
+        let parsed = configurable_from_record(&empty_value).expect("empty-value record");
+        assert_eq!(parsed.configurable, "journalprefix");
+        assert_eq!(parsed.value, None);
+
+        // Records without a configurable name (or with unrelated keys only)
+        // are skipped rather than producing phantom rows.
+        assert!(configurable_from_record(&HashMap::new()).is_none());
+        let mut unrelated = HashMap::new();
+        unrelated.insert("ServerID".to_string(), "commit-01".to_string());
+        assert!(configurable_from_record(&unrelated).is_none());
     }
 
     /// Exact `p4 -ztag depots` reference output from a real p4d 2026.2 server.
@@ -5806,6 +5977,130 @@ esac"#,
                 .list_triggers(Some(&[]))
                 .await
                 .expect("no matching commit server")
+                .is_empty());
+        }
+
+        /// Verifies `list_configurables` shells out to the strictly read-only
+        /// `p4 -ztag configure show allservers`, parses the configurable
+        /// records, and attributes each one to the `ServerID` of the
+        /// connection it came from.
+        #[tokio::test]
+        async fn list_configurables_runs_read_only_ztag_configure_show() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let args_file = std::env::temp_dir().join("p4hub-fake-p4-configurable-args.txt");
+            let _ = std::fs::remove_file(&args_file);
+            // Quoted so temp paths with spaces cannot break the shell command.
+            let args_path = args_file.to_string_lossy();
+            let binary = write_fake_p4(
+                "configurable-args",
+                &format!(
+                    r#"case "$*" in
+*configure*) printf '%s\n' "$*" >> '{args_path}'
+  printf '%s\n' \
+    '... Configurable commit-cache' \
+    '... Value 1' \
+    '... Configurable commit-check' \
+    '... Value 0' \
+    '... Configurable unicode' ;;
+*info*) printf '%s\n' '... serverID commit-primary' ;;
+esac"#
+                ),
+            );
+            let client = client_with(binary);
+
+            let configurables = client
+                .list_configurables(None)
+                .await
+                .expect("configurables");
+            assert_eq!(configurables.len(), 3);
+            // A single (implicit) connection is attributed to its ServerID.
+            assert_eq!(configurables[0].commit_server, "commit-primary");
+            assert_eq!(configurables[0].commit_group, "commit-primary");
+            assert_eq!(configurables[0].server_id, "commit-primary");
+            assert_eq!(configurables[0].configurable, "commit-cache");
+            assert_eq!(configurables[0].value.as_deref(), Some("1"));
+            assert_eq!(configurables[1].configurable, "commit-check");
+            assert_eq!(configurables[1].value.as_deref(), Some("0"));
+            // A record without a `Value` line still maps to a row with no
+            // value instead of being dropped.
+            assert_eq!(configurables[2].configurable, "unicode");
+            assert_eq!(configurables[2].value, None);
+
+            let args = std::fs::read_to_string(&args_file).expect("read captured args");
+            // Exactly one read-only `configure show allservers` invocation.
+            assert_eq!(args.trim(), "-ztag configure show allservers");
+
+            let _ = std::fs::remove_file(&args_file);
+        }
+
+        /// `p4` stub modelling a two-commit-server deployment where every
+        /// connection reports its own `ServerID` and configurables, except
+        /// commit-b which rejects the privileged `configure` command.
+        fn write_multi_commit_configurables_p4(name: &str) -> String {
+            write_fake_p4(
+                name,
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*configure*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... Configurable commit-cache' '... Value 1' \
+    '... Configurable commit-check' '... Value 0' ;;
+  *) echo 'User admin does not have permission for that command.' >&2
+      exit 1 ;;
+  esac
+  ;;
+esac"#,
+            )
+        }
+
+        /// Configurables fan out across every configured commit server; a
+        /// commit server that rejects the (super/admin-only) `configure`
+        /// command is skipped gracefully instead of failing the whole
+        /// request, and `commitServer` filters narrow the fan-out.
+        #[tokio::test]
+        async fn list_configurables_fans_out_and_skips_permission_denied_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_configurables_p4(
+                "multi-commit-configurables",
+            ));
+
+            // commit-b rejects `configure show`; commit-a still reports.
+            let configurables = client
+                .list_configurables(None)
+                .await
+                .expect("configurables");
+            let attributed: Vec<(&str, &str)> = configurables
+                .iter()
+                .map(|configurable| {
+                    (
+                        configurable.configurable.as_str(),
+                        configurable.commit_server.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                attributed,
+                vec![("commit-cache", "commit-a"), ("commit-check", "commit-a")]
+            );
+
+            // The commitServer filter still applies on top of the fan-out.
+            assert!(client
+                .list_configurables(Some(&filters("commit-a")))
+                .await
+                .expect("filtered configurables")
+                .iter()
+                .all(|configurable| configurable.commit_server == "commit-a"));
+            // Filtering to the failing server yields an empty list, not an error.
+            assert!(client
+                .list_configurables(Some(&filters("commit-b")))
+                .await
+                .expect("permission-denied server")
                 .is_empty());
         }
 

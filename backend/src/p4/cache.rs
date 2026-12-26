@@ -34,9 +34,9 @@ use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 use super::{
-    Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep,
+    Changelist, ClientWorkspace, Configurable, Depot, License, MonitorProcess, P4Client, P4Error,
+    P4Group, P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot,
+    Trigger, UpgradeStep,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -76,6 +76,7 @@ pub struct CacheTtls {
     pub clients: Duration,
     pub groups: Duration,
     pub upgrades: Duration,
+    pub configure: Duration,
 }
 
 impl Default for CacheTtls {
@@ -95,6 +96,9 @@ impl Default for CacheTtls {
             // Server upgrade steps change only around server upgrades, so
             // they are slow-moving data like users/clients/groups.
             upgrades: Duration::from_secs(300),
+            // Server configurables (`p4 configure show`) change only when an
+            // admin runs `p4 configure set`, so they are slow-moving data too.
+            configure: Duration::from_secs(300),
         }
     }
 }
@@ -113,6 +117,7 @@ impl CacheTtls {
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
             groups: env_duration("P4HUB_CACHE_TTL_GROUPS_SECS", 300),
             upgrades: env_duration("P4HUB_CACHE_TTL_UPGRADES_SECS", 300),
+            configure: env_duration("P4HUB_CACHE_TTL_CONFIGURE_SECS", 300),
         }
     }
 }
@@ -1199,6 +1204,30 @@ impl CachedP4Client {
         .await
     }
 
+    /// Cached `p4 -ztag configure show allservers` fan-out across every
+    /// configured commit server. Configurables change only when an admin runs
+    /// `p4 configure set`, so this is slow-moving data keyed by the optional
+    /// commit server filter.
+    pub async fn list_configurables_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<Configurable>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached(
+            "configurables",
+            &params,
+            self.ttls.configure,
+            refresh,
+            move || {
+                let servers = servers.clone();
+                async move { self.inner.list_configurables(servers.as_deref()).await }
+            },
+        )
+        .await
+    }
+
     pub async fn list_users_cached(
         &self,
         commit_servers: Option<&[String]>,
@@ -1332,6 +1361,15 @@ impl P4Client for CachedP4Client {
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<Trigger>, P4Error> {
         self.list_triggers_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_configurables(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Configurable>, P4Error> {
+        self.list_configurables_cached(commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1492,6 +1530,15 @@ mod tests {
             &self,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<Trigger>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_configurables(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<Configurable>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
@@ -2633,5 +2680,6 @@ mod tests {
         assert_eq!(ttls.users, Duration::from_secs(300));
         assert_eq!(ttls.clients, Duration::from_secs(300));
         assert_eq!(ttls.groups, Duration::from_secs(300));
+        assert_eq!(ttls.configure, Duration::from_secs(300));
     }
 }

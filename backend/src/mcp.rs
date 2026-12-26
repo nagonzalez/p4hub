@@ -200,6 +200,18 @@ pub async fn handle_mcp(
                         }
                     },
                     {
+                        "name": "p4_list_configurables",
+                        "description": "List the read-only Perforce server configurables (via `p4 -ztag configure show allservers`, never mutating) across every configured commit server, each configurable attributed to the commit server that reported it, with its name and current value. Commit servers that deny the privileged `configure` command are skipped individually instead of failing the whole request.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    {
                         "name": "p4_get_protect",
                         "description": "Return the read-only Perforce protections table (p4 -ztag protect -o) across every configured commit server, with commit server attribution and parsed protection entries.",
                         "inputSchema": {
@@ -523,6 +535,30 @@ pub async fn handle_mcp(
                     match state.p4.list_triggers(commit_servers.as_deref()).await {
                         Ok(triggers) => {
                             let text = serde_json::to_string_pretty(&triggers).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
+                "p4_list_configurables" => {
+                    let commit_servers =
+                        match commit_server_argument(req.params.get("arguments")) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state.p4.list_configurables(commit_servers.as_deref()).await {
+                        Ok(configurables) => {
+                            let text =
+                                serde_json::to_string_pretty(&configurables).unwrap_or_default();
                             Json(JsonRpcResponse::ok(
                                 id,
                                 json!({

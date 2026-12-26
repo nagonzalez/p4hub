@@ -197,6 +197,19 @@ export interface Trigger {
   raw: string;
 }
 
+export interface Configurable {
+  /** Identifier of the commit server this configurable lives on (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this configurable's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server this configurable lives on. */
+  serverId: string;
+  /** Configurable name (e.g. `commit-cache`, `unicode`). */
+  configurable: string;
+  /** Current value of the configurable; `null` when the server reports no value. */
+  value: string | null;
+}
+
 export interface ProtectEntry {
   /** Zero-based entry index from the `p4 -ztag` key (e.g. `Protections0` -> `0`). */
   index: number;

@@ -314,6 +314,32 @@ pub struct Trigger {
     pub raw: String,
 }
 
+/// One read-only Perforce configurable from `p4 -ztag configure show`,
+/// attributed to the commit server that reported it.
+///
+/// `p4 configure show` is strictly read-only (never mutating or interactive)
+/// but requires `super`/`admin` privileges on some deployments; commit
+/// servers that refuse it are skipped individually and never break the rest
+/// of the fan-out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Configurable {
+    /// Identifier of the commit server this configurable was read from
+    /// (`ServerID`).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this configurable's commit
+    /// server belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server this configurable was read from.
+    pub server_id: String,
+    /// Configurable name (the `Configurable` `-ztag` field), e.g.
+    /// `commit-cache` or `unicode`.
+    pub configurable: String,
+    /// Current value of the configurable (the `Value` `-ztag` field);
+    /// `None` when the server reports no value for it.
+    pub value: Option<String>,
+}
+
 /// One parsed line from the `Protections` table of `p4 -ztag protect -o`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -997,6 +1023,20 @@ pub trait P4Client: Send + Sync {
         &self,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<Trigger>, P4Error>;
+    /// Lists read-only server configurables (`p4 -ztag configure show
+    /// allservers`) across every configured commit server, each attributed
+    /// to the commit server that reported it.
+    ///
+    /// Strictly read-only: implementations must never invoke mutating or
+    /// interactive `p4` flags. `configure` requires `super`/`admin`
+    /// privileges on some deployments, so commit servers that refuse it are
+    /// logged and skipped individually instead of failing the whole request.
+    /// `commit_servers` optionally limits the fan-out to the given commit
+    /// server identifiers; `None` queries every configured server.
+    async fn list_configurables(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Configurable>, P4Error>;
     /// Reads the protections table (`p4 -ztag protect -o`, strictly read-only)
     /// across every configured commit server, optionally filtered to a set of
     /// commit servers.
