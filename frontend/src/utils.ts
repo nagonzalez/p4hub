@@ -1,6 +1,7 @@
 import type {
   Changelist,
   ClientWorkspace,
+  MonitorProcess,
   P4Group,
   P4Property,
   P4User,
@@ -55,6 +56,21 @@ export function changeMatchesQuery(change: Changelist, query: string): boolean {
     change.client.toLowerCase().includes(needle) ||
     (change.path?.toLowerCase().includes(needle) ?? false) ||
     change.description.toLowerCase().includes(needle)
+  );
+}
+
+/** Case-insensitive monitor search across PID, status, user, elapsed time, program, and args. */
+export function monitorMatchesQuery(monitor: MonitorProcess, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    String(monitor.id).includes(needle) ||
+    monitor.status.toLowerCase().includes(needle) ||
+    monitor.user.toLowerCase().includes(needle) ||
+    (monitor.time?.toLowerCase().includes(needle) ?? false) ||
+    monitor.prog.toLowerCase().includes(needle) ||
+    (monitor.args?.toLowerCase().includes(needle) ?? false)
   );
 }
 
