@@ -286,6 +286,68 @@ pub struct P4User {
     pub auth_method: Option<String>,
 }
 
+/// A Perforce client workspace as reported by `p4 -ztag clients`, tagged with
+/// the commit server that reported it.
+///
+/// Mirrors the complete field set real `p4 -ztag clients` output can report.
+/// `Option` fields are those real servers omit for some clients: CI/service
+/// workspaces commonly have no `Stream`, `Description`, or `Root`, and
+/// `Type`, `StreamAtChange`, `Backup`, and the client-bound `ServerID` only
+/// appear under some conditions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientWorkspace {
+    /// Commit server that reported this workspace (`ServerID` / commit root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this workspace's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this workspace.
+    pub server_id: String,
+    /// Client workspace name reported by `p4 -ztag clients` (`client`).
+    pub client: String,
+    /// Owner reported by `p4 -ztag clients` (`Owner`).
+    pub owner: String,
+    /// Client host reported by `p4 -ztag clients` (`Host`); optional.
+    pub host: Option<String>,
+    /// Client root path reported by `p4 -ztag clients` (`Root`); optional.
+    pub root: Option<String>,
+    /// Stream spec-feeding path for stream clients (`Stream`); `null` for
+    /// non-stream (View-based) clients.
+    pub stream: Option<String>,
+    /// Workspace description, mapped from the multiline `Description` field
+    /// and made multiline-safe by [`parse_ztag`](crate::p4::cli::parse_ztag).
+    pub description: String,
+    /// Space-separated client options reported by `p4 -ztag clients`
+    /// (`Options`: `noallwrite`, `noclobber`, `nocompress`, `unlocked`,
+    /// `nomodtime`, `normdir`, ...).
+    pub options: Option<String>,
+    /// Submit options reported by `p4 -ztag clients` (`SubmitOptions`:
+    /// `submitunchanged`, `submitready`, `submit+flush`, ...).
+    pub submit_options: Option<String>,
+    /// Line-ending policy reported by `p4 -ztag clients` (`LineEnd`: `local`,
+    /// `unicode`, `same`).
+    pub line_end: Option<String>,
+    /// Client type reported by `p4 -ztag clients` (`Type`: `writeable`,
+    /// `readonly`, `partitioned`, or `graph`); optional, omitted by real
+    /// servers for many clients.
+    pub client_type: Option<String>,
+    /// Change the stream client is synced at (`StreamAtChange`); optional,
+    /// only reported under some conditions.
+    pub stream_at_change: Option<i64>,
+    /// Backup flag reported by `p4 -ztag clients` (`Backup`: `enable` or
+    /// `disable`); optional.
+    pub backup: Option<String>,
+    /// Client-bound `ServerID` reported by `p4 -ztag clients`: the server the
+    /// client spec is bound to, which can differ from the commit server that
+    /// reported this record; optional.
+    pub client_server_id: Option<String>,
+    /// Epoch seconds when the workspace spec was last updated (`Update`).
+    pub update: Option<i64>,
+    /// Epoch seconds of the workspace's last access (`Access`).
+    pub access: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -576,6 +638,16 @@ pub trait P4Client: Send + Sync {
     /// `commit_servers` optionally limits the fan-out to the given commit
     /// server identifiers; `None` queries every configured server.
     async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error>;
+    /// Lists Perforce client workspaces across every configured commit server,
+    /// each attributed to the commit server that reported it.
+    ///
+    /// Strictly read-only (`p4 -ztag clients`): never invokes interactive or
+    /// mutating flags. `commit_servers` optionally limits the fan-out to the
+    /// given commit server identifiers; `None` queries every configured server.
+    async fn list_clients(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ClientWorkspace>, P4Error>;
     /// Persists a new `commitGroup` display label for a commit server via
     /// `p4 property -a -n p4hub.commitGroup -v <new_commit_group>`.
     async fn set_commit_group(
