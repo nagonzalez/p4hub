@@ -195,6 +195,26 @@ export interface ChangeDetail {
   affectedFiles: ChangeAffectedFile[];
 }
 
+/** Read-only per-path summary reported by `p4 -ztag sizes -s`. */
+export interface PathSize {
+  /** Identifier of the commit server this size summary was queried from (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server this size summary was queried from. */
+  serverId: string;
+  /** Depot/path spec reported by `p4 -ztag sizes -s` (`path`). */
+  path: string;
+  /** Total number of files under `path` (`fileCount`). */
+  fileCount: number;
+  /** Total size in bytes under `path` (`fileSize`). */
+  fileSize: number;
+  /** Optional block count (`blockCount`), when reported by `p4 sizes`. */
+  blockCount: number | null;
+  /** Optional error message if querying this commit server failed (e.g. insufficient permissions). */
+  error: string | null;
+}
+
 /** Read-only entry of the Perforce triggers table, as reported by `p4 -ztag triggers -o`. */
 export interface Trigger {
   /** Identifier of the commit server this trigger lives on (`ServerID`). */

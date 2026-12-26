@@ -35,8 +35,8 @@ use tracing::warn;
 
 use super::{
     ChangeDetail, Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error,
-    P4Group, P4User, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep,
+    P4Group, P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot,
+    Trigger, UpgradeStep,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -1381,6 +1381,16 @@ impl P4Client for CachedP4Client {
             .map(|(value, ..)| value)
     }
 
+    async fn list_sizes(
+        &self,
+        path: Option<&str>,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<PathSize>, P4Error> {
+        // Sizes are queried live: no cache tier (the endpoint is read-only
+        // diagnostics and always reflects current server state).
+        self.inner.list_sizes(path, commit_servers).await
+    }
+
     async fn get_protect(
         &self,
         commit_servers: Option<&[String]>,
@@ -1540,6 +1550,16 @@ mod tests {
             &self,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<P4User>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_sizes(
+            &self,
+            _path: Option<&str>,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<PathSize>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
