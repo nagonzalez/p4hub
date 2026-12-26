@@ -364,6 +364,25 @@ export interface P4User {
   authMethod: string | null;
 }
 
+export interface Branch {
+  /** Identifier of the commit server that reported this branch (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this branch's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server that reported this branch. */
+  serverId: string;
+  /** Branch spec name reported by `p4 -ztag branches` (e.g. `game/rel/r2025.2`). */
+  branch: string;
+  /** Last update time (unix epoch seconds) reported by `p4 -ztag branches`; `null` when not reported. */
+  update: number | null;
+  /** Last access time (unix epoch seconds) reported by `p4 -ztag branches`; `null` when not reported. */
+  access: number | null;
+  /** Owner of the branch spec; empty string when the server omits it. */
+  owner: string;
+  /** Multiline-safe branch description; empty string when the branch has none. */
+  description: string;
+}
+
 export interface ClientWorkspace {
   /** Identifier of the commit server that reported this workspace (`ServerID`). */
   commitServer: string;

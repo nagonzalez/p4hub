@@ -545,6 +545,38 @@ pub struct P4User {
     pub auth_method: Option<String>,
 }
 
+/// A Perforce branch spec as reported by `p4 -ztag branches`, tagged with the
+/// commit server that reported it.
+///
+/// Mirrors the complete field set real `p4 -ztag branches` output reports.
+/// `Option` fields are those real servers may omit for some branches.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Branch {
+    /// Commit server that reported this branch (`ServerID` / commit root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this branch's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this branch.
+    pub server_id: String,
+    /// Branch spec name reported by `p4 -ztag branches` (`Branch`), e.g.
+    /// `game/rel/r2025.2`.
+    pub branch: String,
+    /// Epoch seconds when the branch spec was last updated (`Update`);
+    /// optional.
+    pub update: Option<i64>,
+    /// Epoch seconds of the branch spec's last server access (`Access`);
+    /// optional.
+    pub access: Option<i64>,
+    /// User reported as owning the branch spec (`Owner`); empty when the
+    /// server omits it.
+    pub owner: String,
+    /// Multiline-safe branch description reported by `p4 -ztag branches`
+    /// (`desc` / `Description`); empty when the branch spec has none.
+    pub description: String,
+}
+
 /// A Perforce client workspace as reported by `p4 -ztag clients`, tagged with
 /// the commit server that reported it.
 ///
@@ -1047,6 +1079,15 @@ pub trait P4Client: Send + Sync {
     /// `commit_servers` optionally limits the fan-out to the given commit
     /// server identifiers; `None` queries every configured server.
     async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error>;
+    /// Lists Perforce branch specs across every configured commit server, each
+    /// attributed to the commit server that reported it.
+    ///
+    /// `commit_servers` optionally limits the fan-out to the given commit
+    /// server identifiers; `None` queries every configured server.
+    async fn list_branches(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Branch>, P4Error>;
     /// Lists Perforce client workspaces across every configured commit server,
     /// each attributed to the commit server that reported it.
     ///

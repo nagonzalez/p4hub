@@ -4,7 +4,7 @@ use tokio::process::Command;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
-    validate_commit_group_label, validate_depot_name, validate_sizes_path, Changelist,
+    validate_commit_group_label, validate_depot_name, validate_sizes_path, Branch, Changelist,
     ClientWorkspace, Depot, HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group,
     P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult,
     Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
@@ -1364,6 +1364,32 @@ pub fn user_from_record(record: &HashMap<String, String>) -> Option<P4User> {
     })
 }
 
+/// Maps one `p4 -ztag branches` record into a [`Branch`].
+///
+/// Mirrors the complete real field set: `Branch` (required — records without
+/// it are skipped by the caller), `Update`, `Access`, `Owner`, and the
+/// multiline-safe `desc` / `Description`. Optional fields real servers may
+/// omit stay `None` / empty instead of failing the record.
+pub fn branch_from_record(record: &HashMap<String, String>) -> Option<Branch> {
+    let branch = ztag_field(record, &["Branch", "branch", "name"])?.to_string();
+    Some(Branch {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        branch,
+        update: ztag_field(record, &["Update", "update"])
+            .and_then(|update| update.parse::<i64>().ok()),
+        access: ztag_field(record, &["Access", "access"])
+            .and_then(|access| access.parse::<i64>().ok()),
+        owner: ztag_field(record, &["Owner", "owner"])
+            .unwrap_or_default()
+            .to_string(),
+        description: ztag_field(record, &["desc", "Description"])
+            .unwrap_or_default()
+            .to_string(),
+    })
+}
+
 /// Maps one `p4 -ztag clients` record onto a typed [`ClientWorkspace`],
 /// mirroring the complete field set real `p4 -ztag clients` output reports:
 /// `client`, `Owner`, `Host`, `Root`, `Stream`, `Description`, `Options`,
@@ -2200,6 +2226,81 @@ impl P4Client for CliP4Client {
         Ok(users)
     }
 
+    /// Runs `p4 -ztag branches` (strictly read-only) concurrently across every
+    /// selected commit server (Parallelize-First) and merges the results,
+    /// tagging each branch with the `ServerID` of the connection it came from.
+    ///
+    /// A server that connects successfully but denies `p4 branches` (protected
+    /// installations, non-admin connections) is logged and skipped rather
+    /// than failing the whole request, so one server's permission gap never
+    /// hides the other servers' branches. `info` probe failures still
+    /// propagate (see [`CliP4Client::commit_server_targets`]) so
+    /// `?commitServer=` filters never silently degrade into empty results.
+    async fn list_branches(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Branch>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            queries.spawn(async move {
+                let outcome = client.run_ztag(target.port.as_deref(), &["branches"]).await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(joined.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 branches probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut branches = Vec::new();
+        let mut seen = HashSet::new();
+        for (_, target, outcome) in ordered {
+            let records = match outcome {
+                Ok(records) => records,
+                Err(err) => {
+                    // Insufficient permissions (or any per-server failure)
+                    // must not break the other commit servers: log and skip.
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag branches failed; skipping this commit server"
+                    );
+                    continue;
+                }
+            };
+            for record in &records {
+                let Some(mut branch) = branch_from_record(record) else {
+                    continue;
+                };
+                branch.commit_server.clone_from(&target.id);
+                branch.commit_group.clone_from(&target.commit_group);
+                branch.server_id.clone_from(&target.id);
+                // One server can report a branch name only once; other commit
+                // servers legitimately report the same name.
+                if seen.insert((target.id.clone(), branch.branch.clone())) {
+                    branches.push(branch);
+                }
+            }
+        }
+        Ok(branches)
+    }
+
     /// Runs `p4 -ztag clients` concurrently across every configured commit
     /// server (Parallelize-First) and merges the results, tagging each client
     /// workspace with the `ServerID` of the connection it came from.
@@ -2481,14 +2582,14 @@ fn resolve_commit_group_target<'a>(
 #[cfg(test)]
 mod tests {
     use super::{
-        changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
-        depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
-        license_from_record, merge_licenses, monitor_from_record, node_from_info,
-        parse_protect_entry, parse_ztag, path_size_from_record, protect_table_from_record,
-        resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
-        server_role_from_services, server_role_from_type, stream_from_record, trigger_from_entry,
-        triggers_from_record, upgrade_from_record, user_from_record, CommitServerTarget,
-        HealthStatus, ServerRole,
+        branch_from_record, changelist_from_record, client_workspace_from_record,
+        commit_group_from_property_records, depot_from_record, group_from_record,
+        is_permission_error, is_property_permission_error, license_from_record, merge_licenses,
+        monitor_from_record, node_from_info, parse_protect_entry, parse_ztag,
+        path_size_from_record, protect_table_from_record, resolve_commit_group_target,
+        server_node_from_record, server_role_from_service_token, server_role_from_services,
+        server_role_from_type, stream_from_record, trigger_from_entry, triggers_from_record,
+        upgrade_from_record, user_from_record, CommitServerTarget, HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -3580,6 +3681,21 @@ Reviewed-by: QA. Fixes #4812.
         assert!(user_from_record(&record).is_none());
     }
 
+    /// Realistic `p4 -ztag branches` fixture: one fully populated branch spec
+    /// and one branch whose optional `Owner`/`Description` fields the server
+    /// omits, shaped like verbatim server output (blank line between records).
+    const BRANCHES_FIXTURE: &str = "\
+... Branch game/rel/r2025.2
+... Update 1740000000
+... Access 1740086400
+... Owner alice
+... Description Release branch 2025.2
+
+... Branch tools/hotfix/auth-fix
+... Update 1736480000
+... Access 1740000000
+";
+
     /// Realistic `p4 -ztag clients` fixture shaped like verbatim server
     /// output: one fully populated stream-fed workspace (including the
     /// optional `Type`, `StreamAtChange`, `Backup`, and client-bound
@@ -3612,6 +3728,34 @@ Reviewed-by: QA. Fixes #4812.
 ... Update 1736480000
 ... Access 1740000000
 ";
+
+    #[test]
+    fn parses_ztag_branch_records() {
+        let records = parse_ztag(BRANCHES_FIXTURE);
+        assert_eq!(records.len(), 2);
+
+        let release = branch_from_record(&records[0]).expect("game/rel/r2025.2");
+        assert_eq!(release.branch, "game/rel/r2025.2");
+        assert_eq!(release.update, Some(1_740_000_000));
+        assert_eq!(release.access, Some(1_740_086_400));
+        assert_eq!(release.owner, "alice");
+        assert_eq!(release.description, "Release branch 2025.2");
+
+        // Optional fields real servers omit for some branches stay `None`
+        // / empty instead of failing the record.
+        let hotfix = branch_from_record(&records[1]).expect("tools/hotfix/auth-fix");
+        assert_eq!(hotfix.branch, "tools/hotfix/auth-fix");
+        assert_eq!(hotfix.update, Some(1_736_480_000));
+        assert_eq!(hotfix.access, Some(1_740_000_000));
+        assert_eq!(hotfix.owner, "");
+        assert_eq!(hotfix.description, "");
+    }
+
+    #[test]
+    fn branch_from_record_skips_records_without_a_branch_name() {
+        let record = HashMap::from([("Owner".to_string(), "alice".to_string())]);
+        assert!(branch_from_record(&record).is_none());
+    }
 
     #[test]
     fn parses_ztag_client_workspace_records() {
@@ -4942,6 +5086,17 @@ esac"#
     '... Type regular' '... AuthMethod ldap' ;;
   esac
   ;;
+*branches*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... Branch game/rel/r2025.2' '... Update 1740000000' '... Access 1740086400' \
+    '... Owner alice' '... Description Release branch 2025.2' \
+    '... Branch game/rel/r2025.1' '... Update 1736480000' '... Access 1740000000' ;;
+  *) printf '%s\n' \
+    '... Branch spec/hotfix/typo' '... Update 1739500000' '... Access 1740000000' \
+    '... Owner franz' ;;
+  esac
+  ;;
 *clients*)
   case "$*" in
   *p4a*) printf '%s\n' \
@@ -5181,6 +5336,69 @@ esac"#,
             assert_eq!(users, vec!["alice"]);
         }
 
+        /// `list_branches` shells out to `p4 -ztag branches` on every
+        /// configured commit server, tagging each branch with the `ServerID`
+        /// of the connection it came from, preserving the full field set,
+        /// and honoring `commitServer` filters.
+        #[tokio::test]
+        async fn list_branches_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_p4("multi-commit-branches"));
+
+            let branches = client.list_branches(None).await.expect("branches");
+            let names: Vec<(&str, &str)> = branches
+                .iter()
+                .map(|branch| (branch.branch.as_str(), branch.commit_server.as_str()))
+                .collect();
+            // Results are re-ordered by configured port index, so commit-a's
+            // branches always precede commit-b's regardless of completion
+            // order.
+            assert_eq!(
+                names,
+                vec![
+                    ("game/rel/r2025.2", "commit-a"),
+                    ("game/rel/r2025.1", "commit-a"),
+                    ("spec/hotfix/typo", "commit-b"),
+                ]
+            );
+
+            // The complete `p4 -ztag branches` field set survives parsing.
+            let release = branches
+                .iter()
+                .find(|branch| branch.branch == "game/rel/r2025.2")
+                .expect("release branch");
+            assert_eq!(release.update, Some(1_740_000_000));
+            assert_eq!(release.access, Some(1_740_086_400));
+            assert_eq!(release.owner, "alice");
+            assert_eq!(release.description, "Release branch 2025.2");
+            // Composite commit-server identity is stamped per connection.
+            assert_eq!(release.commit_group, "commit-a");
+            assert_eq!(release.server_id, "commit-a");
+
+            // Optional fields some servers omit stay `None` / empty.
+            let r1 = branches
+                .iter()
+                .find(|branch| branch.branch == "game/rel/r2025.1")
+                .expect("r2025.1 branch");
+            assert_eq!(r1.owner, "");
+            assert_eq!(r1.description, "");
+
+            // `commitServer` filters narrow the fan-out; an empty filter list
+            // and unknown identifiers match nothing.
+            let filtered = client
+                .list_branches(Some(&filters("commit-b")))
+                .await
+                .expect("filtered branches");
+            let names: Vec<&str> = filtered.iter().map(|b| b.branch.as_str()).collect();
+            assert_eq!(names, vec!["spec/hotfix/typo"]);
+            assert!(client.list_branches(Some(&[])).await.unwrap().is_empty());
+            assert!(client
+                .list_branches(Some(&filters("commit-zzz")))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
         /// `list_clients` shells out to `p4 -ztag clients` on every configured
         /// commit server, tagging each workspace with the `ServerID` of the
         /// connection it came from, preserving the full field set, and
@@ -5275,6 +5493,36 @@ esac"#,
                 .await
                 .unwrap()
                 .is_empty());
+        }
+
+        /// A commit server that denies `p4 branches` (protected installation,
+        /// non-admin connection) must not fail the whole request: the other
+        /// commit servers' branches are still returned.
+        #[tokio::test]
+        async fn list_branches_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "branches-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*branches*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... Branch game/rel/r2025.2' '... Owner alice' ;;
+  *) echo 'User not authorized to run this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let branches = client.list_branches(None).await.expect("branches");
+            let names: Vec<&str> = branches.iter().map(|b| b.branch.as_str()).collect();
+            assert_eq!(names, vec!["game/rel/r2025.2"]);
         }
 
         /// `list_groups` shells out to `p4 -ztag groups` on every configured

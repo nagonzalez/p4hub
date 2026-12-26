@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  branchMatchesQuery,
   changeMatchesQuery,
   clientMatchesQuery,
   commitServerIdentities,
@@ -22,6 +23,7 @@ import {
   userMatchesQuery,
 } from './utils';
 import type {
+  Branch,
   Changelist,
   ClientWorkspace,
   License,
@@ -375,6 +377,42 @@ describe('userMatchesQuery', () => {
     const sparse = user({ email: null, fullName: null, userType: null, authMethod: null });
     expect(userMatchesQuery(sparse, 'alice')).toBe(true);
     expect(userMatchesQuery(sparse, 'example.com')).toBe(false);
+  });
+});
+
+describe('branchMatchesQuery', () => {
+  const branch = (overrides: Partial<Branch> = {}): Branch => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    branch: 'game/rel/r2025.2',
+    update: 1_740_000_000,
+    access: 1_740_086_400,
+    owner: 'alice',
+    description: 'Release branch 2025.2',
+    ...overrides,
+  });
+
+  it('matches every branch when the query is empty or blank', () => {
+    expect(branchMatchesQuery(branch(), '')).toBe(true);
+    expect(branchMatchesQuery(branch(), '   ')).toBe(true);
+  });
+
+  it('matches branch name, owner, and description case-insensitively', () => {
+    const entry = branch();
+    expect(branchMatchesQuery(entry, 'R2025.2')).toBe(true);
+    expect(branchMatchesQuery(entry, 'ALICE')).toBe(true);
+    expect(branchMatchesQuery(entry, 'release')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(branchMatchesQuery(branch(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates branches with missing optional fields', () => {
+    const sparse = branch({ owner: '', description: '' });
+    expect(branchMatchesQuery(sparse, 'game')).toBe(true);
+    expect(branchMatchesQuery(sparse, 'release')).toBe(false);
   });
 });
 

@@ -125,6 +125,23 @@ async function startEditing(user: ReturnType<typeof userEvent.setup>) {
   return input;
 }
 
+/** Renders <App /> with the topology mock plus an empty branches response. */
+function renderAppWithBranches(): ReturnType<typeof vi.fn> {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (url.startsWith('/api/v1/topology') && method === 'GET') {
+      return jsonResponse(makeTopology(COMMIT_SERVER));
+    }
+    if (url.startsWith('/api/v1/branches') && method === 'GET') {
+      return jsonResponse([]);
+    }
+    throw new Error(`Unexpected fetch: ${method} ${url}`);
+  }) as ReturnType<typeof vi.fn>;
+  vi.stubGlobal('fetch', fetchMock);
+  return fetchMock;
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
 });
@@ -132,6 +149,22 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+});
+
+describe('Branches tab', () => {
+  it('switches to the branches view and shows its empty state', async () => {
+    const user = userEvent.setup();
+    renderAppWithBranches();
+    render(<App />);
+
+    // The Branches view is lazy: its data is not fetched until the tab opens.
+    expect(screen.queryByText('No Perforce branches found.')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Branches' }));
+
+    expect(await screen.findByText('No Perforce branches found.')).toBeInTheDocument();
+    expect(screen.getByText(/p4 branches/)).toBeInTheDocument();
+  });
 });
 
 describe('TopologyView commitGroup relabeling', () => {

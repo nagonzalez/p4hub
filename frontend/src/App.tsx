@@ -27,6 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import BranchesView from './BranchesView';
 import ChangesView from './ChangesView';
 import ClientsView from './ClientsView';
 import CommitServerFilter from './CommitServerFilter';
@@ -78,6 +79,7 @@ type Tab =
   | 'topology'
   | 'depots'
   | 'changes'
+  | 'branches'
   | 'triggers'
   | 'protect'
   | 'license'
@@ -92,6 +94,7 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'topology', label: 'Topology' },
   { id: 'depots', label: 'Depots & Streams' },
   { id: 'changes', label: 'Changelists' },
+  { id: 'branches', label: 'Branches' },
   { id: 'triggers', label: 'Triggers' },
   { id: 'protect', label: 'Protections' },
   { id: 'license', label: 'License' },
@@ -900,6 +903,7 @@ export default function App() {
         {tab === 'topology' && <TopologyView />}
         {tab === 'depots' && <DepotsStreamsView />}
         {tab === 'changes' && <ChangesView />}
+        {tab === 'branches' && <BranchesView />}
         {tab === 'triggers' && <TriggersView />}
         {tab === 'protect' && <ProtectView />}
         {tab === 'license' && <LicenseView />}
