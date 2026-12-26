@@ -157,6 +157,44 @@ export interface Changelist {
   description: string;
 }
 
+/** One file affected by a changelist, as reported by `p4 -ztag describe -s`. */
+export interface ChangeAffectedFile {
+  /** File action (`add`, `edit`, `delete`, `integrate`, `branch`, `move`, ...). */
+  action: string;
+  /** Depot file path with revision (e.g. `//game/main/art/tiles/a.tif#1/none`); `null` when the server omits it. */
+  depotFile: string | null;
+  /** Raw revision string (e.g. `2/none` or `None`); `null` when the server omits it. */
+  rev: string | null;
+}
+
+/** Read-only `p4 describe -s` detail for one changelist on one commit server. */
+export interface ChangeDetail {
+  /** Identifier of the commit server that reported this detail (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this detail's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server that reported this detail. */
+  serverId: string;
+  /** Changelist number reported by `p4 -ztag describe -s`. */
+  change: number;
+  /** Submit/create time (unix epoch seconds); `null` when the server omits it. */
+  time: number | null;
+  /** Author user reported by `p4 -ztag describe -s`. */
+  user: string;
+  /** Client workspace the change was submitted from. */
+  client: string;
+  /** Raw status as reported by `p4` (`submitted`, `pending`, ...); `null` when omitted. */
+  status: string | null;
+  /** Change type as reported by p4 (`public`, `restricted`, ...); `null` when not reported. */
+  changeType: string | null;
+  /** Multiline-safe changelist description. */
+  description: string;
+  /** Number of affected files reported by p4 (`#3`); `null` when omitted. */
+  affectedFileCount: number | null;
+  /** Every file affected by the changelist, in the order `p4` reported them. */
+  affectedFiles: ChangeAffectedFile[];
+}
+
 export interface P4User {
   /** Identifier of the commit server that reported this user (`ServerID`). */
   commitServer: string;

@@ -4,8 +4,9 @@ use tokio::process::Command;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     stamp_commit_groups, summarize_servers, validate_commit_group_label, validate_depot_name,
-    Changelist, ClientWorkspace, Depot, HealthStatus, P4Client, P4Error, P4Group, P4User,
-    ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
+    ChangeAffectedFile, ChangeDetail, Changelist, ClientWorkspace, Depot, HealthStatus, P4Client,
+    P4Error, P4Group, P4User, ServerNode, ServerRole, SetCommitGroupResult, Stream,
+    TopologySnapshot, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -869,6 +870,92 @@ pub fn changelist_from_record(record: &HashMap<String, String>) -> Option<Change
     })
 }
 
+/// Maps one `p4 -ztag describe -s <change>` record fragment onto a typed
+/// [`ChangeAffectedFile`], preserving the per-file field set real describe
+/// output reports (`Action`, `DepotFile`, `Rev`).
+///
+/// A fragment counts as an affected file when it reports at least an `Action`
+/// or a `DepotFile`; fragments carrying neither (e.g. stray job or summary
+/// tags some server versions emit) are ignored. `Rev` stays optional because
+/// real servers omit it for freshly added files under some conditions.
+fn affected_file_from_record(record: &HashMap<String, String>) -> Option<ChangeAffectedFile> {
+    let action = ztag_field(record, &["action", "Action"]);
+    let depot_file = ztag_field(record, &["depotFile", "DepotFile", "depotfile"]);
+    if action.is_none() && depot_file.is_none() {
+        return None;
+    }
+    Some(ChangeAffectedFile {
+        action: action.unwrap_or_default().to_string(),
+        depot_file: depot_file.map(str::to_string),
+        rev: ztag_field(record, &["rev", "Rev"]).map(str::to_string),
+    })
+}
+
+/// Maps the `p4 -ztag describe -s <change>` record stream onto a typed
+/// [`ChangeDetail`], preserving the complete field set real describe output
+/// reports: the changelist header (`change`, `Time`, `User`, `Client`,
+/// optional `Status`/`ChangeType`, multiline `Description`, and the
+/// `AffectedFiles` count) plus every affected file.
+///
+/// [`parse_ztag`] only starts a new record on a **repeated key**, so the
+/// first file's `Action`/`DepotFile`/`Rev` tags land inside the header
+/// record (the first `Action` repeats no header key), while every later file
+/// re-reports `Action` and splits into its own record. Both shapes are
+/// handled here. Records that carry neither the header `change` key nor any
+/// affected-file key are ignored, so extra tags some server versions report
+/// never break parsing. Returns `None` when no header record is present.
+/// [`ChangeDetail::commit_server`] is stamped by the multi-commit fan-out in
+/// [`P4Client::describe_change`](super::P4Client::describe_change).
+fn change_detail_from_records(
+    records: &[HashMap<String, String>],
+    target: &CommitServerTarget,
+) -> Option<ChangeDetail> {
+    let header_index = records
+        .iter()
+        .position(|record| ztag_field(record, &["change", "Change"]).is_some())?;
+    let header = &records[header_index];
+    let change = ztag_field(header, &["change", "Change"])?
+        .parse::<u64>()
+        .ok()?;
+
+    let mut affected_files = Vec::new();
+    // The first affected file usually shares the header record; every later
+    // file is its own record.
+    if let Some(file) = affected_file_from_record(header) {
+        affected_files.push(file);
+    }
+    for record in records.iter().skip(header_index + 1) {
+        if let Some(file) = affected_file_from_record(record) {
+            affected_files.push(file);
+        }
+    }
+
+    Some(ChangeDetail {
+        commit_server: target.id.clone(),
+        commit_group: target.commit_group.clone(),
+        server_id: target.id.clone(),
+        change,
+        time: ztag_field(header, &["time", "Time"]).and_then(|time| time.parse::<i64>().ok()),
+        user: ztag_field(header, &["user", "User"])
+            .unwrap_or_default()
+            .to_string(),
+        client: ztag_field(header, &["client", "Client"])
+            .unwrap_or_default()
+            .to_string(),
+        status: ztag_field(header, &["status", "Status"]).map(str::to_string),
+        change_type: ztag_field(header, &["changeType", "ChangeType"]).map(str::to_string),
+        description: ztag_field(header, &["desc", "Description", "description"])
+            .unwrap_or_default()
+            .to_string(),
+        // `AffectedFiles` reports a `#<count>` token; tolerate a bare number
+        // and a missing tag alike.
+        affected_file_count: ztag_field(header, &["affectedFiles", "AffectedFiles"])
+            .map(|count| count.trim_start_matches('#'))
+            .and_then(|count| count.parse::<u64>().ok()),
+        affected_files,
+    })
+}
+
 /// Maps one `p4 -ztag users` record onto a typed [`P4User`], preserving
 /// every field reported by real `p4 -ztag users` output.
 ///
@@ -966,6 +1053,20 @@ fn is_permission_error(err: &P4Error) -> bool {
     ]
     .iter()
     .any(|needle| message.contains(needle))
+}
+
+/// True when a `p4 -ztag describe -s <change>` failure means the changelist
+/// does not exist on that commit server (`Change <N> not found.`).
+///
+/// Changelist numbers are independent per commit server, so a missing
+/// changelist on one server is a normal empty result for that server rather
+/// than a request failure; the other commit servers may still report the same
+/// number.
+fn is_change_not_found_error(err: &P4Error) -> bool {
+    let P4Error::CommandFailed(message) = err else {
+        return false;
+    };
+    message.to_ascii_lowercase().contains("not found")
 }
 
 /// Maps one `p4 -ztag groups` record onto a typed [`P4Group`], preserving
@@ -1193,6 +1294,121 @@ impl P4Client for CliP4Client {
         sort_changelists_newest_first(&mut changes);
         changes.truncate(limit);
         Ok(changes)
+    }
+
+    /// Runs the strictly read-only `p4 -ztag describe -s <change>`
+    /// concurrently across every selected commit server (Parallelize-First)
+    /// and merges the results, tagging each changelist detail with the
+    /// `ServerID` of the connection it came from.
+    ///
+    /// Changelist numbers are independent per commit server, so the merged
+    /// result contains one detail per commit server that reports the number
+    /// (empty when none does). A server that reports the changelist as
+    /// nonexistent (`Change <N> not found`) is silently skipped -- that is a
+    /// normal empty result for that server, not a request failure. A server
+    /// that refuses `p4 describe` with a permission error (protected
+    /// installation, `super`/`admin`-only restriction) is logged and skipped
+    /// **only while other commit servers succeed**, so one server's
+    /// permission gap never hides the other servers' changelists. Any
+    /// non-permission failure (unreachable `p4d`, missing `p4` binary, auth
+    /// failure) propagates to the caller instead of being silently masked as
+    /// an empty, cached detail list.
+    async fn describe_change(
+        &self,
+        change: u64,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ChangeDetail>, P4Error> {
+        if change == 0 {
+            return Err(P4Error::InvalidInput(
+                "changelist number must be at least 1".to_string(),
+            ));
+        }
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let change_arg = change.to_string();
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            let change_arg = change_arg.clone();
+            queries.spawn(async move {
+                let outcome: Result<Vec<HashMap<String, String>>, P4Error> = client
+                    .run_ztag(target.port.as_deref(), &["describe", "-s", &change_arg])
+                    .await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(joined.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 describe probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut details = Vec::new();
+        let mut succeeded = 0usize;
+        let mut denied = 0usize;
+        for (_, target, outcome) in ordered {
+            let records = match outcome {
+                Ok(records) => {
+                    succeeded += 1;
+                    records
+                }
+                // A changelist that does not exist on one commit server is a
+                // normal empty result for that server, not a failure: the
+                // other commit servers may still report the same number.
+                Err(err) if is_change_not_found_error(&err) => {
+                    tracing::debug!(
+                        commit_server = target.id,
+                        change,
+                        "p4 -ztag describe -s reported the changelist as not found; skipping this commit server"
+                    );
+                    continue;
+                }
+                Err(err) if is_permission_error(&err) => {
+                    // A permission denial only justifies skipping while other
+                    // commit servers succeed; the all-denied case fails below.
+                    denied += 1;
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag describe -s denied (insufficient permissions); skipping this commit server"
+                    );
+                    continue;
+                }
+                // Non-permission failures (unreachable server, missing
+                // binary, auth failure) must surface instead of being masked
+                // as an empty, cached detail list.
+                Err(err) => {
+                    return Err(P4Error::CommandFailed(format!(
+                        "p4 -ztag describe -s failed on commit server {}: {err}",
+                        target.id
+                    )));
+                }
+            };
+            if let Some(detail) = change_detail_from_records(&records, &target) {
+                details.push(detail);
+            }
+        }
+        if succeeded == 0 && denied > 0 {
+            // Every selected commit server denied the command: reporting an
+            // empty detail list would mask a fleet-wide permission
+            // misconfiguration.
+            return Err(P4Error::CommandFailed(
+                "p4 -ztag describe -s was denied by every selected commit server".to_string(),
+            ));
+        }
+        Ok(details)
     }
 
     /// Runs `p4 -ztag users` concurrently across every configured commit
@@ -1548,11 +1764,12 @@ fn resolve_commit_group_target<'a>(
 #[cfg(test)]
 mod tests {
     use super::{
-        changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
-        depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
-        node_from_info, parse_ztag, resolve_commit_group_target, server_node_from_record,
-        server_role_from_service_token, server_role_from_services, server_role_from_type,
-        stream_from_record, user_from_record, CommitServerTarget, HealthStatus, ServerRole,
+        change_detail_from_records, changelist_from_record, client_workspace_from_record,
+        commit_group_from_property_records, depot_from_record, group_from_record,
+        is_permission_error, is_property_permission_error, node_from_info, parse_ztag,
+        resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
+        server_role_from_services, server_role_from_type, stream_from_record, user_from_record,
+        CommitServerTarget, HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -2101,6 +2318,160 @@ Reviewed-by: QA. Fixes #4812.
 
         record.insert("change".to_string(), "not-a-number".to_string());
         assert!(changelist_from_record(&record).is_none());
+    }
+
+    /// Builds a [`CommitServerTarget`] for parser tests, mirroring how the
+    /// fan-out stamps composite commit-server identity.
+    fn describe_target(id: &str) -> CommitServerTarget {
+        CommitServerTarget {
+            port: None,
+            id: id.to_string(),
+            commit_group: id.to_string(),
+            server_name: None,
+        }
+    }
+
+    /// Realistic `p4 -ztag describe -s 48231` reference output: a submitted
+    /// changelist whose multiline `Description` contains an embedded blank
+    /// line and a trailing blank line, three affected files, and the optional
+    /// `Status`/`ChangeType` header tags. Multiline continuation lines are
+    /// plain text (no `... ` prefix), exactly as real `p4 -ztag` output
+    /// reports them.
+    const DESCRIBE_FIXTURE: &str = "\
+... change 48231
+... Time 1740086400
+... User alice
+... Client alice_game_ws
+... Status submitted
+... ChangeType public
+... Description Added coastal biome terrain tiles and LOD definitions.
+
+Reviewed-by: QA. Fixes #4812.
+
+... AffectedFiles #3
+... Action add
+... DepotFile //game/main/art/tiles/coastal_01.tif#1/none
+... Rev None
+... Action edit
+... DepotFile //game/main/art/tiles/coastal_tilemap.json#2/none
+... Rev 2/none
+... Action integrate
+... DepotFile //game/main/art/tiles/coastal_02.tif#1/release
+... Rev 1/release
+";
+
+    #[test]
+    fn parse_ztag_describe_fixture_splits_files_on_repeated_action() {
+        let records = parse_ztag(DESCRIBE_FIXTURE);
+        // The first file's `Action`/`DepotFile`/`Rev` tags land inside the
+        // header record (the first `Action` repeats no header key); each
+        // later file re-reports `Action` and splits into its own record.
+        assert_eq!(records.len(), 3);
+        assert!(records[0].contains_key("change"));
+        assert_eq!(
+            records[0].get("Action").map(String::as_str),
+            Some("add"),
+            "the first file must share the header record"
+        );
+        assert_eq!(records[1].get("Action").map(String::as_str), Some("edit"));
+        assert_eq!(
+            records[2].get("Action").map(String::as_str),
+            Some("integrate")
+        );
+    }
+
+    #[test]
+    fn change_detail_from_records_maps_full_describe_fixture() {
+        let records = parse_ztag(DESCRIBE_FIXTURE);
+        let detail = change_detail_from_records(&records, &describe_target("commit-us-west"))
+            .expect("change detail");
+
+        // Composite commit-server identity is stamped per connection.
+        assert_eq!(detail.commit_server, "commit-us-west");
+        assert_eq!(detail.commit_group, "commit-us-west");
+        assert_eq!(detail.server_id, "commit-us-west");
+
+        // The complete describe header field set survives parsing, including
+        // the multiline description with an embedded blank line.
+        assert_eq!(detail.change, 48231);
+        assert_eq!(detail.time, Some(1_740_086_400));
+        assert_eq!(detail.user, "alice");
+        assert_eq!(detail.client, "alice_game_ws");
+        assert_eq!(detail.status.as_deref(), Some("submitted"));
+        assert_eq!(detail.change_type.as_deref(), Some("public"));
+        assert_eq!(
+            detail.description,
+            "Added coastal biome terrain tiles and LOD definitions.\n\nReviewed-by: QA. Fixes #4812."
+        );
+        assert_eq!(detail.affected_file_count, Some(3));
+
+        // Every affected file keeps its action, depot path, and revision.
+        assert_eq!(detail.affected_files.len(), 3);
+        assert_eq!(detail.affected_files[0].action, "add");
+        assert_eq!(
+            detail.affected_files[0].depot_file.as_deref(),
+            Some("//game/main/art/tiles/coastal_01.tif#1/none")
+        );
+        assert_eq!(detail.affected_files[0].rev.as_deref(), Some("None"));
+        assert_eq!(detail.affected_files[1].action, "edit");
+        assert_eq!(
+            detail.affected_files[1].depot_file.as_deref(),
+            Some("//game/main/art/tiles/coastal_tilemap.json#2/none")
+        );
+        assert_eq!(detail.affected_files[1].rev.as_deref(), Some("2/none"));
+        assert_eq!(detail.affected_files[2].action, "integrate");
+        assert_eq!(
+            detail.affected_files[2].depot_file.as_deref(),
+            Some("//game/main/art/tiles/coastal_02.tif#1/release")
+        );
+        assert_eq!(detail.affected_files[2].rev.as_deref(), Some("1/release"));
+    }
+
+    #[test]
+    fn change_detail_from_records_maps_missing_optional_fields_to_none() {
+        // A minimal describe stream keeps `Time`, `Status`, `ChangeType`,
+        // `Description`, `AffectedFiles`, and every per-file optional field
+        // optional.
+        let records = parse_ztag("... change 48228\n... User carol\n");
+        let detail = change_detail_from_records(&records, &describe_target("commit-eu-central"))
+            .expect("minimal change detail");
+        assert_eq!(detail.change, 48228);
+        assert_eq!(detail.time, None);
+        assert_eq!(detail.user, "carol");
+        assert_eq!(detail.client, "");
+        assert_eq!(detail.status, None);
+        assert_eq!(detail.change_type, None);
+        assert_eq!(detail.description, "");
+        assert_eq!(detail.affected_file_count, None);
+        assert!(detail.affected_files.is_empty());
+        assert_eq!(detail.commit_server, "commit-eu-central");
+    }
+
+    #[test]
+    fn change_detail_from_records_tolerates_stray_records_without_file_or_header_keys() {
+        // Some server versions emit extra summary/job tags; records carrying
+        // neither the header `change` key nor any affected-file key must be
+        // ignored rather than break parsing.
+        let records = parse_ztag(
+            "\
+... change 48227
+... User bob
+... JobCount 0
+... Action delete
+... DepotFile //engine/dev/legacy/old.bin#3/none
+... Rev 3/none
+... AffectedFiles #1
+",
+        );
+        let detail = change_detail_from_records(&records, &describe_target("commit-a"))
+            .expect("describe with stray tags");
+        assert_eq!(detail.change, 48227);
+        assert_eq!(detail.affected_files.len(), 1);
+        assert_eq!(detail.affected_files[0].action, "delete");
+
+        // Output without any header record is not a changelist detail.
+        let orphan = parse_ztag("... Action add\n... DepotFile //game/main/x#1/none\n");
+        assert!(change_detail_from_records(&orphan, &describe_target("commit-a")).is_none());
     }
 
     /// Realistic `p4 -ztag users` fixture: one fully populated regular user
@@ -3496,6 +3867,20 @@ esac"#
 ' '... Stream //tools/main' '... Type mainline' '... Depot tools' ;;
   esac
   ;;
+*describe*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... change 48100' '... time 1740000000' '... user alice' '... client alice_game_ws' \
+    '... status submitted' '... changeType public' '... AffectedFiles #2' \
+    '... Description US west terrain tiles' \
+    '... Action add' '... DepotFile //game/main/art/tiles/coastal_01.tif#1/none' '... Rev None' \
+    '... Action edit' '... DepotFile //game/main/config/engine.ini#3/none' '... Rev 3/none' ;;
+  *) printf '%s\n' \
+    '... change 48200' '... time 1739500000' '... user franz' '... client franz_tools_ws' \
+    '... status submitted' '... changeType public' '... Description EU tools refresh' \
+    '... Action branch' '... DepotFile //tools/main/bin/tool.exe#1/none' '... Rev None' ;;
+  esac
+  ;;
 *changes*)
   case "$*" in
   *p4a*) printf '%s
@@ -3755,6 +4140,184 @@ esac"#,
             let users = client.list_users(None).await.expect("users");
             let users: Vec<&str> = users.iter().map(|user| user.user.as_str()).collect();
             assert_eq!(users, vec!["alice"]);
+        }
+
+        /// `describe_change` fans out `p4 -ztag describe -s` across every
+        /// configured commit server, keeping deterministic port-index order
+        /// and the complete describe field set per reporting server.
+        #[tokio::test]
+        async fn describe_change_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_p4("multi-commit-describe"));
+
+            let details = client.describe_change(48100, None).await.expect("describe");
+            // Deterministic order: commit-a precedes commit-b regardless of
+            // completion order.
+            let servers: Vec<&str> = details
+                .iter()
+                .map(|detail| detail.commit_server.as_str())
+                .collect();
+            assert_eq!(servers, vec!["commit-a", "commit-b"]);
+
+            // The complete field set of commit-a's describe records.
+            let first = &details[0];
+            assert_eq!(first.change, 48100);
+            assert_eq!(first.time, Some(1_740_000_000));
+            assert_eq!(first.user, "alice");
+            assert_eq!(first.client, "alice_game_ws");
+            assert_eq!(first.status.as_deref(), Some("submitted"));
+            assert_eq!(first.change_type.as_deref(), Some("public"));
+            assert_eq!(first.description, "US west terrain tiles");
+            assert_eq!(first.affected_file_count, Some(2));
+            assert_eq!(first.affected_files.len(), 2);
+            assert_eq!(first.affected_files[0].action, "add");
+            assert_eq!(
+                first.affected_files[0].depot_file.as_deref(),
+                Some("//game/main/art/tiles/coastal_01.tif#1/none")
+            );
+            assert_eq!(first.affected_files[0].rev.as_deref(), Some("None"));
+            assert_eq!(first.affected_files[1].action, "edit");
+            assert_eq!(
+                first.affected_files[1].depot_file.as_deref(),
+                Some("//game/main/config/engine.ini#3/none")
+            );
+            assert_eq!(first.affected_files[1].rev.as_deref(), Some("3/none"));
+
+            // commit-b reports a different changelist; the fake omits its
+            // `AffectedFiles` tag, so the count stays `None` while the file
+            // rows still parse.
+            let second = &details[1];
+            assert_eq!(second.change, 48200);
+            assert_eq!(second.user, "franz");
+            assert_eq!(second.affected_file_count, None);
+            assert_eq!(second.affected_files.len(), 1);
+            assert_eq!(second.affected_files[0].action, "branch");
+            assert_eq!(
+                second.affected_files[0].depot_file.as_deref(),
+                Some("//tools/main/bin/tool.exe#1/none")
+            );
+
+            // Composite commit-server identity is stamped per connection.
+            assert_eq!(first.commit_group, "commit-a");
+            assert_eq!(first.server_id, "commit-a");
+            assert_eq!(second.commit_group, "commit-b");
+            assert_eq!(second.server_id, "commit-b");
+        }
+
+        /// The `commitServer` filter narrows the describe fan-out to the
+        /// selected commit servers only.
+        #[tokio::test]
+        async fn describe_change_supports_commit_server_filter() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_p4("multi-commit-describe-filter"));
+
+            let details = client
+                .describe_change(48100, Some(&["commit-b".to_string()]))
+                .await
+                .expect("describe");
+            assert_eq!(details.len(), 1);
+            assert_eq!(details[0].commit_server, "commit-b");
+            assert_eq!(details[0].change, 48200);
+        }
+
+        /// A commit server that denies `p4 describe -s` (restricted access)
+        /// must not fail the whole request: the other commit servers'
+        /// changelists are still returned.
+        #[tokio::test]
+        async fn describe_change_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "describe-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*describe*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... change 48100' '... user alice' '... client alice_game_ws' \
+    '... Description US west terrain tiles' \
+    '... Action add' '... DepotFile //game/main/art/tiles/coastal_01.tif#1/none' '... Rev None' ;;
+  *) echo 'User not authorized to run this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let details = client.describe_change(48100, None).await.expect("describe");
+            assert_eq!(details.len(), 1);
+            assert_eq!(details[0].commit_server, "commit-a");
+        }
+
+        /// When every selected commit server denies `p4 describe -s`, the
+        /// fleet-wide permission misconfiguration must surface as an error
+        /// instead of a silently empty result list.
+        #[tokio::test]
+        async fn describe_change_fails_when_every_commit_server_denies() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "describe-all-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*describe*)
+  echo 'User not authorized to run this command.' >&2
+  exit 1
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let err = client
+                .describe_change(48100, None)
+                .await
+                .expect_err("all denied");
+            assert!(
+                err.to_string()
+                    .contains("denied by every selected commit server"),
+                "{err}"
+            );
+        }
+
+        /// A changelist that does not exist on one commit server is a normal
+        /// empty result for that server: the other servers' results are
+        /// still returned.
+        #[tokio::test]
+        async fn describe_change_skips_servers_reporting_the_change_as_not_found() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "describe-not-found",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*describe*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... change 48100' '... user alice' '... client alice_game_ws' \
+    '... Description US west terrain tiles' \
+    '... Action add' '... DepotFile //game/main/art/tiles/coastal_01.tif#1/none' '... Rev None' ;;
+  *) echo "E0000065: Changelist '48100' not found." >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let details = client.describe_change(48100, None).await.expect("describe");
+            assert_eq!(details.len(), 1);
+            assert_eq!(details[0].commit_server, "commit-a");
         }
 
         /// `list_clients` shells out to `p4 -ztag clients` on every configured

@@ -172,6 +172,24 @@ pub async fn handle_mcp(
                         }
                     },
                     {
+                        "name": "p4_describe_change",
+                        "description": "Describe one Perforce changelist (backed by the strictly read-only `p4 -ztag describe -s <change>`) across every configured commit server, each attributed to the commit server that reported it, with author, client, status, change type, timestamp, multiline-safe description, affected-file count, and every affected file (action, depot file, revision). Changelist numbers are independent per commit server, so the result contains one entry per commit server that reports the number.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["change"],
+                            "properties": {
+                                "change": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "description": "Changelist number to describe (>= 1)."
+                                },
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    {
                         "name": "p4_list_users",
                         "description": "List Perforce users across every configured commit server, each attributed to the commit server that reported it, with name, email, full name, last update/access timestamps, access count, user type, and authentication method.",
                         "inputSchema": {
@@ -386,6 +404,69 @@ pub async fn handle_mcp(
                             match err {
                                 // Invalid arguments are client errors, not p4 faults.
                                 P4Error::InvalidInput(_) => -32602,
+                                _ => -32000,
+                            },
+                            err.to_string(),
+                        )),
+                    }
+                }
+                "p4_describe_change" => {
+                    let args = req.params.get("arguments");
+                    // Enforce the advertised schema: `change` is required and
+                    // must be an integer >= 1; non-integer values are
+                    // rejected instead of silently coerced.
+                    let change = match args.and_then(|args| args.get("change")) {
+                        Some(value) => match value.as_u64() {
+                            Some(change) if change >= 1 => change,
+                            _ => {
+                                return Json(JsonRpcResponse::err(
+                                    id,
+                                    -32602,
+                                    "Invalid params: 'change' must be an integer >= 1",
+                                ))
+                            }
+                        },
+                        None => {
+                            return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'change' is required",
+                            ))
+                        }
+                    };
+                    // Enforce the advertised schema: a non-string
+                    // `commitServer` or `commitGroup` must be rejected
+                    // instead of silently coerced to `None` (which would
+                    // skip the filter).
+                    let commit_servers =
+                        match commit_server_argument(args) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state
+                        .p4
+                        .describe_change(change, commit_servers.as_deref())
+                        .await
+                    {
+                        Ok(details) => {
+                            let text = serde_json::to_string_pretty(&details).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(
+                            id,
+                            match err {
+                                // Invalid arguments are client errors, not p4 faults.
+                                P4Error::InvalidInput(_) => -32602,
+                                P4Error::PermissionDenied(_) => -32003,
                                 _ => -32000,
                             },
                             err.to_string(),

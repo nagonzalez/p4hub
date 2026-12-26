@@ -1,4 +1,5 @@
 import type {
+  ChangeAffectedFile,
   Changelist,
   ClientWorkspace,
   P4Group,
@@ -95,6 +96,39 @@ export function groupMatchesQuery(group: P4Group, query: string): boolean {
     group.group.toLowerCase().includes(needle) ||
     (group.user?.toLowerCase().includes(needle) ?? false)
   );
+}
+
+/** Case-insensitive search across one affected file's action, depot path, and revision. */
+export function affectedFileMatchesQuery(file: ChangeAffectedFile, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    file.action.toLowerCase().includes(needle) ||
+    (file.depotFile?.toLowerCase().includes(needle) ?? false) ||
+    (file.rev?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/** Badge tone for a changelist status (`submitted`, `pending`, ...). */
+const STATUS_BADGE: Record<string, string> = {
+  submitted:
+    'bg-emerald-500/10 text-emerald-700 ring-1 ring-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300',
+  new: 'bg-amber-500/10 text-amber-700 ring-1 ring-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300',
+  pending:
+    'bg-amber-500/10 text-amber-700 ring-1 ring-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300',
+  suspended:
+    'bg-rose-500/10 text-rose-700 ring-1 ring-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300',
+  deleted:
+    'bg-rose-500/10 text-rose-700 ring-1 ring-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300',
+};
+
+const STATUS_BADGE_FALLBACK =
+  'bg-slate-500/10 text-slate-600 ring-1 ring-slate-500/30 dark:bg-slate-500/15 dark:text-slate-300';
+
+/** Resolves the Tailwind badge classes for a changelist status, tolerating unknown values. */
+export function statusBadge(status: string): string {
+  return STATUS_BADGE[status.trim().toLowerCase()] ?? STATUS_BADGE_FALLBACK;
 }
 
 /**

@@ -76,10 +76,10 @@ Return the Perforce commit/edge/replica topology snapshot with replication lag, 
   - Each `ServerNode` includes `id`, `name`, `role` (`commit-server` | `edge-server` | `forwarding-replica` | `build-replica`), `region`, `address`, `version`, `status` (`healthy` | `degraded` | `offline`), `parentId`, `replicationLagMs`, `activeUsers`, `activeCommands`, `uptimeSeconds`, `cpuPercent`, and `memoryPercent`.
 
 The three list tools (`p4_list_depots`, `p4_list_streams`, `p4_list_changes`)
-query **every configured commit server** and attribute each returned entity to
-the commit server it came from via `commitServer`. Each tool also accepts an
-optional `commitServer` argument (one `ServerID` or several comma-separated) to
-narrow the fan-out to specific commit servers.
+and `p4_describe_change` query **every configured commit server** and attribute
+each returned entity to the commit server it came from via `commitServer`.
+Each tool also accepts an optional `commitServer` argument (one `ServerID` or
+several comma-separated) to narrow the fan-out to specific commit servers.
 
 ### `p4_list_depots`
 
@@ -127,6 +127,35 @@ number) across commit servers before `limit` is applied.
 
 Non-string `depot` or `commitServer` arguments are rejected with JSON-RPC error
 `-32602` (invalid params).
+
+### `p4_describe_change`
+
+Return the read-only `p4 describe -s <change>` detail for one changelist,
+fan-out in parallel across every configured commit server. Changelist numbers
+are independent per commit server, so a change number reported by several
+servers returns one entry per server, each attributed with its
+`(commitGroup, serverId)` composite identity. Servers that do not report the
+change are skipped silently; servers that deny the command (restricted
+`p4 describe` access) are skipped as long as at least one server succeeds —
+the call fails with `-32003` only when every selected commit server reports an
+explicit permission denial.
+
+- **Input schema:**
+
+  | Argument | Type | Required | Description |
+  | --- | --- | --- | --- |
+  | `change` | integer | yes | Changelist number (positive integer >= 1). |
+  | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit the fan-out to those commit servers. |
+
+- **Output:** JSON array of change details, each with `commitServer`,
+  `commitGroup`, `serverId`, `change`, `time` (unix epoch seconds; `null` when
+  omitted), `user`, `client`, `status` (`null` when omitted), `changeType`
+  (`null` when not reported), `description` (multiline-safe),
+  `affectedFileCount` (`null` when omitted), and `affectedFiles` — an array of
+  `{ action, depotFile, rev }` entries in the order `p4` reported them.
+
+A missing, zero, negative, or non-integer `change` argument is rejected with
+JSON-RPC error `-32602` (invalid params).
 
 ## Example `curl` requests
 
@@ -265,6 +294,35 @@ curl -s http://localhost:3001/mcp \
     "id": 8,
     "method": "tools/call",
     "params": { "name": "p4_list_changes", "arguments": { "limit": 10, "depot": "game" } }
+  }'
+```
+
+### Call `p4_describe_change`
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 10,
+    "method": "tools/call",
+    "params": { "name": "p4_describe_change", "arguments": { "change": 48231 } }
+  }'
+```
+
+### Call `p4_describe_change` (filtered by commit server)
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 11,
+    "method": "tools/call",
+    "params": {
+      "name": "p4_describe_change",
+      "arguments": { "change": 48231, "commitServer": "commit-us-west" }
+    }
   }'
 ```
 

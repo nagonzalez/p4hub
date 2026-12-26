@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  affectedFileMatchesQuery,
   changeMatchesQuery,
   commitServerIdentities,
   commitServerMatches,
@@ -10,11 +11,19 @@ import {
   formatUptime,
   clientMatchesQuery,
   groupMatchesQuery,
+  statusBadge,
   streamKind,
   uniqueCommitServers,
   userMatchesQuery,
 } from './utils';
-import type { Changelist, ClientWorkspace, P4Group, P4User, Stream } from './types';
+import type {
+  ChangeAffectedFile,
+  Changelist,
+  ClientWorkspace,
+  P4Group,
+  P4User,
+  Stream,
+} from './types';
 
 describe('formatters', () => {
   it('formats uptime across minutes, hours, and days', () => {
@@ -268,6 +277,57 @@ describe('groupMatchesQuery', () => {
     const sparse = group({ user: null, maxMemory: null, isOwner: null });
     expect(groupMatchesQuery(sparse, 'gamedevs')).toBe(true);
     expect(groupMatchesQuery(sparse, 'gamedevs-owner')).toBe(false);
+  });
+});
+
+describe('affectedFileMatchesQuery', () => {
+  const file = (overrides: Partial<ChangeAffectedFile> = {}): ChangeAffectedFile => ({
+    action: 'integrate',
+    depotFile: '//game/main/assets/asset_031.tif#1/release',
+    rev: '1/release',
+    ...overrides,
+  });
+
+  it('matches every affected file when the query is empty or blank', () => {
+    expect(affectedFileMatchesQuery(file(), '')).toBe(true);
+    expect(affectedFileMatchesQuery(file(), '   ')).toBe(true);
+  });
+
+  it('matches action, depot path, and revision case-insensitively', () => {
+    const entry = file();
+    expect(affectedFileMatchesQuery(entry, 'INTEGRATE')).toBe(true);
+    expect(affectedFileMatchesQuery(entry, 'asset_031')).toBe(true);
+    expect(affectedFileMatchesQuery(entry, 'release')).toBe(true);
+    expect(affectedFileMatchesQuery(entry, '//game/')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(affectedFileMatchesQuery(file(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates files with missing optional fields', () => {
+    const sparse = file({ depotFile: null, rev: null });
+    expect(affectedFileMatchesQuery(sparse, 'integrate')).toBe(true);
+    expect(affectedFileMatchesQuery(sparse, 'asset')).toBe(false);
+  });
+});
+
+describe('statusBadge', () => {
+  it('resolves known changelist statuses to their badge tones', () => {
+    expect(statusBadge('submitted')).toContain('emerald');
+    expect(statusBadge('pending')).toContain('amber');
+    expect(statusBadge('new')).toContain('amber');
+    expect(statusBadge('suspended')).toContain('rose');
+    expect(statusBadge('deleted')).toContain('rose');
+  });
+
+  it('is case- and whitespace-tolerant', () => {
+    expect(statusBadge('  SUBMITTED ')).toBe(statusBadge('submitted'));
+  });
+
+  it('falls back to a neutral tone for unknown or empty statuses', () => {
+    expect(statusBadge('shelved')).toContain('slate');
+    expect(statusBadge('')).toContain('slate');
   });
 });
 

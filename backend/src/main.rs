@@ -30,6 +30,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/depots", get(api::depots))
         .route("/api/v1/streams", get(api::streams))
         .route("/api/v1/changes", get(api::changes))
+        .route("/api/v1/changes/{id}", get(api::change_detail))
         .route("/api/v1/users", get(api::users))
         .route("/api/v1/clients", get(api::clients))
         .route("/api/v1/groups", get(api::groups))
@@ -150,6 +151,7 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["depotsSecs"], 60);
         assert_eq!(json["cache"]["ttls"]["streamsSecs"], 30);
         assert_eq!(json["cache"]["ttls"]["changesSecs"], 10);
+        assert_eq!(json["cache"]["ttls"]["changeDetailSecs"], 30);
         assert_eq!(json["cache"]["ttls"]["usersSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["clientsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["groupsSecs"], 300);
@@ -229,6 +231,25 @@ mod tests {
         assert_eq!(res.headers()["x-cache"], "BYPASS");
         // Filtered and unfiltered group queries are distinct cache keys.
         let res = get(app.clone(), "/api/v1/groups?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+
+        // Change details carry the same cache semantics, including
+        // ?refresh=true and per-changelist cache keys.
+        let res = get(app.clone(), "/api/v1/changes/48231").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/changes/48231").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/changes/48231?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        // A different changelist number is a distinct cache key.
+        let res = get(app.clone(), "/api/v1/changes/48220").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        // Filtered and unfiltered detail queries are distinct cache keys.
+        let res = get(
+            app.clone(),
+            "/api/v1/changes/48231?commitServer=commit-us-west",
+        )
+        .await;
         assert_eq!(res.headers()["x-cache"], "MISS");
     }
 
@@ -443,7 +464,7 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 10);
 
         let call_req = Request::builder()
             .method("POST")
@@ -738,6 +759,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changes_detail_endpoint_returns_mock_change_detail_with_full_field_set() {
+        let res = get(test_app(), "/api/v1/changes/48231").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let details = json.as_array().unwrap();
+        assert_eq!(details.len(), 1);
+
+        let detail = &details[0];
+        assert_eq!(detail["change"], 48_231);
+        assert_eq!(detail["time"], 1_740_086_400);
+        assert_eq!(detail["user"], "alice");
+        assert_eq!(detail["client"], "alice_game_ws");
+        assert_eq!(detail["status"], "submitted");
+        assert_eq!(detail["changeType"], "public");
+        // Multiline descriptions survive the describe mapping untouched.
+        assert!(detail["description"].as_str().unwrap().contains('\n'));
+        // Composite commit-server identity.
+        assert_eq!(detail["commitServer"], "commit-us-west");
+        assert_eq!(detail["commitGroup"], "commit-us-west");
+        assert_eq!(detail["serverId"], "commit-us-west");
+        // The complete affected-file field set.
+        assert_eq!(detail["affectedFileCount"], 3);
+        let files = detail["affectedFiles"].as_array().unwrap();
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0]["action"], "add");
+        assert_eq!(
+            files[0]["depotFile"],
+            "//game/main/assets/asset_031.tif#1/none"
+        );
+        assert_eq!(files[0]["rev"], "None");
+        assert_eq!(files[1]["action"], "edit");
+        assert_eq!(files[2]["action"], "integrate");
+    }
+
+    #[tokio::test]
+    async fn changes_detail_endpoint_returns_details_for_every_commit_server_reporting_the_change()
+    {
+        // Changelist 48220 exists on both mock commit servers (independent
+        // numbering): the fan-out returns one attributed detail per server.
+        let res = get(test_app(), "/api/v1/changes/48220").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let details = json.as_array().unwrap();
+        assert_eq!(details.len(), 2);
+        let servers: Vec<&str> = details
+            .iter()
+            .map(|detail| detail["commitServer"].as_str().unwrap())
+            .collect();
+        assert_eq!(servers, vec!["commit-us-west", "commit-eu-central"]);
+        for detail in details {
+            assert_eq!(detail["commitGroup"], detail["commitServer"]);
+            assert_eq!(detail["serverId"], detail["commitServer"]);
+            assert!(!detail["affectedFiles"].as_array().unwrap().is_empty());
+        }
+        // The two servers report different content for the same number.
+        assert_ne!(details[0]["user"], details[1]["user"]);
+    }
+
+    #[tokio::test]
+    async fn changes_detail_endpoint_supports_commit_server_filter() {
+        // 48231 lives on commit-us-west only; filtering to the other server
+        // is a normal empty result.
+        let res = get(
+            test_app(),
+            "/api/v1/changes/48231?commitServer=commit-eu-central",
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 0);
+
+        let res = get(
+            test_app(),
+            "/api/v1/changes/48231?commitServer=commit-us-west",
+        )
+        .await;
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 1);
+
+        // The shared number 48220 narrows to one detail per matching server,
+        // accepting either the ServerID or the p4 server name.
+        let res = get(
+            test_app(),
+            "/api/v1/changes/48220?commitServer=p4-commit-02",
+        )
+        .await;
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let details = json.as_array().unwrap();
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0]["commitServer"], "commit-eu-central");
+    }
+
+    #[tokio::test]
+    async fn changes_detail_endpoint_rejects_invalid_change_ids() {
+        // Malformed, zero, and negative change ids are client errors, not p4
+        // faults: they must never reach `p4 describe -s`.
+        for id in ["abc", "0", "1.5", "-1"] {
+            let res = get(test_app(), &format!("/api/v1/changes/{id}")).await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "id {id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn changes_detail_endpoint_returns_empty_for_unknown_change() {
+        let res = get(test_app(), "/api/v1/changes/999999").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
     async fn changes_endpoint_rejects_zero_limit_and_caps_oversized_limits() {
         let zero = test_app()
             .oneshot(
@@ -917,6 +1055,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_p4_describe_change_tool_works() {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_describe_change",
+                        "arguments": { "change": 48231 }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        assert!(body_json["error"].is_null(), "{body_json:?}");
+        let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
+        let details: Value = serde_json::from_str(text).unwrap();
+        let details = details.as_array().unwrap();
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0]["change"], 48_231);
+        assert_eq!(details[0]["commitServer"], "commit-us-west");
+        assert!(text.contains("alice"));
+        assert!(!details[0]["affectedFiles"].as_array().unwrap().is_empty());
+
+        // The `commitServer` argument narrows the fan-out: 48231 lives on
+        // commit-us-west only, so filtering to the other server is empty.
+        let filtered_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_describe_change",
+                        "arguments": { "change": 48231, "commitServer": "commit-eu-central" }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let filtered_res = test_app().oneshot(filtered_req).await.unwrap();
+        let filtered_body = to_bytes(filtered_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let filtered_json: Value = serde_json::from_slice(&filtered_body).unwrap();
+        let text = filtered_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_p4_describe_change_tool_validates_change() {
+        // A missing, zero, negative, or non-integer `change` must fail with
+        // -32602 instead of reaching `p4 describe -s`.
+        for arguments in [
+            json!({}),
+            json!({ "change": 0 }),
+            json!({ "change": -1 }),
+            json!({ "change": "48231" }),
+            json!({ "change": true }),
+            json!({ "change": 48231.5 }),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_describe_change", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            let body_json: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body_json["error"]["code"], -32602, "{arguments:?}");
+            assert!(body_json["result"].is_null());
+        }
+    }
+
+    #[tokio::test]
     async fn changes_endpoint_supports_commit_server_filter() {
         let us_west = test_app()
             .oneshot(
@@ -1089,6 +1332,14 @@ mod tests {
             ("p4_list_groups", json!({ "commitServer": 123 })),
             ("p4_list_groups", json!({ "commitGroup": ["commit-a"] })),
             ("p4_list_groups", json!({ "commitServer": null })),
+            (
+                "p4_describe_change",
+                json!({ "change": 48231, "commitServer": 123 }),
+            ),
+            (
+                "p4_describe_change",
+                json!({ "change": 48231, "commitGroup": ["commit-a"] }),
+            ),
         ] {
             let req = Request::builder()
                 .method("POST")
@@ -1188,6 +1439,7 @@ mod tests {
             "p4_list_depots",
             "p4_list_streams",
             "p4_list_changes",
+            "p4_describe_change",
             "p4_list_users",
             "p4_list_clients",
             "p4_list_groups",
