@@ -2,6 +2,7 @@ import type {
   Changelist,
   ClientWorkspace,
   MonitorProcess,
+  P4Group,
   P4User,
   ServerRole,
   Stream,
@@ -98,6 +99,17 @@ export function clientMatchesQuery(client: ClientWorkspace, query: string): bool
     (client.root?.toLowerCase().includes(needle) ?? false) ||
     (client.stream?.toLowerCase().includes(needle) ?? false) ||
     client.description.toLowerCase().includes(needle)
+  );
+}
+
+/** Case-insensitive group search across the group name and the optional user tag. */
+export function groupMatchesQuery(group: P4Group, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    group.group.toLowerCase().includes(needle) ||
+    (group.user?.toLowerCase().includes(needle) ?? false)
   );
 }
 

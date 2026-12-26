@@ -383,6 +383,52 @@ pub struct ClientWorkspace {
     pub access: Option<i64>,
 }
 
+/// A Perforce group as reported by `p4 -ztag groups`, tagged with the commit
+/// server that reported it.
+///
+/// Mirrors the complete field set real `p4 -ztag groups` output reports:
+/// `group`, `maxResults`, `maxScanRows`, `maxLockTime`, `maxOpenFiles`,
+/// `timeout`, `passwordTimeout`, `isSubGroup`, `isOwner`, and `isUser`. The
+/// `Option` fields (`maxMemory`, `user`, ...) are those only some server
+/// versions/configurations (e.g. LDAP-backed groups) report.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct P4Group {
+    /// Commit server that reported this group (`ServerID` / commit root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this group's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this group.
+    pub server_id: String,
+    /// Group name reported by `p4 -ztag groups` (`group`).
+    pub group: String,
+    /// Maximum results reported for this group (`maxResults`); optional.
+    pub max_results: Option<i64>,
+    /// Maximum scan rows reported for this group (`maxScanRows`); optional.
+    pub max_scan_rows: Option<i64>,
+    /// Maximum lock time in seconds (`maxLockTime`); optional.
+    pub max_lock_time: Option<i64>,
+    /// Maximum open files reported for this group (`maxOpenFiles`); optional.
+    pub max_open_files: Option<i64>,
+    /// Idle timeout in seconds (`timeout`); optional.
+    pub timeout: Option<i64>,
+    /// Password timeout in hours (`passwordTimeout`); optional.
+    pub password_timeout: Option<i64>,
+    /// Whether this group is a subgroup (`isSubGroup`); optional.
+    pub is_sub_group: Option<bool>,
+    /// Owner role flag reported by the server (`isOwner`); optional.
+    pub is_owner: Option<bool>,
+    /// User role flag reported by the server (`isUser`); optional.
+    pub is_user: Option<bool>,
+    /// Maximum memory reported for this group (`maxMemory`); only reported by
+    /// some server versions/configurations.
+    pub max_memory: Option<i64>,
+    /// User associated with this group (`user`, e.g. an LDAP-bound account);
+    /// only reported by some server versions/configurations.
+    pub user: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -690,6 +736,13 @@ pub trait P4Client: Send + Sync {
         &self,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<ClientWorkspace>, P4Error>;
+    /// Lists Perforce groups across every configured commit server, each
+    /// attributed to the commit server that reported it.
+    ///
+    /// `commit_servers` optionally limits the fan-out to the given commit
+    /// server identifiers; `None` queries every configured server.
+    async fn list_groups(&self, commit_servers: Option<&[String]>)
+        -> Result<Vec<P4Group>, P4Error>;
     /// Persists a new `commitGroup` display label for a commit server via
     /// `p4 property -a -n p4hub.commitGroup -v <new_commit_group>`.
     async fn set_commit_group(

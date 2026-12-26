@@ -5,7 +5,7 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
     validate_commit_group_label, validate_depot_name, Changelist, ClientWorkspace, Depot,
-    HealthStatus, MonitorProcess, P4Client, P4Error, P4User, ServerNode, ServerRole,
+    HealthStatus, MonitorProcess, P4Client, P4Error, P4Group, P4User, ServerNode, ServerRole,
     SetCommitGroupResult, Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
@@ -1001,6 +1001,41 @@ fn is_permission_error(err: &P4Error) -> bool {
     .any(|needle| message.contains(needle))
 }
 
+/// Maps one `p4 -ztag groups` record onto a typed [`P4Group`], preserving
+/// every field reported by real `p4 -ztag groups` output.
+///
+/// Some tags (`maxMemory`, `user`, ...) are only reported by certain server
+/// versions/configurations, so those stay optional. Records without a `group`
+/// name are skipped. [`P4Group::commit_server`] is stamped by the
+/// multi-commit fan-out in [`P4Client::list_groups`](super::P4Client::list_groups).
+pub fn group_from_record(record: &HashMap<String, String>) -> Option<P4Group> {
+    let group = ztag_field(record, &["group", "Group"])?.to_string();
+    Some(P4Group {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        group,
+        max_results: ztag_field(record, &["maxResults", "MaxResults"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        max_scan_rows: ztag_field(record, &["maxScanRows", "MaxScanRows"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        max_lock_time: ztag_field(record, &["maxLockTime", "MaxLockTime"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        max_open_files: ztag_field(record, &["maxOpenFiles", "MaxOpenFiles"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        timeout: ztag_field(record, &["timeout", "Timeout"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        password_timeout: ztag_field(record, &["passwordTimeout", "PasswordTimeout"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        is_sub_group: ztag_bool(ztag_field(record, &["isSubGroup", "IsSubGroup"])),
+        is_owner: ztag_bool(ztag_field(record, &["isOwner", "IsOwner"])),
+        is_user: ztag_bool(ztag_field(record, &["isUser", "IsUser"])),
+        max_memory: ztag_field(record, &["maxMemory", "MaxMemory"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        user: ztag_field(record, &["user", "User"]).map(str::to_string),
+    })
+}
+
 /// True when `version` carries a real server version rather than the
 /// `"unknown"` placeholder (or an empty value) reported before a
 /// `p4 -ztag info` enrichment ran.
@@ -1452,6 +1487,83 @@ impl P4Client for CliP4Client {
         Ok(clients)
     }
 
+    /// Runs `p4 -ztag groups` concurrently across every configured commit
+    /// server (Parallelize-First) and merges the results, tagging each group
+    /// with the `ServerID` of the connection it came from.
+    ///
+    /// A server that connects successfully but denies `p4 groups` (protected
+    /// installations, non-super/admin connections) is logged and skipped
+    /// rather than failing the whole request, so one server's permission gap
+    /// never hides the other servers' groups. `info` probe failures still
+    /// propagate (see [`CliP4Client::commit_server_targets`]) so
+    /// `?commitServer=` filters never silently degrade into empty results.
+    async fn list_groups(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<P4Group>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            queries.spawn(async move {
+                let outcome = client.run_ztag(target.port.as_deref(), &["groups"]).await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(
+                joined.map_err(|err| {
+                    P4Error::CommandFailed(format!("p4 groups probe failed: {err}"))
+                })?,
+            );
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut groups = Vec::new();
+        let mut seen = HashSet::new();
+        for (_, target, outcome) in ordered {
+            let records = match outcome {
+                Ok(records) => records,
+                Err(err) => {
+                    // Insufficient permissions (or any per-server failure)
+                    // must not break the other commit servers: log and skip.
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag groups failed; skipping this commit server"
+                    );
+                    continue;
+                }
+            };
+            for record in &records {
+                let Some(mut group) = group_from_record(record) else {
+                    continue;
+                };
+                group.commit_server.clone_from(&target.id);
+                group.commit_group.clone_from(&target.commit_group);
+                group.server_id.clone_from(&target.id);
+                // One server can report a group name only once; other commit
+                // servers legitimately report the same name.
+                if seen.insert((target.id.clone(), group.group.clone())) {
+                    groups.push(group);
+                }
+            }
+        }
+        Ok(groups)
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -1555,10 +1667,11 @@ fn resolve_commit_group_target<'a>(
 mod tests {
     use super::{
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
-        depot_from_record, is_permission_error, is_property_permission_error, monitor_from_record,
-        node_from_info, parse_ztag, resolve_commit_group_target, server_node_from_record,
-        server_role_from_service_token, server_role_from_services, server_role_from_type,
-        stream_from_record, user_from_record, CommitServerTarget, HealthStatus, ServerRole,
+        depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
+        monitor_from_record, node_from_info, parse_ztag, resolve_commit_group_target,
+        server_node_from_record, server_role_from_service_token, server_role_from_services,
+        server_role_from_type, stream_from_record, user_from_record, CommitServerTarget,
+        HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -2350,6 +2463,71 @@ Reviewed-by: QA. Fixes #4812.
         assert!(!is_permission_error(&P4Error::CommandFailed(
             "p4: Command not found.".to_string()
         )));
+    }
+
+    /// Realistic `p4 -ztag groups` fixture: one fully populated group and one
+    /// group omitting the optional `maxMemory`/`user` tags some server
+    /// versions/configurations do not report, shaped like verbatim server
+    /// output.
+    const GROUPS_FIXTURE: &str = "\
+... group gamedevs
+... maxResults 50000
+... maxScanRows 1000
+... maxLockTime 120
+... maxOpenFiles 100
+... timeout 300
+... passwordTimeout 0
+... isSubGroup false
+... isOwner true
+... isUser false
+... maxMemory 0
+... user gamedevs-owner
+
+... group ci-builders
+... maxResults 50000
+... maxScanRows 1000
+... maxLockTime 120
+... maxOpenFiles 100
+... timeout 300
+... passwordTimeout 0
+... isSubGroup false
+... isOwner false
+... isUser false
+";
+
+    #[test]
+    fn parses_ztag_group_records() {
+        let records = parse_ztag(GROUPS_FIXTURE);
+        assert_eq!(records.len(), 2);
+
+        let gamedevs = group_from_record(&records[0]).expect("gamedevs");
+        assert_eq!(gamedevs.group, "gamedevs");
+        assert_eq!(gamedevs.max_results, Some(50_000));
+        assert_eq!(gamedevs.max_scan_rows, Some(1_000));
+        assert_eq!(gamedevs.max_lock_time, Some(120));
+        assert_eq!(gamedevs.max_open_files, Some(100));
+        assert_eq!(gamedevs.timeout, Some(300));
+        assert_eq!(gamedevs.password_timeout, Some(0));
+        assert_eq!(gamedevs.is_sub_group, Some(false));
+        assert_eq!(gamedevs.is_owner, Some(true));
+        assert_eq!(gamedevs.is_user, Some(false));
+        assert_eq!(gamedevs.max_memory, Some(0));
+        assert_eq!(gamedevs.user.as_deref(), Some("gamedevs-owner"));
+
+        // Optional tags some servers omit for other groups stay `None`
+        // instead of failing the record.
+        let builders = group_from_record(&records[1]).expect("ci-builders");
+        assert_eq!(builders.group, "ci-builders");
+        assert_eq!(builders.max_results, Some(50_000));
+        assert_eq!(builders.is_owner, Some(false));
+        assert_eq!(builders.max_memory, None);
+        assert_eq!(builders.user, None);
+    }
+
+    #[test]
+    fn group_from_record_skips_records_without_a_group_name() {
+        let record = HashMap::from([("maxResults".to_string(), "50000".to_string())]);
+        assert!(group_from_record(&record).is_none());
     }
 
     /// Realistic `p4 -ztag servers` fixture: one commit server, one edge, one
@@ -3563,6 +3741,20 @@ esac"#
     '... Stream //tools/main' '... ServerID commit-b' ;;
   esac
   ;;
+*groups*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... group gamedevs' '... maxResults 50000' '... maxScanRows 1000' \
+    '... maxLockTime 120' '... maxOpenFiles 100' '... timeout 300' \
+    '... passwordTimeout 0' '... isSubGroup false' '... isOwner true' \
+    '... isUser false' '... maxMemory 0' ;;
+  *) printf '%s\n' \
+    '... group tools-team' '... maxResults 50000' '... maxScanRows 1000' \
+    '... maxLockTime 120' '... maxOpenFiles 100' '... timeout 300' \
+    '... passwordTimeout 0' '... isSubGroup false' '... isOwner false' \
+    '... isUser false' '... user franz' ;;
+  esac
+  ;;
 esac"#,
             )
         }
@@ -3863,6 +4055,63 @@ esac"#,
                 .is_empty());
         }
 
+        /// `list_groups` shells out to `p4 -ztag groups` on every configured
+        /// commit server, tagging each group with the `ServerID` of the
+        /// connection it came from, preserving the full field set, and
+        /// honoring `commitServer` filters.
+        #[tokio::test]
+        async fn list_groups_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_p4("multi-commit-groups"));
+
+            let groups = client.list_groups(None).await.expect("groups");
+            let attributed: Vec<(&str, &str)> = groups
+                .iter()
+                .map(|group| (group.group.as_str(), group.commit_server.as_str()))
+                .collect();
+            // Results are re-ordered by configured port index, so commit-a's
+            // groups always precede commit-b's regardless of completion order.
+            assert_eq!(
+                attributed,
+                vec![("gamedevs", "commit-a"), ("tools-team", "commit-b")]
+            );
+
+            // The complete `p4 -ztag groups` field set survives parsing.
+            let gamedevs = &groups[0];
+            assert_eq!(gamedevs.max_results, Some(50_000));
+            assert_eq!(gamedevs.max_scan_rows, Some(1_000));
+            assert_eq!(gamedevs.max_lock_time, Some(120));
+            assert_eq!(gamedevs.max_open_files, Some(100));
+            assert_eq!(gamedevs.timeout, Some(300));
+            assert_eq!(gamedevs.password_timeout, Some(0));
+            assert_eq!(gamedevs.is_sub_group, Some(false));
+            assert_eq!(gamedevs.is_owner, Some(true));
+            assert_eq!(gamedevs.is_user, Some(false));
+            assert_eq!(gamedevs.max_memory, Some(0));
+            assert_eq!(gamedevs.user, None);
+            // Composite commit-server identity is stamped per connection.
+            assert_eq!(gamedevs.commit_group, "commit-a");
+            assert_eq!(gamedevs.server_id, "commit-a");
+
+            // `commitServer` filters narrow the fan-out; an empty filter list
+            // and unknown identifiers match nothing.
+            let filtered = client
+                .list_groups(Some(&filters("commit-b")))
+                .await
+                .expect("filtered groups");
+            let names: Vec<&str> = filtered.iter().map(|group| group.group.as_str()).collect();
+            assert_eq!(names, vec!["tools-team"]);
+            // Optional tags only some servers report parse when present.
+            assert_eq!(filtered[0].user.as_deref(), Some("franz"));
+            assert_eq!(filtered[0].max_memory, None);
+            assert!(client.list_groups(Some(&[])).await.unwrap().is_empty());
+            assert!(client
+                .list_groups(Some(&filters("commit-zzz")))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
         /// A commit server that denies `p4 clients` with a permission error
         /// (protected installation, `super`/`admin`-only restriction) must
         /// not fail the whole request while other servers succeed: the other
@@ -3957,6 +4206,38 @@ esac"#,
                 err.to_string().contains("commit-a") || err.to_string().contains("commit-b"),
                 "error should name the failing commit server: {err}"
             );
+        }
+
+        /// A commit server that denies `p4 groups` (protected installation,
+        /// non-super/admin connection) must not fail the whole request: the
+        /// other commit servers' groups are still returned.
+        #[tokio::test]
+        async fn list_groups_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "groups-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*groups*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... group gamedevs' '... maxResults 50000' '... isSubGroup false' \
+    '... isOwner true' '... isUser false' ;;
+  *) echo 'User not authorized to run this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let groups = client.list_groups(None).await.expect("groups");
+            let names: Vec<&str> = groups.iter().map(|group| group.group.as_str()).collect();
+            assert_eq!(names, vec!["gamedevs"]);
         }
 
         /// Changelists from independent commit servers are merged newest-first
