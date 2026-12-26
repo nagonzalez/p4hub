@@ -75,11 +75,14 @@ Return the Perforce commit/edge/replica topology snapshot with replication lag, 
   - `groups` — one entry per commit server, each with the `commitServer` node, its `members` (edge/forwarding/build replicas), and `memberCount`.
   - Each `ServerNode` includes `id`, `name`, `role` (`commit-server` | `edge-server` | `forwarding-replica` | `build-replica`), `region`, `address`, `version`, `status` (`healthy` | `degraded` | `offline`), `parentId`, `replicationLagMs`, `activeUsers`, `activeCommands`, `uptimeSeconds`, `cpuPercent`, and `memoryPercent`.
 
-The four list tools (`p4_list_depots`, `p4_list_streams`, `p4_list_changes`,
-`p4_list_monitor`) query **every configured commit server** and attribute each
-returned entity to the commit server it came from via `commitServer`. Each
-tool also accepts an optional `commitServer` argument (one `ServerID` or
-several comma-separated) to narrow the fan-out to specific commit servers.
+The list tools (`p4_list_depots`, `p4_list_streams`, `p4_list_changes`,
+`p4_list_monitor`, and `p4_get_triggers`) query **every configured commit
+server** and attribute each returned entity to the commit server it came
+from via `commitServer`, `commitGroup`, and `serverId`. Each tool also
+accepts an optional `commitServer` argument (one `ServerID` or several
+comma-separated) and an optional `commitGroup` argument (commit root
+`ServerID`) to narrow the fan-out to specific commit servers.
+
 
 ### `p4_list_depots`
 
@@ -125,6 +128,29 @@ number) across commit servers before `limit` is applied.
 
 - **Output:** JSON array of changelists, each with `commitServer`, `change`, `time` (unix epoch seconds; `null` only when `p4` omits the field), `user`, `client`, `status`, `changeType` (`null` when not reported), `path` (`null` when not reported), and `description` (multiline-safe).
 
+### `p4_get_triggers`
+
+List the read-only Perforce triggers table across every configured commit
+server (via `p4 -ztag triggers -o`, never mutating), each trigger attributed
+to the commit server it lives on. Entries are returned in table order, one per
+`TriggersN` line of the spec; a trigger name may repeat across multiple path
+mappings and every entry is preserved. A commit server that rejects the
+privileged `triggers` command is skipped gracefully so the remaining commit
+servers still report their triggers.
+
+
+- **Input schema:**
+
+  | Argument | Type | Required | Description |
+  | --- | --- | --- | --- |
+  | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit triggers to those commit servers. |
+  | `commitGroup` | string | no | Optional commit group (commit root `ServerID`) to limit triggers to that commit group. |
+
+- **Output:** JSON array of triggers, each with `commitServer`, `commitGroup`, `serverId`, `index` (position in the commit server's triggers table), `name`, `triggerType` (e.g. `change-commit`, `change-content`, `form-in`, `spec-init`), `path`, `command` (empty when the entry carries no command), and `raw` (the original `TriggersN` spec line).
+
+Non-string `depot`, `commitServer`, or `commitGroup` arguments are rejected
+with JSON-RPC error `-32602` (invalid params).
+
 ### `p4_list_monitor`
 
 List monitored Perforce server processes (strictly read-only
@@ -136,6 +162,7 @@ servers that refuse `p4 monitor show` (e.g. without `super` or `admin`
 privileges) are skipped individually so the other servers' results survive;
 the tool only fails when every configured commit server failed (a healthy
 server reporting zero processes returns an empty list).
+
 
 - **Input schema:**
 
@@ -384,7 +411,7 @@ curl -s http://localhost:3001/mcp \
   }'
 ```
 
-### Call `p4_get_license` (filtered by commit server)
+### Call `p4_get_triggers`
 
 ```bash
 curl -s http://localhost:3001/mcp \
@@ -392,6 +419,22 @@ curl -s http://localhost:3001/mcp \
   -d '{
     "jsonrpc": "2.0",
     "id": 10,
+    "method": "tools/call",
+    "params": {
+      "name": "p4_get_triggers",
+      "arguments": { "commitServer": "commit-us-west" }
+    }
+  }'
+```
+
+### Call `p4_get_license` (filtered by commit server)
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 11,
     "method": "tools/call",
     "params": {
       "name": "p4_get_license",
@@ -407,7 +450,7 @@ curl -s http://localhost:3001/mcp \
   -H 'Content-Type: application/json' \
   -d '{
     "jsonrpc": "2.0",
-    "id": 11,
+    "id": 12,
     "method": "tools/call",
     "params": { "name": "p4_get_license", "arguments": {} }
   }'
@@ -420,7 +463,7 @@ curl -s http://localhost:3001/mcp \
   -H 'Content-Type: application/json' \
   -d '{
     "jsonrpc": "2.0",
-    "id": 12,
+    "id": 13,
     "method": "tools/call",
     "params": {
       "name": "p4_list_monitor",
