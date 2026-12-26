@@ -45,6 +45,14 @@ type CellValue = string | number | boolean | null | undefined;
 export interface InspectorTableProps<T> {
   /** All loaded rows (before client-side search/sorting). */
   rows: readonly T[];
+  /**
+   * Size of the unfiltered dataset, used for the `X of N` count and to decide
+   * between the true-empty state (`emptyTitle`/`emptyHint`) and the filtered
+   * empty state (`filteredEmptyMessage`). Defaults to `rows.length`; views
+   * that filter rows before passing them (e.g. by commit-server pill) must
+   * pass the pre-filter length here.
+   */
+  totalRows?: number;
   /** Declarative column definitions rendered left-to-right. */
   columns: readonly InspectorColumn<T>[];
   /** Stable React row key; defaults to the row index. */
@@ -110,11 +118,12 @@ function formatCellValue(value: CellValue): ReactNode {
   return value;
 }
 
-/** Compares two cell values: numbers numerically, everything else by locale. */
+/**
+ * Compares two non-null cell values: numbers numerically, everything else by
+ * locale. Null/undefined handling lives in the sort comparator so it can stay
+ * direction-independent (missing values always sort last).
+ */
 function compareCellValues(a: CellValue, b: CellValue): number {
-  // Missing values always sort last, in either direction.
-  if (a === null || a === undefined) return b === null || b === undefined ? 0 : 1;
-  if (b === null || b === undefined) return -1;
   if (typeof a === 'number' && typeof b === 'number') return a - b;
   return String(a).localeCompare(String(b), undefined, { numeric: true });
 }
@@ -122,12 +131,17 @@ function compareCellValues(a: CellValue, b: CellValue): number {
 /**
  * Escapes and serializes CSV rows: quotes are doubled and any field
  * containing commas, quotes, or line breaks is wrapped in double quotes.
+ * String fields starting with `=`, `+`, `-`, or `@` are prefixed with a
+ * single quote to neutralize spreadsheet formula injection (numeric values
+ * are exempt, so legitimate negative numbers stay intact).
  */
 export function toCsv(headers: readonly string[], rows: readonly (readonly CellValue[])[]): string {
   const escape = (value: CellValue): string => {
     if (value === null || value === undefined) return '';
     const text = String(value);
-    return /[",\n\r]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+    const safe =
+      typeof value === 'number' || !/^[=+\-@]/.test(text) ? text : `'${text}`;
+    return /[",\n\r]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe;
   };
   const lines = [headers.map(escape).join(',')];
   for (const row of rows) {
@@ -177,6 +191,7 @@ const COMMIT_SERVER_KEY = '__commitServer';
  */
 export default function InspectorTable<T>({
   rows,
+  totalRows: totalRowsProp,
   columns,
   rowKey,
   title,
@@ -207,6 +222,9 @@ export default function InspectorTable<T>({
     rows as readonly CommitServerIdentity[],
   ).length > 1;
   const withCommitServer = showCommitServer ?? multiServer;
+  // The unfiltered dataset size drives the `X of N` count and the empty-state
+  // decision, so views pre-filtering rows (e.g. by commit server) stay correct.
+  const totalRows = totalRowsProp ?? rows.length;
 
   const allColumns: readonly InspectorColumn<T>[] = useMemo(() => {
     if (!withCommitServer) return columns;
@@ -220,7 +238,10 @@ export default function InspectorTable<T>({
       ),
     };
     // Attribution sits right after the primary column, matching every view.
-    return [columns[0], commitServerColumn, ...columns.slice(1)];
+    // Guard against an empty column list so no `undefined` cell is inserted.
+    return columns.length === 0
+      ? [commitServerColumn]
+      : [columns[0], commitServerColumn, ...columns.slice(1)];
   }, [columns, withCommitServer]);
 
   const query = search.trim().toLowerCase();
@@ -245,9 +266,17 @@ export default function InspectorTable<T>({
     if (!column || column.sortable !== true) return filtered;
     const direction = sort.dir === 'asc' ? 1 : -1;
     // Array.prototype.sort is stable, so ties keep their original order.
-    return [...filtered].sort((a, b) =>
-      direction * compareCellValues(cellValue(column, a), cellValue(column, b)),
-    );
+    // Missing values are placed last in *either* direction, so null/undefined
+    // is resolved before the sort direction is applied to real values.
+    return [...filtered].sort((a, b) => {
+      const aValue = cellValue(column, a);
+      const bValue = cellValue(column, b);
+      if (aValue === null || aValue === undefined) {
+        return bValue === null || bValue === undefined ? 0 : 1;
+      }
+      if (bValue === null || bValue === undefined) return -1;
+      return direction * compareCellValues(aValue, bValue);
+    });
   }, [filtered, sort, allColumns]);
 
   const toggleSort = (key: string) => {
@@ -398,7 +427,7 @@ export default function InspectorTable<T>({
               {title}
             </h2>
             <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-400">
-              {sorted.length} of {rows.length}
+              {sorted.length} of {totalRows}
             </span>
           </div>
 
@@ -443,9 +472,9 @@ export default function InspectorTable<T>({
           ) : (
             <div className="space-y-1">
               <p className="text-sm text-slate-500 dark:text-slate-400">
-                {rows.length === 0 ? emptyTitle : filteredEmptyMessage}
+                {totalRows === 0 ? emptyTitle : filteredEmptyMessage}
               </p>
-              {rows.length === 0 && emptyHint && (
+              {totalRows === 0 && emptyHint && (
                 <p className="text-xs text-slate-400 dark:text-slate-500">{emptyHint}</p>
               )}
             </div>

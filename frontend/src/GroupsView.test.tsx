@@ -206,6 +206,31 @@ describe('GroupsView', () => {
     expect(screen.getByText(/super\/admin/)).toBeInTheDocument();
   });
 
+  it('shows the filtered empty state when a commit server pill excludes every row', async () => {
+    // The loaded dataset has a row (totalRows > 0), but the selected pill
+    // matches none of them client-side: the filtered message must render
+    // instead of the super/admin empty state, and the `0 of 1` denominator
+    // must stay intact.
+    mockFetch(
+      jsonResponse([makeGroup({ commitServer: 'p4-commit-01', group: 'gamedevs' })]),
+    );
+    const user = userEvent.setup();
+    render(<GroupsView />);
+
+    await waitFor(() => expect(screen.getByText('gamedevs')).toBeInTheDocument());
+    expect(screen.getByText('1 of 1')).toBeInTheDocument();
+
+    // The topology exposes p4-commit-02 as a selectable pill even though no
+    // loaded group belongs to it; selecting it excludes every visible row.
+    await user.click(screen.getByRole('button', { name: 'p4-commit-02' }));
+
+    expect(
+      await screen.findByText('No groups match the current search or commit server filter.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('No Perforce groups found.')).not.toBeInTheDocument();
+    expect(screen.getByText('0 of 1')).toBeInTheDocument();
+  });
+
   it('shows an error banner when the groups endpoint fails', async () => {
     mockFetch(jsonResponse({ error: 'boom' }, false, 500));
     render(<GroupsView />);

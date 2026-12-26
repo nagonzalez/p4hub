@@ -243,6 +243,9 @@ export default function UpgradesView() {
   return (
     <InspectorTable
       rows={visibleSteps}
+      // Unfiltered dataset size keeps the `X of N` count and empty-state
+      // selection correct while the commit-server pills narrow the rows.
+      totalRows={steps.length}
       columns={UPGRADE_COLUMNS}
       // Step names are not unique (deprecated placeholder steps repeat), so
       // the row key includes the row index.

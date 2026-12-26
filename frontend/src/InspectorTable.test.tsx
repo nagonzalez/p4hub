@@ -155,6 +155,67 @@ describe('InspectorTable', () => {
     ).toBeInTheDocument();
   });
 
+  it('shows the filtered empty state when rows are pre-filtered to zero but data exists', async () => {
+    // Simulates a commit-server pill filter that excludes every loaded row:
+    // `totalRows` stays non-zero, so the filtered message (not emptyTitle /
+    // super-admin emptyHint) renders and the `X of N` denominator is intact.
+    render(
+      <InspectorTable
+        rows={[]}
+        totalRows={2}
+        columns={COUNTER_COLUMNS}
+        title="Server Counters"
+        emptyTitle="No counters found."
+        emptyHint={<>Some servers restrict <code className="font-mono">p4 counters</code>.</>}
+      />,
+    );
+
+    expect(
+      screen.getByText('No rows match the current search or commit server filter.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('No counters found.')).not.toBeInTheDocument();
+    expect(screen.queryByText(/p4 counters/)).not.toBeInTheDocument();
+    expect(screen.getByText('0 of 2')).toBeInTheDocument();
+  });
+
+  it('keeps null/undefined values sorted last in both directions', async () => {
+    const user = userEvent.setup();
+    interface SizeRow {
+      name: string;
+      size: number | null;
+      commitServer: string;
+    }
+    const sizeColumn: InspectorColumn<SizeRow>[] = [
+      { key: 'name', label: 'Name' },
+      { key: 'size', label: 'Size', sortable: true, align: 'right' },
+    ];
+    const rows: SizeRow[] = [
+      { name: 'small', size: 1, commitServer: 'p4-commit-01' },
+      { name: 'missing', size: null, commitServer: 'p4-commit-01' },
+      { name: 'large', size: 3, commitServer: 'p4-commit-01' },
+    ];
+    render(<InspectorTable rows={rows} columns={sizeColumn} title="Disk Space" />);
+
+    const sortButton = screen.getByRole('button', { name: /size/i });
+    await user.click(sortButton);
+    expect(bodyRowOrder()).toEqual(['small', 'large', 'missing']);
+
+    await user.click(sortButton);
+    expect(bodyRowOrder()).toEqual(['large', 'small', 'missing']);
+  });
+
+  it('renders only the attribution column when columns is empty', () => {
+    render(
+      <InspectorTable rows={FIXTURE_ROWS} columns={[]} title="Server Counters" />, 
+    );
+
+    const table = screen.getByRole('table');
+    expect(within(table).getByText('Commit Server')).toBeInTheDocument();
+    expect(within(table).getAllByRole('columnheader')).toHaveLength(1);
+    // Every body row renders exactly the single attribution cell.
+    expect(bodyRowOrder()).toEqual(['p4-commit-01', 'p4-commit-02']);
+  });
+
   it('surfaces the permission-error banner with endpoint and hint, hiding the table', () => {
     render(
       <InspectorTable
@@ -234,6 +295,25 @@ describe('toCsv', () => {
       '"has""quote",3',
       '"has\nnewline",4',
       ',',
+    ]);
+  });
+
+  it('neutralizes spreadsheet formula injection in string fields', () => {
+    const csv = toCsv(['Field'], [
+      ['=SUM(A1:A2)'],
+      ['+cmd'],
+      ['-text'],
+      ['@danger'],
+      // Numbers are exempt so legitimate negative values stay intact.
+      [-5],
+    ]);
+    expect(csv.split('\r\n')).toEqual([
+      'Field',
+      "'=SUM(A1:A2)",
+      "'+cmd",
+      "'-text",
+      "'@danger",
+      '-5',
     ]);
   });
 });

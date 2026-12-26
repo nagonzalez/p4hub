@@ -287,6 +287,9 @@ export default function GroupsView() {
   return (
     <InspectorTable
       rows={visibleGroups}
+      // Unfiltered dataset size keeps the `X of N` count and empty-state
+      // selection correct while the commit-server pills narrow the rows.
+      totalRows={groups.length}
       columns={GROUP_COLUMNS}
       rowKey={(group) => `${group.commitServer}:${group.group}`}
       title="Perforce Groups"
