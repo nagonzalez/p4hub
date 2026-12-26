@@ -8,7 +8,8 @@ use super::{
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
     validate_depot_name, Branch, Changelist, ClientWorkspace, Depot, HealthStatus, License,
     MonitorProcess, P4Client, P4Error, P4Group, P4User, ProtectEntry, ProtectTable, ServerNode,
-    ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, UpgradeStep, COMMIT_GROUP_PROPERTY,
+    ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep,
+    COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -682,6 +683,82 @@ fn mock_changes() -> Vec<Changelist> {
             change_type: Some("public".into()),
             path: Some("//spec/...".into()),
             description: "Regionalized spec forms for the EU content review workflow.".into(),
+        },
+    ]
+}
+
+/// Realistic triggers table fixtures for both mock commit servers, shaped
+/// like real `p4 -ztag triggers -o` output: one entry per `<name> <type>
+/// <path> <command>` table row, with official hyphenated trigger types and a
+/// repeated trigger name mapping multiple paths (entries are never
+/// deduplicated).
+fn mock_triggers() -> Vec<Trigger> {
+    vec![
+        Trigger {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            index: 0,
+            name: "change-submit-notify".into(),
+            trigger_type: "change-submit".into(),
+            path: "//game/...".into(),
+            command: "/usr/local/bin/notify-submit %a %g %p".into(),
+            raw: "change-submit-notify change-submit //game/... /usr/local/bin/notify-submit %a %g %p".into(),
+        },
+        Trigger {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            index: 1,
+            name: "pre-publish-validate".into(),
+            trigger_type: "change-content".into(),
+            path: "//engine/...".into(),
+            command: "//engine/tools/validate.sh %a".into(),
+            raw: "pre-publish-validate change-content //engine/... //engine/tools/validate.sh %a".into(),
+        },
+        Trigger {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            index: 2,
+            name: "form-in-guard".into(),
+            trigger_type: "form-in".into(),
+            path: "*".into(),
+            command: String::new(),
+            raw: "form-in-guard form-in *".into(),
+        },
+        Trigger {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            index: 0,
+            name: "change-submit-audit".into(),
+            trigger_type: "change-submit".into(),
+            path: "//tools/...".into(),
+            command: "/opt/p4/audit-submit %a %d".into(),
+            raw: "change-submit-audit change-submit //tools/... /opt/p4/audit-submit %a %d".into(),
+        },
+        Trigger {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            index: 1,
+            name: "change-submit-audit".into(),
+            trigger_type: "change-submit".into(),
+            path: "//spec/...".into(),
+            command: "/opt/p4/audit-submit %a %d".into(),
+            raw: "change-submit-audit change-submit //spec/... /opt/p4/audit-submit %a %d".into(),
+        },
+        Trigger {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            index: 2,
+            name: "spec-form-check".into(),
+            trigger_type: "spec-init".into(),
+            path: "//spec/...".into(),
+            command: "//spec/tools/check-form %s".into(),
+            raw: "spec-form-check spec-init //spec/... //spec/tools/check-form %s".into(),
         },
     ]
 }
@@ -1386,6 +1463,16 @@ impl P4Client for MockP4Client {
         sort_changelists_newest_first(&mut changes);
         changes.truncate(limit);
         Ok(changes)
+    }
+
+    async fn list_triggers(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Trigger>, P4Error> {
+        Ok(mock_triggers()
+            .into_iter()
+            .filter(|trigger| mock_commit_server_matches(&trigger.commit_server, commit_servers))
+            .collect())
     }
 
     async fn get_protect(
@@ -2289,6 +2376,100 @@ mod tests {
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].change, 48_231);
         assert_eq!(limited[0].commit_server, COMMIT_US_WEST);
+    }
+
+    /// Every mock trigger is attributed to one of the two mock commit
+    /// servers with the composite `(commitGroup, serverId)` identity, and the
+    /// fixtures use official hyphenated trigger types. A repeated trigger
+    /// name mapping multiple paths is preserved (never deduplicated), and
+    /// entries keep their per-server table index.
+    #[tokio::test]
+    async fn mock_triggers_are_attributed_and_realistic() {
+        let client = MockP4Client::default();
+        let triggers = client.list_triggers(None).await.expect("triggers");
+        assert_eq!(triggers.len(), 6);
+        for trigger in &triggers {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == trigger.commit_server),
+                "unattributed trigger {}",
+                trigger.name
+            );
+            assert_eq!(trigger.commit_group, trigger.commit_server);
+            assert_eq!(trigger.server_id, trigger.commit_server);
+            assert!(!trigger.trigger_type.is_empty());
+            assert!(!trigger.path.is_empty());
+            assert!(!trigger.raw.is_empty());
+        }
+        let us_west: Vec<&str> = triggers
+            .iter()
+            .filter(|trigger| trigger.commit_server == COMMIT_US_WEST)
+            .map(|trigger| trigger.name.as_str())
+            .collect();
+        assert_eq!(
+            us_west,
+            vec![
+                "change-submit-notify",
+                "pre-publish-validate",
+                "form-in-guard"
+            ]
+        );
+        // Repeated-name fixture: `change-submit-audit` maps two paths on the
+        // EU commit server and both entries survive.
+        let audit: Vec<&Trigger> = triggers
+            .iter()
+            .filter(|trigger| trigger.name == "change-submit-audit")
+            .collect();
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[0].path, "//tools/...");
+        assert_eq!(audit[1].path, "//spec/...");
+        assert_eq!(audit[0].index, 0);
+        assert_eq!(audit[1].index, 1);
+        // Entry without a command still parses with an empty command.
+        let sparse = triggers
+            .iter()
+            .find(|trigger| trigger.name == "form-in-guard")
+            .expect("command-less trigger");
+        assert_eq!(sparse.command, "");
+        assert_eq!(sparse.path, "*");
+    }
+
+    /// `commitServer` filters accept either the server `ServerID` or its `p4`
+    /// server name when narrowing the mock triggers table.
+    #[tokio::test]
+    async fn commit_server_filters_narrow_mock_triggers() {
+        let client = MockP4Client::default();
+
+        let triggers = client
+            .list_triggers(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("triggers");
+        let names: Vec<&str> = triggers
+            .iter()
+            .map(|trigger| trigger.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "change-submit-audit",
+                "change-submit-audit",
+                "spec-form-check"
+            ]
+        );
+        assert!(triggers
+            .iter()
+            .all(|trigger| trigger.commit_server == COMMIT_EU_CENTRAL));
+
+        // `None` means "no filter"; an empty filter list matches nothing, and
+        // an unknown server matches nothing either.
+        assert_eq!(client.list_triggers(None).await.unwrap().len(), 6);
+        assert_eq!(client.list_triggers(Some(&[])).await.unwrap().len(), 0);
+        assert!(client
+            .list_triggers(filters(Some("commit-ap-south")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
