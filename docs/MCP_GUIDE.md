@@ -76,10 +76,10 @@ Return the Perforce commit/edge/replica topology snapshot with replication lag, 
   - Each `ServerNode` includes `id`, `name`, `role` (`commit-server` | `edge-server` | `forwarding-replica` | `build-replica`), `region`, `address`, `version`, `status` (`healthy` | `degraded` | `offline`), `parentId`, `replicationLagMs`, `activeUsers`, `activeCommands`, `uptimeSeconds`, `cpuPercent`, and `memoryPercent`.
 
 The list tools (`p4_list_depots`, `p4_list_streams`, `p4_list_changes`,
-`p4_list_monitor`, and `p4_get_triggers`) query **every configured commit
-server** and attribute each returned entity to the commit server it came
-from via `commitServer`, `commitGroup`, and `serverId`. Each tool also
-accepts an optional `commitServer` argument (one `ServerID` or several
+`p4_list_monitor`, `p4_get_triggers`, and `p4_get_typemap`) query **every
+configured commit server** and attribute each returned entity to the commit
+server it came from via `commitServer`, `commitGroup`, and `serverId`. Each tool
+also accepts an optional `commitServer` argument (one `ServerID` or several
 comma-separated) and an optional `commitGroup` argument (commit root
 `ServerID`) to narrow the fan-out to specific commit servers.
 
@@ -150,6 +150,26 @@ servers still report their triggers.
 
 Non-string `depot`, `commitServer`, or `commitGroup` arguments are rejected
 with JSON-RPC error `-32602` (invalid params).
+
+### `p4_get_typemap`
+
+List the read-only Perforce typemap (filetype mappings) table across every
+configured commit server (via `p4 -ztag typemap -o`, never the mutating
+`typemap -i` flag), each entry attributed to the commit server it lives on.
+Entries are returned in table order, one per `TypeMapN` line of the spec;
+a filetype or pattern may repeat across entries, and later entries override
+earlier ones when a file matches several patterns. A commit server that
+rejects the (admin-only) `typemap` command is skipped gracefully so the
+remaining commit servers still report their typemap.
+
+- **Input schema:**
+
+  | Argument | Type | Required | Description |
+  | --- | --- | --- | --- |
+  | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit typemap entries to those commit servers. |
+  | `commitGroup` | string | no | Optional commit group (commit root `ServerID`) to limit typemap entries to that commit group. |
+
+- **Output:** JSON array of typemap entries, each with `commitServer`, `commitGroup`, `serverId`, `index` (position in the commit server's typemap table), `fileType` (e.g. `text`, `text+x`, `binary+S`, `utf16`, `ltext`), `path` (depot/file pattern; double-quoted on the server when it contains spaces), and `raw` (the original `TypeMapN` spec line).
 
 ### `p4_list_monitor`
 

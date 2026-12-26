@@ -197,6 +197,23 @@ export interface Trigger {
   raw: string;
 }
 
+export interface TypemapEntry {
+  /** Identifier of the commit server this mapping lives on (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this mapping's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server this mapping lives on. */
+  serverId: string;
+  /** Position of this entry in the commit server's typemap table (from its `TypeMapN` `-ztag` field). Later entries override earlier ones. */
+  index: number;
+  /** Official filetype of the mapping (e.g. `text`, `text+x`, `binary+S`, `utf16`, `ltext`). */
+  fileType: string;
+  /** Depot/file pattern the filetype applies to (may be double-quoted when it contains spaces). */
+  path: string;
+  /** Raw `TypeMapN` spec line this entry was parsed from. */
+  raw: string;
+}
+
 export interface ProtectEntry {
   /** Zero-based entry index from the `p4 -ztag` key (e.g. `Protections0` -> `0`). */
   index: number;

@@ -9,7 +9,7 @@ use super::{
     validate_depot_name, validate_sizes_path, Changelist, ClientWorkspace, Depot, HealthStatus,
     License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectEntry,
     ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep, COMMIT_GROUP_PROPERTY,
+    TypemapEntry, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -808,6 +808,80 @@ fn mock_triggers() -> Vec<Trigger> {
     ]
 }
 
+/// Realistic typemap (filetype mappings) fixtures for both mock commit
+/// servers, shaped like real `p4 -ztag typemap -o` output: one entry per
+/// `<filetype> <path>` table row with official filetypes (including `+`
+/// modifiers and `utf16`/`ltext`) and a depot pattern containing spaces
+/// that the server double-quotes (entries are preserved in table order;
+/// later entries override earlier ones).
+fn mock_typemap() -> Vec<TypemapEntry> {
+    vec![
+        TypemapEntry {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            index: 0,
+            file_type: "text".into(),
+            path: "*.c".into(),
+            raw: "text *.c".into(),
+        },
+        TypemapEntry {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            index: 1,
+            file_type: "text".into(),
+            path: "*.h".into(),
+            raw: "text *.h".into(),
+        },
+        TypemapEntry {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            index: 2,
+            file_type: "binary".into(),
+            path: "*.zip".into(),
+            raw: "binary *.zip".into(),
+        },
+        TypemapEntry {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            index: 3,
+            file_type: "ltext".into(),
+            path: "//depot/docs/My Project/*.pdf".into(),
+            raw: "ltext \"//depot/docs/My Project/*.pdf\"".into(),
+        },
+        TypemapEntry {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            index: 0,
+            file_type: "text+x".into(),
+            path: "*.py".into(),
+            raw: "text+x *.py".into(),
+        },
+        TypemapEntry {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            index: 1,
+            file_type: "utf16".into(),
+            path: "*.txt".into(),
+            raw: "utf16 *.txt".into(),
+        },
+        TypemapEntry {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            index: 2,
+            file_type: "binary+S".into(),
+            path: "*.gz".into(),
+            raw: "binary+S *.gz".into(),
+        },
+    ]
+}
+
 fn mock_protect_entry(
     index: usize,
     access: &str,
@@ -1472,6 +1546,24 @@ impl P4Client for MockP4Client {
         Ok(mock_triggers()
             .into_iter()
             .filter(|trigger| mock_commit_server_matches(&trigger.commit_server, commit_servers))
+            .collect())
+    }
+
+    async fn list_typemap(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<TypemapEntry>, P4Error> {
+        // Mirror the CLI provider: `p4 -ztag typemap -o` is read-only across
+        // every commit server, each server's entries stay in table order,
+        // and the optional filter accepts either the ServerID or the p4
+        // server name.
+        Ok(mock_typemap()
+            .into_iter()
+            .filter(|entry| self.matches_filter(&entry.commit_server, commit_servers))
+            .map(|mut entry| {
+                entry.commit_group = self.commit_group_for(&entry.commit_server);
+                entry
+            })
             .collect())
     }
 
@@ -2387,6 +2479,78 @@ mod tests {
         assert_eq!(client.list_triggers(Some(&[])).await.unwrap().len(), 0);
         assert!(client
             .list_triggers(filters(Some("commit-ap-south")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// Every mock typemap entry is attributed to one of the two mock commit
+    /// servers with the composite `(commitGroup, serverId)` identity, keeps
+    /// its per-server table index, and uses realistic filetypes (including
+    /// `+` modifiers and a double-quoted depot pattern with spaces).
+    #[tokio::test]
+    async fn mock_typemap_are_attributed_and_realistic() {
+        let client = MockP4Client::default();
+        let entries = client.list_typemap(None).await.expect("typemap");
+        assert_eq!(entries.len(), 7);
+        for entry in &entries {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == entry.commit_server),
+                "unattributed typemap entry {}",
+                entry.raw
+            );
+            assert_eq!(entry.commit_group, entry.commit_server);
+            assert_eq!(entry.server_id, entry.commit_server);
+            assert!(!entry.file_type.is_empty());
+            assert!(!entry.path.is_empty());
+            assert!(!entry.raw.is_empty());
+        }
+        // Entries keep their per-server table order (0-based, restarting per
+        // commit server), and the quoted pattern is returned unquoted while
+        // `raw` keeps the verbatim line.
+        let us_west: Vec<&TypemapEntry> = entries
+            .iter()
+            .filter(|entry| entry.commit_server == COMMIT_US_WEST)
+            .collect();
+        assert_eq!(
+            us_west
+                .iter()
+                .map(|entry| (entry.index, entry.file_type.as_str(), entry.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, "text", "*.c"),
+                (1, "text", "*.h"),
+                (2, "binary", "*.zip"),
+                (3, "ltext", "//depot/docs/My Project/*.pdf"),
+            ]
+        );
+        assert_eq!(us_west[3].raw, "ltext \"//depot/docs/My Project/*.pdf\"");
+    }
+
+    /// `commitServer` filters accept either the server `ServerID` or its `p4`
+    /// server name when narrowing the mock typemap table.
+    #[tokio::test]
+    async fn commit_server_filters_narrow_mock_typemap() {
+        let client = MockP4Client::default();
+
+        let entries = client
+            .list_typemap(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("typemap");
+        let patterns: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(patterns, vec!["*.py", "*.txt", "*.gz"]);
+        assert!(entries
+            .iter()
+            .all(|entry| entry.commit_server == COMMIT_EU_CENTRAL));
+
+        // `None` means "no filter"; an empty filter list matches nothing, and
+        // an unknown server matches nothing either.
+        assert_eq!(client.list_typemap(None).await.unwrap().len(), 7);
+        assert_eq!(client.list_typemap(Some(&[])).await.unwrap().len(), 0);
+        assert!(client
+            .list_typemap(filters(Some("commit-ap-south")).as_deref())
             .await
             .unwrap()
             .is_empty());
