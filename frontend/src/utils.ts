@@ -6,8 +6,10 @@ import type {
   P4Group,
   P4LockStat,
   P4User,
+  ProtectEntry,
   ServerRole,
   Stream,
+  UpgradeStep,
 } from './types';
 
 export function formatUptime(seconds: number): string {
@@ -60,6 +62,22 @@ export function changeMatchesQuery(change: Changelist, query: string): boolean {
   );
 }
 
+/** Case-insensitive search across a `p4 protect -o` entry's fields. */
+export function protectEntryMatchesQuery(entry: ProtectEntry, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    String(entry.index).includes(needle) ||
+    entry.access.toLowerCase().includes(needle) ||
+    entry.kind.toLowerCase().includes(needle) ||
+    entry.name.toLowerCase().includes(needle) ||
+    entry.host.toLowerCase().includes(needle) ||
+    entry.path.toLowerCase().includes(needle) ||
+    entry.raw.toLowerCase().includes(needle)
+  );
+}
+
 /** Case-insensitive license search across the merged `license -o` spec and
  * `license -u` usage fields (license name, customer, application, platform,
  * IP address, expirations, capabilities, and usage/limit counts). */
@@ -108,6 +126,17 @@ export function monitorMatchesQuery(monitor: MonitorProcess, query: string): boo
     (monitor.time?.toLowerCase().includes(needle) ?? false) ||
     monitor.prog.toLowerCase().includes(needle) ||
     (monitor.args?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/** Case-insensitive upgrade step search across step name and state. */
+export function upgradeMatchesQuery(step: UpgradeStep, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    step.upgrade.toLowerCase().includes(needle) ||
+    step.state.toLowerCase().includes(needle)
   );
 }
 

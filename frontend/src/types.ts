@@ -157,6 +157,42 @@ export interface Changelist {
   description: string;
 }
 
+export interface ProtectEntry {
+  /** Zero-based entry index from the `p4 -ztag` key (e.g. `Protections0` -> `0`). */
+  index: number;
+  /** Access level / permission token (e.g. `list`, `read`, `write`, `admin`, `super`, `=open`). */
+  access: string;
+  /** Entity kind (`user` or `group`). */
+  kind: string;
+  /** User name, group name, or `*`. */
+  name: string;
+  /** Host / IP / CIDR specification (e.g. `*`, `10.0.0.0/8`). */
+  host: string;
+  /** Depot path pattern (including leading `-` exclusion or quotes). */
+  path: string;
+  /** Verbatim raw value reported by `p4 -ztag protect -o`. */
+  raw: string;
+}
+
+export interface ProtectTable {
+  /** Identifier of the commit server this protections table belongs to (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server this protections table belongs to. */
+  serverId: string;
+  /** Optional `Update` field reported by `p4 -ztag protect -o`. */
+  update: string | null;
+  /** Optional `Description` field reported by `p4 -ztag protect -o`. */
+  description: string | null;
+  /** Optional `SubProtections` field reported by `p4 -ztag protect -o`. */
+  subProtections: string | null;
+  /** Parsed `Protections0..N` entries in table order. */
+  protections: ProtectEntry[];
+  /** Optional per-server error (e.g. insufficient `super`/`admin` permissions). */
+  error: string | null;
+}
+
 /**
  * One license entry for a commit server via `GET /api/v1/license`, merging
  * the license spec reported by `p4 -ztag license -o` with the server
@@ -234,6 +270,29 @@ export interface MonitorProcess {
   prog: string;
   /** Command arguments reported by `-a` (e.g. `submit -c 48233`); `null` when not reported. */
   args: string | null;
+}
+
+/**
+ * One Perforce server upgrade step via `GET /api/v1/upgrades`, attributed to
+ * the commit server that reported it. Mirrors the real `p4 -ztag upgrades`
+ * field set (`upgrade`, `state`, plus the optional `began`/`finished`
+ * timestamps servers only report for steps that started or completed).
+ */
+export interface UpgradeStep {
+  /** Identifier of the commit server reporting this step (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this step's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server reporting this step. */
+  serverId: string;
+  /** Upgrade step name (e.g. `SplitInteg`); not unique — deprecated placeholder steps repeat. */
+  upgrade: string;
+  /** Raw state as reported by p4: `needed`, `pending`, `running`, `completed`, `isolated`, or `failed`. */
+  state: string;
+  /** Unix epoch seconds when the step began; `null` when it has not started (or ever ran). */
+  began: number | null;
+  /** Unix epoch seconds when the step finished; `null` until the step completes. */
+  finished: number | null;
 }
 
 /**

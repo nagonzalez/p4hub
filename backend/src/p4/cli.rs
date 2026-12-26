@@ -6,8 +6,8 @@ use super::{
     sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
     validate_commit_group_label, validate_depot_name, Changelist, ClientWorkspace, Depot,
     HealthStatus, License, LockStatReport, LockType, MonitorProcess, P4Client, P4Error, P4Group,
-    P4LockStat, P4User, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot,
-    COMMIT_GROUP_PROPERTY,
+    P4LockStat, P4User, ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult,
+    Stream, TopologySnapshot, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -628,6 +628,73 @@ pub fn depot_from_record(record: &HashMap<String, String>) -> Depot {
     }
 }
 
+/// Parses one `Protections<N>` line from `p4 -ztag protect -o` into a typed
+/// [`ProtectEntry`], preserving the raw text verbatim.
+///
+/// The first four whitespace-separated tokens are `access`, `kind`, `name`,
+/// and `host`; everything remaining (trimmed) is kept as `path` so quoted
+/// depot paths with spaces and leading `-` exclusions stay intact.
+pub fn parse_protect_entry(index: usize, raw: &str) -> ProtectEntry {
+    let trimmed = raw.trim();
+    let mut parts = Vec::with_capacity(4);
+    let mut rest = trimmed;
+    for _ in 0..4 {
+        rest = rest.trim_start();
+        if let Some(pos) = rest.find(char::is_whitespace) {
+            parts.push(&rest[..pos]);
+            rest = &rest[pos..];
+        } else {
+            parts.push(rest);
+            rest = "";
+            break;
+        }
+    }
+    let path = rest.trim();
+
+    ProtectEntry {
+        index,
+        access: parts.first().copied().unwrap_or_default().to_string(),
+        kind: parts.get(1).copied().unwrap_or_default().to_string(),
+        name: parts.get(2).copied().unwrap_or_default().to_string(),
+        host: parts.get(3).copied().unwrap_or_default().to_string(),
+        path: path.to_string(),
+        raw: trimmed.to_string(),
+    }
+}
+
+/// Maps one `p4 -ztag protect -o` record onto a typed [`ProtectTable`],
+/// preserving every field reported by the server (`Update`, `Description`,
+/// `SubProtections`, and indexed `Protections<N>` entries sorted numerically).
+pub fn protect_table_from_record(record: &HashMap<String, String>) -> ProtectTable {
+    let mut indexed_entries: Vec<(usize, ProtectEntry)> = record
+        .iter()
+        .filter_map(|(key, value)| {
+            let suffix = key
+                .strip_prefix("Protections")
+                .or_else(|| key.strip_prefix("protections"))?;
+            let index = suffix.parse::<usize>().ok()?;
+            Some((index, parse_protect_entry(index, value)))
+        })
+        .collect();
+    indexed_entries.sort_by_key(|(index, _)| *index);
+
+    ProtectTable {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        update: ztag_field(record, &["Update", "update"]).map(str::to_string),
+        description: ztag_field(record, &["Description", "desc", "description"])
+            .map(str::to_string),
+        sub_protections: ztag_field(record, &["SubProtections", "subProtections"])
+            .map(str::to_string),
+        protections: indexed_entries
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .collect(),
+        error: None,
+    }
+}
+
 /// Maps one official Perforce `Services:` or `Type` token onto a typed
 /// [`ServerRole`], or `None` when the token is not a recognized service name.
 ///
@@ -1126,6 +1193,33 @@ pub fn monitor_from_record(record: &HashMap<String, String>) -> Option<MonitorPr
     })
 }
 
+/// Maps one `p4 -ztag upgrades` record onto a typed [`UpgradeStep`],
+/// preserving every field reported by real `p4 -ztag upgrades` output:
+/// `upgrade` (the step name), `state` (`needed`, `pending`, `running`,
+/// `completed`, `isolated`, or `failed`), and the `began`/`finished` unix
+/// epoch timestamps.
+///
+/// Servers only report `began`/`finished` for steps that actually started or
+/// completed (deprecated placeholder steps report only `state`), so those
+/// stay optional. Records without an `upgrade` step name are skipped.
+/// [`UpgradeStep::commit_server`] is stamped by the multi-commit fan-out in
+/// [`P4Client::list_upgrades`](super::P4Client::list_upgrades).
+pub fn upgrade_from_record(record: &HashMap<String, String>) -> Option<UpgradeStep> {
+    let upgrade = ztag_field(record, &["upgrade", "Upgrade"])?.to_string();
+    Some(UpgradeStep {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        upgrade,
+        state: ztag_field(record, &["state", "State"])
+            .unwrap_or_default()
+            .to_string(),
+        began: ztag_field(record, &["began", "Began"]).and_then(|value| value.parse::<i64>().ok()),
+        finished: ztag_field(record, &["finished", "Finished"])
+            .and_then(|value| value.parse::<i64>().ok()),
+    })
+}
+
 /// Maps one `p4 -ztag users` record onto a typed [`P4User`], preserving
 /// every field reported by real `p4 -ztag users` output.
 ///
@@ -1494,6 +1588,79 @@ impl P4Client for CliP4Client {
         Ok(changes)
     }
 
+    async fn get_protect(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ProtectTable>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Fan out read-only `p4 -ztag protect -o` queries concurrently across
+        // all selected commit servers (Parallelize-First).
+        let mut join_set = tokio::task::JoinSet::new();
+        for target in selected {
+            let client = self.clone();
+            join_set.spawn(async move {
+                // Strictly read-only: never pass mutating flags such as `-i`.
+                let result = client
+                    .run_ztag(target.port.as_deref(), &["protect", "-o"])
+                    .await;
+                let mut table = match result {
+                    Ok(records) => records
+                        .first()
+                        .map(protect_table_from_record)
+                        .unwrap_or_else(|| ProtectTable {
+                            commit_server: String::new(),
+                            commit_group: String::new(),
+                            server_id: String::new(),
+                            update: None,
+                            description: None,
+                            sub_protections: None,
+                            protections: Vec::new(),
+                            error: None,
+                        }),
+                    Err(err) => {
+                        // Gracefully degrade per server (e.g. insufficient
+                        // `super`/`admin` permissions) without breaking other
+                        // commit servers.
+                        tracing::warn!(
+                            commit_server = %target.id,
+                            %err,
+                            "p4 -ztag protect -o failed; returning per-server error"
+                        );
+                        ProtectTable {
+                            commit_server: String::new(),
+                            commit_group: String::new(),
+                            server_id: String::new(),
+                            update: None,
+                            description: None,
+                            sub_protections: None,
+                            protections: Vec::new(),
+                            error: Some(err.to_string()),
+                        }
+                    }
+                };
+                table.commit_server.clone_from(&target.id);
+                table.commit_group.clone_from(&target.commit_group);
+                table.server_id.clone_from(&target.id);
+                table
+            });
+        }
+
+        let mut tables = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(table) => tables.push(table),
+                Err(err) => return Err(P4Error::CommandFailed(err.to_string())),
+            }
+        }
+        tables.sort_by(|a, b| a.commit_server.cmp(&b.commit_server));
+        Ok(tables)
+    }
+
     async fn list_licenses(
         &self,
         commit_servers: Option<&[String]>,
@@ -1622,6 +1789,96 @@ impl P4Client for CliP4Client {
         // re-sorted newest-first across servers.
         sort_monitors_newest_first(&mut monitors);
         Ok(monitors)
+    }
+
+    /// Runs `p4 -ztag upgrades` concurrently across every configured commit
+    /// server (Parallelize-First) and merges the results in each server's
+    /// reported upgrade order, tagging every step with the `ServerID` and
+    /// commit group of the connection it came from.
+    ///
+    /// `p4 upgrades` requires `super` access: a commit server that refuses
+    /// the command (or fails for any other reason) is logged and skipped so
+    /// it never breaks the other servers' results. Only when **every**
+    /// configured commit server failed does the first failure propagate — a
+    /// healthy server reporting zero steps is a valid empty result. Strictly
+    /// read-only: the query never invokes interactive or mutating flags.
+    async fn list_upgrades(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<UpgradeStep>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected = Self::selected_targets(&targets, commit_servers);
+
+        // Parallelize-First: fan the read-only upgrades query out to every
+        // selected commit server concurrently instead of awaiting each server
+        // sequentially. Completion order is arbitrary, so results are
+        // re-ordered by target index to keep merged output deterministic.
+        let mut probes = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            let port = target.port.clone();
+            let id = target.id.clone();
+            let commit_group = target.commit_group.clone();
+            probes.spawn(async move {
+                // Strictly read-only: `p4 upgrades` only reports upgrade
+                // step status; it never triggers or mutates an upgrade.
+                let result = client.run_ztag(port.as_deref(), &["upgrades"]).await;
+                (index, id, commit_group, result)
+            });
+        }
+        let mut ordered: Vec<(
+            usize,
+            String,
+            String,
+            Result<Vec<HashMap<String, String>>, P4Error>,
+        )> = Vec::with_capacity(probes.len());
+        while let Some(probed) = probes.join_next().await {
+            ordered.push(probed.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 upgrades probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _, _, _)| *index);
+
+        let mut upgrades = Vec::new();
+        let mut first_error: Option<P4Error> = None;
+        let mut succeeded = 0;
+        let mut failed = 0;
+        for (_, id, commit_group, result) in ordered {
+            match result {
+                Ok(records) => {
+                    succeeded += 1;
+                    for record in &records {
+                        let Some(mut step) = upgrade_from_record(record) else {
+                            continue;
+                        };
+                        step.commit_server.clone_from(&id);
+                        step.commit_group.clone_from(&commit_group);
+                        step.server_id.clone_from(&id);
+                        upgrades.push(step);
+                    }
+                }
+                Err(err) => {
+                    failed += 1;
+                    tracing::warn!(
+                        commit_server = %id,
+                        %err,
+                        "p4 -ztag upgrades failed; skipping commit server"
+                    );
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        if succeeded == 0 && failed > 0 {
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+        }
+
+        // Upgrade step order is meaningful (each server reports its steps in
+        // upgrade order), so the merged list keeps the per-server order with
+        // commit servers concatenated in configured order — unlike monitor
+        // PIDs, upgrade steps are never re-sorted across servers.
+        Ok(upgrades)
     }
 
     /// Runs `p4 -ztag users` concurrently across every configured commit
@@ -2104,9 +2361,10 @@ mod tests {
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
         depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
         license_from_record, lock_stat_from_line, lock_type_from_token, merge_licenses,
-        monitor_from_record, node_from_info, parse_ztag, resolve_commit_group_target,
-        server_node_from_record, server_role_from_service_token, server_role_from_services,
-        server_role_from_type, stream_from_record, user_from_record, CommitServerTarget,
+        monitor_from_record, node_from_info, parse_protect_entry, parse_ztag,
+        protect_table_from_record, resolve_commit_group_target, server_node_from_record,
+        server_role_from_service_token, server_role_from_services, server_role_from_type,
+        stream_from_record, upgrade_from_record, user_from_record, CommitServerTarget,
         HealthStatus, LockType, ServerRole,
     };
     use crate::p4::{
@@ -2887,6 +3145,75 @@ Reviewed-by: QA. Fixes #4812.
         assert_eq!(sync.id, 22107);
         assert_eq!(sync.prog, "p4");
         assert_eq!(sync.args, None);
+    }
+
+    /// Realistic `p4 -ztag upgrades` fixture shaped like verbatim Helix Core
+    /// server output: a fully populated completed step, a deprecated
+    /// placeholder step that only reports `state`, and a running step that
+    /// reports `began` but no `finished` yet.
+    const UPGRADES_FIXTURE: &str = "\
+... upgrade SplitInteg
+... state completed
+... began 1798248565
+... finished 1798248565
+
+... upgrade DeprecatedUpgradeStep
+... state completed
+
+... upgrade BuildShelfStorageIndex
+... state running
+... began 1798248600
+";
+
+    #[test]
+    fn parse_ztag_upgrades_fixture_keeps_full_field_set() {
+        let records = parse_ztag(UPGRADES_FIXTURE);
+        assert_eq!(
+            records.len(),
+            3,
+            "blank lines must not split upgrade records"
+        );
+
+        // Fully populated record: every real tag maps through.
+        let split_integ = upgrade_from_record(&records[0]).expect("SplitInteg");
+        assert_eq!(split_integ.upgrade, "SplitInteg");
+        assert_eq!(split_integ.state, "completed");
+        assert_eq!(split_integ.began, Some(1_798_248_565));
+        assert_eq!(split_integ.finished, Some(1_798_248_565));
+
+        // Deprecated placeholder steps report only `state`.
+        let deprecated = upgrade_from_record(&records[1]).expect("DeprecatedUpgradeStep");
+        assert_eq!(deprecated.upgrade, "DeprecatedUpgradeStep");
+        assert_eq!(deprecated.state, "completed");
+        assert_eq!(deprecated.began, None);
+        assert_eq!(deprecated.finished, None);
+
+        // A running step reports `began` but no `finished` yet.
+        let running = upgrade_from_record(&records[2]).expect("running step");
+        assert_eq!(running.upgrade, "BuildShelfStorageIndex");
+        assert_eq!(running.state, "running");
+        assert_eq!(running.began, Some(1_798_248_600));
+        assert_eq!(running.finished, None);
+    }
+
+    #[test]
+    fn upgrade_from_record_maps_missing_optional_fields_and_skips_records_without_name() {
+        // A minimal record keeps `began`/`finished` optional; a non-numeric
+        // timestamp stays `None` instead of failing the record.
+        let record = HashMap::from([
+            ("upgrade".to_string(), "SplitHave".to_string()),
+            ("state".to_string(), "needed".to_string()),
+            ("began".to_string(), "not-a-number".to_string()),
+        ]);
+        let step = upgrade_from_record(&record).expect("minimal upgrade");
+        assert_eq!(step.upgrade, "SplitHave");
+        assert_eq!(step.state, "needed");
+        assert_eq!(step.began, None);
+        assert_eq!(step.finished, None);
+
+        // Records without an `upgrade` step name are skipped.
+        let nameless = HashMap::from([("state".to_string(), "completed".to_string())]);
+        assert!(upgrade_from_record(&nameless).is_none());
     }
 
     #[test]
@@ -5652,5 +5979,258 @@ esac"#,
                 Err(P4Error::CommandFailed(_))
             ));
         }
+
+        /// `list_upgrades` shells out to the strictly read-only
+        /// `p4 -ztag upgrades` on every configured commit server, fans the
+        /// queries out concurrently, attributes each step to its commit
+        /// server, and preserves each server's reported upgrade order.
+        /// Deprecated placeholder steps (state only) survive the merge.
+        #[tokio::test]
+        async fn list_upgrades_fans_out_read_only_and_preserves_server_order() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let args_file = std::env::temp_dir().join("p4hub-fake-p4-upgrades-args.txt");
+            let _ = std::fs::remove_file(&args_file);
+            // Quoted so temp paths with spaces cannot break the shell command.
+            let args_path = args_file.to_string_lossy();
+            let binary = write_fake_p4(
+                "upgrades-fan-out",
+                &format!(
+                    r#"printf '%s\n' "$*" >> '{args_path}'
+case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*upgrades*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... upgrade SplitInteg' \
+    '... state completed' \
+    '... began 1798248565' \
+    '... finished 1798248565' \
+    '' \
+    '... upgrade DeprecatedUpgradeStep' \
+    '... state completed' ;;
+  *) printf '%s\n' \
+    '... upgrade SplitInteg' \
+    '... state needed' \
+    '' \
+    '... upgrade BuildShelfStorageIndex' \
+    '... state running' \
+    '... began 1798248600' ;;
+  esac ;;
+esac"#
+                ),
+            );
+            let client = multi_commit_client(binary);
+
+            let upgrades = client.list_upgrades(None).await.expect("upgrades");
+            let attributed: Vec<(&str, &str, &str)> = upgrades
+                .iter()
+                .map(|step| {
+                    (
+                        step.commit_server.as_str(),
+                        step.upgrade.as_str(),
+                        step.state.as_str(),
+                    )
+                })
+                .collect();
+            // Per-server upgrade order is preserved and commit servers are
+            // concatenated in configured order (commit-a's steps first).
+            assert_eq!(
+                attributed,
+                vec![
+                    ("commit-a", "SplitInteg", "completed"),
+                    ("commit-a", "DeprecatedUpgradeStep", "completed"),
+                    ("commit-b", "SplitInteg", "needed"),
+                    ("commit-b", "BuildShelfStorageIndex", "running"),
+                ]
+            );
+            for step in &upgrades {
+                assert_eq!(step.commit_group, step.commit_server);
+                assert_eq!(step.server_id, step.commit_server);
+            }
+            // Fully populated steps map their timestamps; steps that never
+            // ran keep `began`/`finished` as `None`.
+            assert_eq!(upgrades[0].began, Some(1_798_248_565));
+            assert_eq!(upgrades[0].finished, Some(1_798_248_565));
+            assert_eq!(upgrades[1].began, None);
+            assert_eq!(upgrades[1].finished, None);
+            assert_eq!(upgrades[3].began, Some(1_798_248_600));
+            assert_eq!(upgrades[3].finished, None);
+
+            // The query is strictly read-only and identical on every server.
+            let args = std::fs::read_to_string(&args_file).expect("read captured args");
+            let upgrade_calls: Vec<&str> = args
+                .lines()
+                .filter(|line| line.contains("upgrades"))
+                .collect();
+            assert_eq!(upgrade_calls.len(), 2, "captured args: {args}");
+            for call in &upgrade_calls {
+                assert!(
+                    call.ends_with("-ztag upgrades"),
+                    "upgrades call must be read-only: {call}"
+                );
+            }
+
+            // `commitServer` filters narrow the fan-out like every other list.
+            let filtered = client
+                .list_upgrades(Some(&filters(" commit-b ")))
+                .await
+                .expect("filtered upgrades");
+            assert_eq!(filtered.len(), 2);
+            assert!(filtered.iter().all(|step| step.commit_server == "commit-b"));
+
+            let _ = std::fs::remove_file(&args_file);
+        }
+
+        /// A commit server that refuses `p4 upgrades` (`super` access is
+        /// required) is skipped with a warning so the other commit servers'
+        /// results survive; only when every server refuses does the failure
+        /// propagate.
+        #[tokio::test]
+        async fn list_upgrades_tolerates_permission_denied_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "upgrades-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*upgrades*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... upgrade SplitInteg' \
+    '... state completed' \
+    '... began 1798248565' \
+    '... finished 1798248565' ;;
+  *)
+    echo 'User not authorized to run "p4 upgrades".' >&2
+    exit 1 ;;
+  esac ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            // The refused commit server is skipped; commit-a's steps still
+            // come back cleanly.
+            let upgrades = client.list_upgrades(None).await.expect("upgrades");
+            assert_eq!(upgrades.len(), 1);
+            assert_eq!(upgrades[0].commit_server, "commit-a");
+            assert_eq!(upgrades[0].upgrade, "SplitInteg");
+
+            // A filter selecting only the refusing server has nothing to
+            // return: the single failure propagates instead of an empty 200.
+            assert!(matches!(
+                client.list_upgrades(Some(&filters("commit-b"))).await,
+                Err(P4Error::CommandFailed(_))
+            ));
+
+            // A healthy commit server that legitimately reports zero steps
+            // must return `Ok([])`, never the other server's permission error
+            // (regression guard mirroring the monitor empty-result lesson).
+            let empty_ok = write_fake_p4(
+                "upgrades-empty-ok",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*upgrades*)
+  case "$*" in
+  *p4a*) : ;;
+  *)
+    echo 'User not authorized to run "p4 upgrades".' >&2
+    exit 1 ;;
+  esac ;;
+esac"#,
+            );
+            let client = multi_commit_client(empty_ok);
+            let upgrades = client.list_upgrades(None).await.expect("healthy empty");
+            assert!(upgrades.is_empty());
+
+            // When every commit server refuses, the first failure propagates.
+            let binary = write_fake_p4(
+                "upgrades-denied-all",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*upgrades*)
+  echo 'User not authorized to run "p4 upgrades".' >&2
+  exit 1 ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+            assert!(matches!(
+                client.list_upgrades(None).await,
+                Err(P4Error::CommandFailed(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn parses_ztag_protect_record_and_entries() {
+        let sample = "\
+... Update 2025/02/19 14:22:10
+... Description Primary protections table
+... SubProtections 0
+... Protections0 write user * * //...
+... Protections1 super user p4admin 10.0.0.0/8 //...
+... Protections2 read group devs * \"//depot/my folder/...\"
+... Protections10 =open user bob * -//depot/secret/...
+";
+        let records = parse_ztag(sample);
+        assert_eq!(records.len(), 1);
+        let table = protect_table_from_record(&records[0]);
+        assert_eq!(table.update.as_deref(), Some("2025/02/19 14:22:10"));
+        assert_eq!(
+            table.description.as_deref(),
+            Some("Primary protections table")
+        );
+        assert_eq!(table.sub_protections.as_deref(), Some("0"));
+        assert_eq!(table.protections.len(), 4);
+        assert_eq!(table.protections[0].index, 0);
+        assert_eq!(table.protections[0].access, "write");
+        assert_eq!(table.protections[0].kind, "user");
+        assert_eq!(table.protections[0].name, "*");
+        assert_eq!(table.protections[0].host, "*");
+        assert_eq!(table.protections[0].path, "//...");
+        assert_eq!(table.protections[2].path, "\"//depot/my folder/...\"");
+        // Numeric sort places index 10 after index 2.
+        assert_eq!(table.protections[3].index, 10);
+        assert_eq!(table.protections[3].access, "=open");
+        assert_eq!(table.protections[3].path, "-//depot/secret/...");
+        assert!(table.error.is_none());
+
+        let parsed = parse_protect_entry(5, "list group qa * -//private/...");
+        assert_eq!(parsed.index, 5);
+        assert_eq!(parsed.access, "list");
+        assert_eq!(parsed.kind, "group");
+        assert_eq!(parsed.name, "qa");
+        assert_eq!(parsed.host, "*");
+        assert_eq!(parsed.path, "-//private/...");
+        assert_eq!(parsed.raw, "list group qa * -//private/...");
+    }
+
+    #[test]
+    fn parses_ztag_protect_record_with_missing_optional_fields() {
+        let sample = "\
+... Protections0 write user * * //...
+";
+        let records = parse_ztag(sample);
+        assert_eq!(records.len(), 1);
+        let table = protect_table_from_record(&records[0]);
+        assert_eq!(table.update, None);
+        assert_eq!(table.description, None);
+        assert_eq!(table.sub_protections, None);
+        assert_eq!(table.protections.len(), 1);
+        assert_eq!(table.protections[0].access, "write");
     }
 }
