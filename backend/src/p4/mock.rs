@@ -7,8 +7,8 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
     validate_depot_name, Changelist, ClientWorkspace, Depot, HealthStatus, License, MonitorProcess,
-    P4Client, P4Error, P4Group, P4Property, P4User, ServerNode, ServerRole, SetCommitGroupResult,
-    Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
+    P4Client, P4Error, P4Group, P4Property, P4User, ProtectEntry, ProtectTable, ServerNode,
+    ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -557,6 +557,77 @@ fn mock_changes() -> Vec<Changelist> {
             change_type: Some("public".into()),
             path: Some("//spec/...".into()),
             description: "Regionalized spec forms for the EU content review workflow.".into(),
+        },
+    ]
+}
+
+fn mock_protect_entry(
+    index: usize,
+    access: &str,
+    kind: &str,
+    name: &str,
+    host: &str,
+    path: &str,
+) -> ProtectEntry {
+    ProtectEntry {
+        index,
+        access: access.into(),
+        kind: kind.into(),
+        name: name.into(),
+        host: host.into(),
+        path: path.into(),
+        raw: format!("{access} {kind} {name} {host} {path}"),
+    }
+}
+
+fn mock_protect_tables() -> Vec<ProtectTable> {
+    vec![
+        ProtectTable {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            update: Some("2025/02/19 14:22:10".into()),
+            description: Some("US West commit server protections table.".into()),
+            sub_protections: Some("0".into()),
+            protections: vec![
+                mock_protect_entry(0, "write", "user", "*", "*", "//..."),
+                mock_protect_entry(1, "super", "user", "p4admin", "10.0.0.0/8", "//..."),
+                mock_protect_entry(2, "admin", "group", "release-eng", "*", "//game/rel/..."),
+                mock_protect_entry(3, "read", "group", "contractors", "*", "//game/assets/..."),
+                mock_protect_entry(
+                    4,
+                    "write",
+                    "group",
+                    "engine-team",
+                    "10.10.0.0/16",
+                    "//engine/...",
+                ),
+                mock_protect_entry(
+                    5,
+                    "=open",
+                    "group",
+                    "contractors",
+                    "*",
+                    "-//engine/security/...",
+                ),
+            ],
+            error: None,
+        },
+        ProtectTable {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            update: Some("2025/02/14 09:05:44".into()),
+            description: Some("EU Central commit server protections table.".into()),
+            sub_protections: Some("0".into()),
+            protections: vec![
+                mock_protect_entry(0, "write", "user", "*", "*", "//..."),
+                mock_protect_entry(1, "super", "user", "p4admin", "*", "//..."),
+                mock_protect_entry(2, "read", "group", "eu-qa", "*", "//tools/..."),
+                mock_protect_entry(3, "list", "user", "guest", "*", "-//spec/..."),
+                mock_protect_entry(4, "read", "group", "partner-sync", "*", "//partner/..."),
+            ],
+            error: None,
         },
     ]
 }
@@ -1221,6 +1292,20 @@ impl P4Client for MockP4Client {
         sort_changelists_newest_first(&mut changes);
         changes.truncate(limit);
         Ok(changes)
+    }
+
+    async fn get_protect(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ProtectTable>, P4Error> {
+        Ok(mock_protect_tables()
+            .into_iter()
+            .filter(|table| self.matches_filter(&table.commit_server, commit_servers))
+            .map(|mut table| {
+                table.commit_group = self.commit_group_for(&table.commit_server);
+                table
+            })
+            .collect())
     }
 
     async fn list_licenses(
@@ -2040,6 +2125,26 @@ mod tests {
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].change, 48_231);
         assert_eq!(limited[0].commit_server, COMMIT_US_WEST);
+    }
+
+    #[tokio::test]
+    async fn mock_protect_tables_support_commit_server_filter() {
+        let client = MockP4Client::default();
+        let all = client.get_protect(None).await.expect("all protect tables");
+        assert_eq!(all.len(), 2);
+        for table in &all {
+            assert_eq!(table.commit_group, table.commit_server);
+            assert_eq!(table.server_id, table.commit_server);
+            assert!(!table.protections.is_empty());
+            assert!(table.error.is_none());
+        }
+
+        let filtered = client
+            .get_protect(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("filtered protect tables");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].commit_server, COMMIT_EU_CENTRAL);
     }
 
     /// Every mock license entry is one merged spec+usage entry attributed to

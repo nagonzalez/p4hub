@@ -6,6 +6,7 @@ import type {
   P4Group,
   P4Property,
   P4User,
+  ProtectEntry,
   ServerRole,
   Stream,
 } from './types';
@@ -57,6 +58,22 @@ export function changeMatchesQuery(change: Changelist, query: string): boolean {
     change.client.toLowerCase().includes(needle) ||
     (change.path?.toLowerCase().includes(needle) ?? false) ||
     change.description.toLowerCase().includes(needle)
+  );
+}
+
+/** Case-insensitive search across a `p4 protect -o` entry's fields. */
+export function protectEntryMatchesQuery(entry: ProtectEntry, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    String(entry.index).includes(needle) ||
+    entry.access.toLowerCase().includes(needle) ||
+    entry.kind.toLowerCase().includes(needle) ||
+    entry.name.toLowerCase().includes(needle) ||
+    entry.host.toLowerCase().includes(needle) ||
+    entry.path.toLowerCase().includes(needle) ||
+    entry.raw.toLowerCase().includes(needle)
   );
 }
 
