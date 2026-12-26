@@ -195,6 +195,28 @@ describe('UpgradesView', () => {
     expect(screen.getByText('1 of 5')).toBeInTheDocument();
   });
 
+  it('keeps the legacy upgrade/state search semantics: epoch timestamps are not searched', async () => {
+    // The pre-InspectorTable matcher was upgrade/state-oriented: searching a
+    // year fragment of the `began`/`finished` epoch timestamps must never
+    // match a row that only carries that fragment in a timestamp column.
+    const user = userEvent.setup();
+    mockFetch();
+    render(<UpgradesView />);
+
+    await waitFor(() => expect(screen.getByText('CleanServerLocks')).toBeInTheDocument());
+
+    // `1798` is a substring of the raw `began` epoch values (1_798_248_5xx).
+    await user.type(
+      screen.getByRole('searchbox', { name: /search upgrade steps/i }),
+      '1798',
+    );
+    expect(
+      await screen.findByText(
+        'No upgrade steps match the current search or commit server filter.',
+      ),
+    ).toBeInTheDocument();
+  });
+
   it('shows the empty state with the super permission hint when no steps are returned', async () => {
     mockFetch(jsonResponse([]));
     render(<UpgradesView />);
