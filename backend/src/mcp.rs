@@ -212,6 +212,26 @@ pub async fn handle_mcp(
                         }
                     },
                     {
+                        "name": "p4_list_protects",
+                        "description": "List effective Perforce protection matches (strictly read-only p4 -ztag protects) across every configured commit server, with commit server attribution. Each match reports the access level, entity kind (user/group), name, host, and depot path. Optionally filter by user (-u) and/or depot path (-p). A commit server that refuses the command (e.g. the connected user lacks super/admin permission) is reported as a per-server error entry instead of breaking the rest of the fan-out.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "user": {
+                                    "type": "string",
+                                    "description": "Optional Perforce user to list effective protections for."
+                                },
+                                "path": {
+                                    "type": "string",
+                                    "description": "Optional depot/path spec (e.g. \"//game/...\") to limit matches to."
+                                },
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    {
                         "name": "p4_get_license",
                         "description": "Read Perforce license details across every configured commit server as one merged entry per server, combining the license spec (p4 -ztag license -o: license, licenseExpires, supportExpires, customer, application, ipAddress, platform, users, clients, files, capabilities) with server usage/limit detail (p4 -ztag license -u: isLicensed, userCount/userLimit, clientCount/clientLimit, fileCount/fileLimit, repoCount/repoLimit, licenseTimeRemaining). Each entry is attributed to its commit server via commitServer, commitGroup, and serverId. Strictly read-only. An unlicensed server still reports its license -u usage; only a server where both probes fail (e.g. the user lacks super/admin permission) is skipped instead of failing the whole fan-out.",
                         "inputSchema": {
@@ -554,6 +574,63 @@ pub async fn handle_mcp(
                             ))
                         }
                         Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
+                "p4_list_protects" => {
+                    let args = req.params.get("arguments");
+                    let user = match string_argument(args, "user") {
+                        Ok(user) => user,
+                        Err(()) => {
+                            return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'user' must be a string",
+                            ))
+                        }
+                    };
+                    let path = match string_argument(args, "path") {
+                        Ok(path) => path,
+                        Err(()) => {
+                            return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'path' must be a string",
+                            ))
+                        }
+                    };
+                    let commit_servers =
+                        match commit_server_argument(args) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state
+                        .p4
+                        .list_protects(user, path, commit_servers.as_deref())
+                        .await
+                    {
+                        Ok(matches) => {
+                            let text = serde_json::to_string_pretty(&matches).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(
+                            id,
+                            match err {
+                                // Invalid arguments are client errors, not p4 faults.
+                                P4Error::InvalidInput(_) => -32602,
+                                P4Error::PermissionDenied(_) => -32003,
+                                _ => -32000,
+                            },
+                            err.to_string(),
+                        )),
                     }
                 }
                 "p4_get_license" => {

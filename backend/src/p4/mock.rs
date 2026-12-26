@@ -6,10 +6,10 @@ use async_trait::async_trait;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
-    validate_depot_name, validate_sizes_path, Changelist, ClientWorkspace, Depot, HealthStatus,
-    License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectEntry,
-    ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep, COMMIT_GROUP_PROPERTY,
+    validate_depot_name, validate_protects_path, validate_protects_user, validate_sizes_path,
+    Changelist, ClientWorkspace, Depot, HealthStatus, License, MonitorProcess, P4Client, P4Error,
+    P4Group, P4User, PathSize, ProtectEntry, ProtectMatch, ProtectTable, ServerNode, ServerRole,
+    SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -879,6 +879,159 @@ fn mock_protect_tables() -> Vec<ProtectTable> {
     ]
 }
 
+/// Mock group memberships used to expand the `?user=` filter on `p4 protects`
+/// into the group rules that apply to a user (the mock has no real protect
+/// engine, so group membership is modeled explicitly here).
+const MOCK_GROUP_MEMBERS: [(&str, &[&str]); 5] = [
+    ("contractors", &["alice", "erin"]),
+    ("release-eng", &["alice"]),
+    ("engine-team", &["erin"]),
+    ("eu-qa", &["carol", "franz"]),
+    ("partner-sync", &["lena"]),
+];
+
+/// Realistic effective protection matches for both mock commit servers,
+/// shaped like verbatim `p4 -ztag protects` output (`<access> <entity>
+/// <name> <host> <path>` per line): the rules from [`mock_protect_tables`]
+/// resolved into the effective rows a commit server computes, including
+/// wildcard user rules, group rules, and `-` path exclusions.
+fn mock_protect_matches() -> Vec<ProtectMatch> {
+    vec![
+        ProtectMatch {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            access: "write".into(),
+            entity: "user".into(),
+            name: "*".into(),
+            host: "*".into(),
+            path: "//...".into(),
+            raw: "write user * * //...".into(),
+            error: None,
+        },
+        ProtectMatch {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            access: "super".into(),
+            entity: "user".into(),
+            name: "p4admin".into(),
+            host: "10.0.0.0/8".into(),
+            path: "//...".into(),
+            raw: "super user p4admin 10.0.0.0/8 //...".into(),
+            error: None,
+        },
+        ProtectMatch {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            access: "admin".into(),
+            entity: "group".into(),
+            name: "release-eng".into(),
+            host: "*".into(),
+            path: "//game/rel/...".into(),
+            raw: "admin group release-eng * //game/rel/...".into(),
+            error: None,
+        },
+        ProtectMatch {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            access: "read".into(),
+            entity: "group".into(),
+            name: "contractors".into(),
+            host: "*".into(),
+            path: "//game/assets/...".into(),
+            raw: "read group contractors * //game/assets/...".into(),
+            error: None,
+        },
+        ProtectMatch {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            access: "write".into(),
+            entity: "group".into(),
+            name: "engine-team".into(),
+            host: "10.10.0.0/16".into(),
+            path: "//engine/...".into(),
+            raw: "write group engine-team 10.10.0.0/16 //engine/...".into(),
+            error: None,
+        },
+        ProtectMatch {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            access: "=open".into(),
+            entity: "group".into(),
+            name: "contractors".into(),
+            host: "*".into(),
+            path: "-//engine/security/...".into(),
+            raw: "=open group contractors * -//engine/security/...".into(),
+            error: None,
+        },
+        ProtectMatch {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            access: "write".into(),
+            entity: "user".into(),
+            name: "*".into(),
+            host: "*".into(),
+            path: "//...".into(),
+            raw: "write user * * //...".into(),
+            error: None,
+        },
+        ProtectMatch {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            access: "super".into(),
+            entity: "user".into(),
+            name: "p4admin".into(),
+            host: "*".into(),
+            path: "//...".into(),
+            raw: "super user p4admin * //...".into(),
+            error: None,
+        },
+        ProtectMatch {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            access: "read".into(),
+            entity: "group".into(),
+            name: "eu-qa".into(),
+            host: "*".into(),
+            path: "//tools/...".into(),
+            raw: "read group eu-qa * //tools/...".into(),
+            error: None,
+        },
+        ProtectMatch {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            access: "list".into(),
+            entity: "user".into(),
+            name: "guest".into(),
+            host: "*".into(),
+            path: "-//spec/...".into(),
+            raw: "list user guest * -//spec/...".into(),
+            error: None,
+        },
+        ProtectMatch {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            access: "read".into(),
+            entity: "group".into(),
+            name: "partner-sync".into(),
+            host: "*".into(),
+            path: "//partner/...".into(),
+            raw: "read group partner-sync * //partner/...".into(),
+            error: None,
+        },
+    ]
+}
+
 /// License entries mirroring the merged real `p4 -ztag license -o` license
 /// spec detail and `p4 -ztag license -u` server usage/limit detail across
 /// both mock commit servers. `commit-us-west` is a fully licensed server
@@ -1485,6 +1638,53 @@ impl P4Client for MockP4Client {
             .map(|mut table| {
                 table.commit_group = self.commit_group_for(&table.commit_server);
                 table
+            })
+            .collect())
+    }
+
+    async fn list_protects(
+        &self,
+        user: Option<&str>,
+        path: Option<&str>,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ProtectMatch>, P4Error> {
+        let user = validate_protects_user(user.unwrap_or(""))?;
+        let path = validate_protects_path(path.unwrap_or(""))?;
+        let path_prefix = path.as_deref().map(|spec| spec.trim_end_matches("..."));
+        Ok(mock_protect_matches()
+            .into_iter()
+            .filter(|entry| self.matches_filter(&entry.commit_server, commit_servers))
+            .filter(|entry| match user.as_deref() {
+                // Wildcard names apply to every user; named rules apply to the
+                // user directly or through a mock group membership.
+                Some(user) => {
+                    entry.name == "*"
+                        || entry.name.eq_ignore_ascii_case(user)
+                        || (entry.entity.eq_ignore_ascii_case("group")
+                            && MOCK_GROUP_MEMBERS
+                                .iter()
+                                .find(|(group, _)| group.eq_ignore_ascii_case(&entry.name))
+                                .is_some_and(|(_, members)| {
+                                    members
+                                        .iter()
+                                        .any(|member| member.eq_ignore_ascii_case(user))
+                                }))
+                }
+                None => true,
+            })
+            .filter(|entry| match path_prefix {
+                // A `//...` rule covers every path; otherwise match the depot
+                // prefix, including `-` path exclusions.
+                Some(prefix) => {
+                    entry.path == "//..."
+                        || entry.path.starts_with(prefix)
+                        || entry.path.starts_with(&format!("-{prefix}"))
+                }
+                None => true,
+            })
+            .map(|mut entry| {
+                entry.commit_group = self.commit_group_for(&entry.commit_server);
+                entry
             })
             .collect())
     }
@@ -2660,5 +2860,125 @@ mod tests {
             .await
             .expect("fallback relabel");
         assert_eq!(result.server_id, COMMIT_EU_CENTRAL);
+    }
+
+    /// Every mock effective protect match is attributed to one of the two
+    /// mock commit servers; the `commitServer` filter accepts either the
+    /// `ServerID` or the `p4` server name spelling.
+    #[tokio::test]
+    async fn mock_protect_matches_are_attributed_and_filterable() {
+        let client = MockP4Client::default();
+        let all = client
+            .list_protects(None, None, None)
+            .await
+            .expect("all matches");
+        assert!(!all.is_empty());
+        for entry in &all {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == entry.commit_server),
+                "unattributed protect match {:?}",
+                entry.raw
+            );
+            assert_eq!(entry.commit_group, entry.commit_server);
+            assert_eq!(entry.server_id, entry.commit_server);
+            assert!(entry.error.is_none());
+        }
+
+        // The `p4` server name spelling filters exactly like the `ServerID`.
+        let filtered = client
+            .list_protects(None, None, filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("eu matches");
+        assert!(!filtered.is_empty());
+        assert!(filtered
+            .iter()
+            .all(|entry| entry.commit_server == COMMIT_EU_CENTRAL));
+
+        // An unknown commit server matches nothing; an empty filter list
+        // matches nothing either.
+        assert!(client
+            .list_protects(None, None, filters(Some("commit-nowhere")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(client
+            .list_protects(None, None, Some(&[]))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// The `?user=` filter expands wildcard rules, direct user rules, and
+    /// group rules through mock group memberships; the `?path=` filter
+    /// narrows by depot prefix (including `-` exclusions and `//...` rules
+    /// that cover every path).
+    #[tokio::test]
+    async fn mock_list_protects_filters_by_user_and_path() {
+        let client = MockP4Client::default();
+
+        // alice is a direct mock member of `contractors` and `release-eng`.
+        let alice = client
+            .list_protects(Some("alice"), None, None)
+            .await
+            .expect("alice matches");
+        assert!(alice.iter().any(|entry| entry.name == "*"));
+        assert!(alice
+            .iter()
+            .any(|entry| entry.name == "contractors" && entry.entity == "group"));
+        assert!(alice.iter().all(|entry| {
+            entry.name == "*"
+                || entry.name.eq_ignore_ascii_case("alice")
+                || matches!(entry.name.as_str(), "contractors" | "release-eng")
+        }));
+
+        // A path filter keeps `//...` rules plus matching (or `-`-excluded)
+        // depot prefixes only.
+        let engine = client
+            .list_protects(None, Some("//engine/..."), None)
+            .await
+            .expect("engine matches");
+        assert!(!engine.is_empty());
+        assert!(engine.iter().all(|entry| {
+            entry.path == "//..."
+                || entry.path.starts_with("//engine/")
+                || entry.path.starts_with("-//engine/")
+        }));
+        assert!(engine
+            .iter()
+            .any(|entry| entry.path == "-//engine/security/..."));
+
+        // Bare depot names normalize exactly like the sizes filter.
+        let bare = client
+            .list_protects(None, Some("game"), None)
+            .await
+            .expect("bare game matches");
+        assert!(bare
+            .iter()
+            .all(|entry| entry.path == "//..." || entry.path.starts_with("//game/")));
+    }
+
+    /// Invalid user/path filters are rejected before any fixture lookup,
+    /// mirroring the CLI provider's validation.
+    #[tokio::test]
+    async fn mock_list_protects_rejects_invalid_filters() {
+        let client = MockP4Client::default();
+        assert!(matches!(
+            client.list_protects(Some("-super"), None, None).await,
+            Err(P4Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            client.list_protects(Some("al ice"), None, None).await,
+            Err(P4Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            client.list_protects(None, Some("//game@1"), None).await,
+            Err(P4Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            client.list_protects(None, Some("-p"), None).await,
+            Err(P4Error::InvalidInput(_))
+        ));
     }
 }

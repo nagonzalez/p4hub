@@ -36,6 +36,7 @@ import GroupsView from './GroupsView';
 import LicenseView from './LicenseView';
 import MonitorView from './MonitorView';
 import ProtectView from './ProtectView';
+import ProtectsView from './ProtectsView';
 import TriggersView from './TriggersView';
 import UpgradesView from './UpgradesView';
 import UsersView from './UsersView';
@@ -80,6 +81,7 @@ type Tab =
   | 'changes'
   | 'triggers'
   | 'protect'
+  | 'protects'
   | 'license'
   | 'monitor'
   | 'upgrades'
@@ -94,6 +96,7 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'changes', label: 'Changelists' },
   { id: 'triggers', label: 'Triggers' },
   { id: 'protect', label: 'Protections' },
+  { id: 'protects', label: 'Effective Protects' },
   { id: 'license', label: 'License' },
   { id: 'monitor', label: 'Monitor' },
   { id: 'upgrades', label: 'Upgrades' },
@@ -902,6 +905,7 @@ export default function App() {
         {tab === 'changes' && <ChangesView />}
         {tab === 'triggers' && <TriggersView />}
         {tab === 'protect' && <ProtectView />}
+        {tab === 'protects' && <ProtectsView />}
         {tab === 'license' && <LicenseView />}
         {tab === 'monitor' && <MonitorView />}
         {tab === 'upgrades' && <UpgradesView />}

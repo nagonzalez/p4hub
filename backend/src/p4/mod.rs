@@ -362,6 +362,43 @@ pub struct ProtectTable {
     pub error: Option<String>,
 }
 
+/// One effective protection match reported by the strictly read-only
+/// `p4 -ztag protects` command for one commit server.
+///
+/// Unlike [`ProtectTable`] (the raw `protect -o` rules table), a match is the
+/// effective access a commit server computes for the requested user/path:
+/// every rule that applies is reported as one `<access> <entity> <name>
+/// <host> <path>` row.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtectMatch {
+    /// Identifier of the commit server reporting this match (`ServerID`).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this commit server belongs to.
+    pub commit_group: String,
+    /// `ServerID` of the commit server reporting this match.
+    pub server_id: String,
+    /// Access level / permission token (e.g. `list`, `read`, `open`, `write`,
+    /// `admin`, `super`, `review`, `owner`, `=open`).
+    pub access: String,
+    /// Entity kind (`user` or `group`).
+    pub entity: String,
+    /// User name, group name, or `*` when the rule is a wildcard.
+    pub name: String,
+    /// Host / IP / CIDR specification (e.g. `*`, `10.0.0.0/8`).
+    pub host: String,
+    /// Depot path pattern (including a leading `-` exclusion if present).
+    pub path: String,
+    /// Verbatim raw match line reported by `p4 -ztag protects`, for display
+    /// and debugging fidelity.
+    pub raw: String,
+    /// Optional error message when `p4 -ztag protects` failed on this commit
+    /// server (e.g. insufficient `super`/`admin` permissions). The match
+    /// fields are empty and only this commit server's entry carries the
+    /// error; other commit servers still return their matches cleanly.
+    pub error: Option<String>,
+}
+
 /// One license entry for a commit server, merging the two strictly
 /// read-only probes `p4 -ztag license -o` (license spec detail) and
 /// `p4 -ztag license -u` (server usage / limit detail).
@@ -920,6 +957,49 @@ pub fn validate_sizes_path(raw: &str) -> Result<String, P4Error> {
     }
 }
 
+/// Validates the optional `user` filter for `p4 -ztag protects [-u <user>]`.
+///
+/// Empty or whitespace-only inputs mean "no filter" ([`None`]). User names
+/// may contain ASCII letters, digits, `_`, `-`, `.`, and `@`; flag-like
+/// inputs (leading `-`), whitespace, and control characters are rejected with
+/// [`P4Error::InvalidInput`] so they never reach the `p4` CLI.
+pub fn validate_protects_user(raw: &str) -> Result<Option<String>, P4Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let safe = !trimmed.starts_with('-')
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@'));
+    if safe {
+        Ok(Some(trimmed.to_string()))
+    } else {
+        Err(P4Error::InvalidInput(format!(
+            "invalid protects user filter {raw:?}: user names must not contain whitespace, control characters, or a leading '-'"
+        )))
+    }
+}
+
+/// Validates the optional `path` filter for `p4 -ztag protects [-p <path>]`.
+///
+/// Empty or whitespace-only inputs mean "no filter" ([`None`]). Non-empty
+/// inputs are validated and normalized with the same depot-spec rules as
+/// [`validate_sizes_path`] (bare names like `game` normalize to `//game/...`;
+/// flag-like, revision, wildcard, and traversal inputs are rejected).
+pub fn validate_protects_path(raw: &str) -> Result<Option<String>, P4Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    validate_sizes_path(trimmed).map(Some).map_err(|err| match err {
+        P4Error::InvalidInput(_) => P4Error::InvalidInput(format!(
+            "invalid protects path filter {raw:?}: path must be a valid depot spec without revision or control characters"
+        )),
+        other => other,
+    })
+}
+
 /// Validates a `commitGroup` display label before writing it via `p4 property`.
 ///
 /// Labels are trimmed, must be non-empty, at most [`MAX_COMMIT_GROUP_LEN`]
@@ -1004,6 +1084,19 @@ pub trait P4Client: Send + Sync {
         &self,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<ProtectTable>, P4Error>;
+    /// Lists effective protection matches (`p4 -ztag protects`, strictly
+    /// read-only) across every configured commit server, optionally filtered
+    /// by user (`-u`), depot path (`-p`), and/or a set of commit servers.
+    ///
+    /// A commit server that refuses the command (e.g. the connected user
+    /// lacks `super`/`admin` permission) contributes one error entry instead
+    /// of breaking the rest of the fan-out.
+    async fn list_protects(
+        &self,
+        user: Option<&str>,
+        path: Option<&str>,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ProtectMatch>, P4Error>;
 
     /// Lists one merged license entry per commit server, combining the
     /// license spec detail (`p4 -ztag license -o`) with the server usage /
@@ -1889,6 +1982,60 @@ mod tests {
         ] {
             assert!(
                 matches!(validate_sizes_path(invalid), Err(P4Error::InvalidInput(_))),
+                "{invalid:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_protects_user_filters() {
+        assert_eq!(validate_protects_user("").unwrap(), None);
+        assert_eq!(validate_protects_user("   ").unwrap(), None);
+        assert_eq!(
+            validate_protects_user("  alice  ").unwrap().as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            validate_protects_user("ci-runner").unwrap().as_deref(),
+            Some("ci-runner")
+        );
+        assert_eq!(
+            validate_protects_user("p4.admin@corp").unwrap().as_deref(),
+            Some("p4.admin@corp")
+        );
+
+        for invalid in [
+            "-a", "--all", "al ice", "ali\nce", "ali\tce", "ali;ce", "ali|ce", "ali*ce",
+        ] {
+            assert!(
+                matches!(
+                    validate_protects_user(invalid),
+                    Err(P4Error::InvalidInput(_))
+                ),
+                "{invalid:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_protects_path_filters() {
+        assert_eq!(validate_protects_path("").unwrap(), None);
+        assert_eq!(validate_protects_path("   ").unwrap(), None);
+        assert_eq!(
+            validate_protects_path("//game/...").unwrap().as_deref(),
+            Some("//game/...")
+        );
+        assert_eq!(
+            validate_protects_path("game").unwrap().as_deref(),
+            Some("//game/...")
+        );
+
+        for invalid in ["-p", "//game@1", "//game#have", "//game*", "//game /..."] {
+            assert!(
+                matches!(
+                    validate_protects_path(invalid),
+                    Err(P4Error::InvalidInput(_))
+                ),
                 "{invalid:?} should be rejected"
             );
         }

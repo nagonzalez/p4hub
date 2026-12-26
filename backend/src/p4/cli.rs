@@ -4,10 +4,11 @@ use tokio::process::Command;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
-    validate_commit_group_label, validate_depot_name, validate_sizes_path, Changelist,
-    ClientWorkspace, Depot, HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult,
-    Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
+    validate_commit_group_label, validate_depot_name, validate_protects_path,
+    validate_protects_user, validate_sizes_path, Changelist, ClientWorkspace, Depot, HealthStatus,
+    License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectEntry,
+    ProtectMatch, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream,
+    TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -680,6 +681,87 @@ pub fn protect_table_from_record(record: &HashMap<String, String>) -> ProtectTab
             .collect(),
         error: None,
     }
+}
+
+/// Maps one `p4 -ztag protects` record onto a typed [`ProtectMatch`].
+///
+/// Servers may report each effective match either as structured fields
+/// (`Access`/`access`, `Entity`/`entity`/`kind`, `Name`/`name`, `Host`/`host`,
+/// `Path`/`path`) or as a single whole-line value (`super user bruno * //...`)
+/// under an indexed `Protects<N>` / `protect` / `line` key. Structured fields
+/// win when present; otherwise the first value that looks like a protection
+/// line is parsed with the same tokenizer as `Protections<N>` entries. Records
+/// with no usable fields are skipped (`None`).
+///
+/// A single record carries no commit server identity, so
+/// [`ProtectMatch::commit_server`] starts empty and is stamped with the
+/// `ServerID` of the connection the record was read from by the
+/// [`P4Client::list_protects`](super::P4Client::list_protects) fan-out.
+pub fn protect_matches_from_record(record: &HashMap<String, String>) -> Vec<ProtectMatch> {
+    let access = ztag_field(record, &["access", "Access"]);
+    let entity = ztag_field(record, &["entity", "Entity", "kind", "Kind"]);
+    let name = ztag_field(record, &["name", "Name"]);
+    let host = ztag_field(record, &["host", "Host"]);
+    let path = ztag_field(record, &["path", "Path"]);
+    if access.is_some() || entity.is_some() || name.is_some() || host.is_some() || path.is_some() {
+        // Structured `-ztag` mode: one record per effective match. The raw
+        // line is rebuilt from the typed tokens (or taken from an explicit
+        // whole-line field when the server echoes one).
+        let raw = ztag_field(
+            record,
+            &["protect", "Protect", "line", "Line", "raw", "Raw"],
+        )
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            [access, entity, name, host, path]
+                .into_iter()
+                .flatten()
+                .filter(|token| !token.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        return vec![ProtectMatch {
+            commit_server: String::new(),
+            commit_group: String::new(),
+            server_id: String::new(),
+            access: access.unwrap_or_default().to_string(),
+            entity: entity.unwrap_or_default().to_string(),
+            name: name.unwrap_or_default().to_string(),
+            host: host.unwrap_or_default().to_string(),
+            path: path.unwrap_or_default().to_string(),
+            raw,
+            error: None,
+        }];
+    }
+
+    // Whole-line fallback: servers that echo the effective protection lines
+    // verbatim (e.g. `... Protects0 super user bruno * //...`). A single
+    // record can carry several indexed whole-line values, so iterate keys in
+    // sorted order (deterministic across HashMap runs) and emit one match
+    // per usable line.
+    let mut keys: Vec<&String> = record.keys().collect();
+    keys.sort();
+    let mut matches = Vec::new();
+    for key in keys {
+        let trimmed = record[key].trim();
+        if trimmed.split_whitespace().count() < 4 {
+            continue;
+        }
+        let entry = parse_protect_entry(0, trimmed);
+        matches.push(ProtectMatch {
+            commit_server: String::new(),
+            commit_group: String::new(),
+            server_id: String::new(),
+            access: entry.access,
+            entity: entry.kind,
+            name: entry.name,
+            host: entry.host,
+            path: entry.path,
+            raw: entry.raw,
+            error: None,
+        });
+    }
+    matches
 }
 
 /// Maps one official Perforce `Services:` or `Type` token onto a typed
@@ -1908,6 +1990,97 @@ impl P4Client for CliP4Client {
         Ok(tables)
     }
 
+    async fn list_protects(
+        &self,
+        user: Option<&str>,
+        path: Option<&str>,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ProtectMatch>, P4Error> {
+        let user = validate_protects_user(user.unwrap_or(""))?;
+        let path = validate_protects_path(path.unwrap_or(""))?;
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: run the strictly read-only `p4 -ztag protects`
+        // concurrently across every selected commit server, with optional
+        // user (`-u`) and depot path (`-p`) filters. A failure on one commit
+        // server (e.g. insufficient super/admin permissions) is captured as a
+        // per-server error entry instead of failing the whole fan-out.
+        let mut tasks = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            let user = user.clone();
+            let path = path.clone();
+            tasks.spawn(async move {
+                // Strictly read-only: never pass mutating or interactive flags.
+                let mut args: Vec<String> = vec!["protects".to_string()];
+                if let Some(user) = user.as_deref() {
+                    args.push("-u".to_string());
+                    args.push(user.to_string());
+                }
+                if let Some(path) = path.as_deref() {
+                    args.push("-p".to_string());
+                    args.push(path.to_string());
+                }
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let result = client.run_ztag(target.port.as_deref(), &arg_refs).await;
+                (index, target, result)
+            });
+        }
+
+        let mut ordered: Vec<(usize, Vec<ProtectMatch>)> = Vec::with_capacity(tasks.len());
+        while let Some(joined) = tasks.join_next().await {
+            let (index, target, result) = joined
+                .map_err(|err| P4Error::CommandFailed(format!("p4 protects task failed: {err}")))?;
+            let entries = match result {
+                Ok(records) => records
+                    .iter()
+                    .flat_map(protect_matches_from_record)
+                    .map(|mut entry| {
+                        entry.commit_server.clone_from(&target.id);
+                        entry.commit_group.clone_from(&target.commit_group);
+                        entry.server_id.clone_from(&target.id);
+                        entry
+                    })
+                    .collect(),
+                Err(err) => {
+                    // Gracefully degrade per server (e.g. insufficient
+                    // `super`/`admin` permissions) without breaking the other
+                    // commit servers.
+                    tracing::warn!(
+                        commit_server = %target.id,
+                        %err,
+                        "p4 -ztag protects failed for commit server; returning per-server error"
+                    );
+                    vec![ProtectMatch {
+                        commit_server: target.id.clone(),
+                        commit_group: target.commit_group.clone(),
+                        server_id: target.id,
+                        access: String::new(),
+                        entity: String::new(),
+                        name: String::new(),
+                        host: String::new(),
+                        path: String::new(),
+                        raw: String::new(),
+                        error: Some(err.to_string()),
+                    }]
+                }
+            };
+            ordered.push((index, entries));
+        }
+
+        // Completion order is arbitrary, so re-order by target index to keep
+        // merged output deterministic.
+        ordered.sort_by_key(|(index, _)| *index);
+        Ok(ordered
+            .into_iter()
+            .flat_map(|(_, entries)| entries)
+            .collect())
+    }
+
     async fn list_licenses(
         &self,
         commit_servers: Option<&[String]>,
@@ -2484,11 +2657,11 @@ mod tests {
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
         depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
         license_from_record, merge_licenses, monitor_from_record, node_from_info,
-        parse_protect_entry, parse_ztag, path_size_from_record, protect_table_from_record,
-        resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
-        server_role_from_services, server_role_from_type, stream_from_record, trigger_from_entry,
-        triggers_from_record, upgrade_from_record, user_from_record, CommitServerTarget,
-        HealthStatus, ServerRole,
+        parse_protect_entry, parse_ztag, path_size_from_record, protect_matches_from_record,
+        protect_table_from_record, resolve_commit_group_target, server_node_from_record,
+        server_role_from_service_token, server_role_from_services, server_role_from_type,
+        stream_from_record, trigger_from_entry, triggers_from_record, upgrade_from_record,
+        user_from_record, CommitServerTarget, HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -6491,5 +6664,107 @@ esac"#,
         assert_eq!(table.sub_protections, None);
         assert_eq!(table.protections.len(), 1);
         assert_eq!(table.protections[0].access, "write");
+    }
+
+    /// Realistic `p4 -ztag protects` output shaped like verbatim server
+    /// output: fully populated structured-field records (one `-ztag` field
+    /// per line, records delimited by the repeated `Access` key) for every
+    /// effective match of one commit server.
+    #[test]
+    fn parses_ztag_protects_records_with_full_field_set() {
+        let sample = "\
+... Access super
+... Entity user
+... Name bruno
+... Host *
+... Path //...
+... Access write
+... Entity user
+... Name alex
+... Host *
+... Path //game/...
+... Access read
+... Entity group
+... Name contractors
+... Host 10.0.0.0/8
+... Path //game/assets/...
+";
+        let records = parse_ztag(sample);
+        assert_eq!(records.len(), 3);
+
+        let first = protect_matches_from_record(&records[0]);
+        assert_eq!(first.len(), 1);
+        let first = &first[0];
+        assert_eq!(first.access, "super");
+        assert_eq!(first.entity, "user");
+        assert_eq!(first.name, "bruno");
+        assert_eq!(first.host, "*");
+        assert_eq!(first.path, "//...");
+        assert_eq!(first.raw, "super user bruno * //...");
+        assert!(first.error.is_none());
+        // Commit identity is stamped by the fan-out, not the record mapper.
+        assert!(first.commit_server.is_empty());
+        assert!(first.commit_group.is_empty());
+        assert!(first.server_id.is_empty());
+
+        let third = protect_matches_from_record(&records[2]);
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].entity, "group");
+        assert_eq!(third[0].host, "10.0.0.0/8");
+        assert_eq!(third[0].path, "//game/assets/...");
+    }
+
+    /// Whole-line `p4 -ztag protects` records: several indexed effective
+    /// match lines echoed verbatim under one record (`Protects<N>` keys),
+    /// including quoted paths with spaces and `-` exclusions.
+    #[test]
+    fn parses_ztag_protects_whole_line_records() {
+        let sample = "\
+... Protects0 super user bruno * //...
+... Protects1 write user alex * \"//depot/my folder/...\"
+... Protects2 =open group contractors * -//engine/security/...
+";
+        let records = parse_ztag(sample);
+        // Distinct indexed keys land in a single record; every usable line
+        // still maps to its own match.
+        assert_eq!(records.len(), 1);
+        let matches = protect_matches_from_record(&records[0]);
+        assert_eq!(matches.len(), 3);
+
+        assert_eq!(matches[0].access, "super");
+        assert_eq!(matches[0].entity, "user");
+        assert_eq!(matches[0].name, "bruno");
+        assert_eq!(matches[0].host, "*");
+        assert_eq!(matches[0].path, "//...");
+        assert_eq!(matches[0].raw, "super user bruno * //...");
+
+        // Quoted paths with spaces stay intact in the path token.
+        assert_eq!(matches[1].path, "\"//depot/my folder/...\"");
+
+        // `-` path exclusions keep their leading dash.
+        assert_eq!(matches[2].access, "=open");
+        assert_eq!(matches[2].path, "-//engine/security/...");
+    }
+
+    /// Sparse structured records (missing optional fields) and records with
+    /// no usable protection fields.
+    #[test]
+    fn parses_ztag_protects_sparse_and_unusable_records() {
+        // Missing optional fields: only the tokens the server reported map
+        // through; the rest stay empty.
+        let sparse_records = parse_ztag("... Access list\n... Name guest\n");
+        assert_eq!(sparse_records.len(), 1);
+        let sparse = protect_matches_from_record(&sparse_records[0]);
+        assert_eq!(sparse.len(), 1);
+        assert_eq!(sparse[0].access, "list");
+        assert_eq!(sparse[0].name, "guest");
+        assert_eq!(sparse[0].entity, "");
+        assert_eq!(sparse[0].host, "");
+        assert_eq!(sparse[0].path, "");
+        assert_eq!(sparse[0].raw, "list guest");
+
+        // A record with no usable protection fields yields no matches.
+        let noise = parse_ztag("... Something unrelated\n");
+        assert!(protect_matches_from_record(&noise[0]).is_empty());
     }
 }

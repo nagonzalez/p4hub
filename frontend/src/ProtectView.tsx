@@ -5,6 +5,7 @@ import type { ProtectEntry, ProtectTable, TopologySnapshot } from './types';
 import {
   commitServerMatches,
   primaryCommitServerId,
+  protectAccessBadge,
   protectEntryMatchesQuery,
   uniqueCommitServers,
 } from './utils';
@@ -12,29 +13,6 @@ import {
 interface FlattenedProtectRow {
   table: ProtectTable;
   entry: ProtectEntry;
-}
-
-const ACCESS_BADGE: Record<string, string> = {
-  super:
-    'bg-rose-500/10 text-rose-700 ring-1 ring-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300',
-  admin:
-    'bg-amber-500/10 text-amber-700 ring-1 ring-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300',
-  write:
-    'bg-emerald-500/10 text-emerald-700 ring-1 ring-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300',
-  open:
-    'bg-sky-500/10 text-sky-700 ring-1 ring-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300',
-  read:
-    'bg-indigo-500/10 text-indigo-700 ring-1 ring-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300',
-  list:
-    'bg-slate-500/10 text-slate-600 ring-1 ring-slate-500/30 dark:bg-slate-500/15 dark:text-slate-300',
-};
-
-const ACCESS_BADGE_FALLBACK =
-  'bg-slate-500/10 text-slate-600 ring-1 ring-slate-500/30 dark:bg-slate-500/15 dark:text-slate-300';
-
-function accessBadge(access: string): string {
-  const normalized = access.trim().toLowerCase().replace(/^=/, '');
-  return ACCESS_BADGE[normalized] ?? ACCESS_BADGE_FALLBACK;
 }
 
 function ProtectRow({ row }: { row: FlattenedProtectRow }) {
@@ -50,7 +28,7 @@ function ProtectRow({ row }: { row: FlattenedProtectRow }) {
       </td>
       <td className="whitespace-nowrap px-4 py-2.5">
         <span
-          className={`inline-flex rounded-full px-2.5 py-0.5 font-mono text-xs font-medium ${accessBadge(entry.access)}`}
+          className={`inline-flex rounded-full px-2.5 py-0.5 font-mono text-xs font-medium ${protectAccessBadge(entry.access)}`}
         >
           {entry.access || 'unknown'}
         </span>

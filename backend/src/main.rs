@@ -32,6 +32,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/changes", get(api::changes))
         .route("/api/v1/triggers", get(api::triggers))
         .route("/api/v1/protect", get(api::protect))
+        .route("/api/v1/protects", get(api::protects))
         .route("/api/v1/license", get(api::license))
         .route("/api/v1/monitor", get(api::monitor))
         .route("/api/v1/upgrades", get(api::upgrades))
@@ -584,10 +585,11 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(tool_names.len(), 15);
+        assert_eq!(tool_names.len(), 16);
         assert!(tool_names.contains(&"p4_get_sizes".to_string()));
         assert!(tool_names.contains(&"p4_get_triggers".to_string()));
         assert!(tool_names.contains(&"p4_list_upgrades".to_string()));
+        assert!(tool_names.contains(&"p4_list_protects".to_string()));
 
         let call_req = Request::builder()
             .method("POST")
@@ -1457,6 +1459,7 @@ mod tests {
             "p4_list_streams",
             "p4_list_changes",
             "p4_get_protect",
+            "p4_list_protects",
             "p4_get_license",
             "p4_list_monitor",
             "p4_list_upgrades",
@@ -1764,6 +1767,175 @@ mod tests {
         let filtered: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(filtered.as_array().unwrap().len(), 1);
         assert_eq!(filtered[0]["commitServer"], "commit-eu-central");
+    }
+
+    /// `GET /api/v1/protects` returns every effective match across both mock
+    /// commit servers with commit server attribution, and honors the
+    /// `commitServer` (both spellings), `user`, and `path` filters.
+    #[tokio::test]
+    async fn protects_endpoint_returns_matches_and_filters_by_commit_server() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/protects")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let matches: Value = serde_json::from_slice(&body).unwrap();
+        let arr = matches.as_array().unwrap();
+        assert!(!arr.is_empty());
+        for entry in arr {
+            assert_eq!(entry["commitGroup"], entry["commitServer"]);
+            assert_eq!(entry["serverId"], entry["commitServer"]);
+            assert!(entry["error"].is_null());
+        }
+
+        // The `p4` server name spelling filters exactly like the `ServerID`.
+        let filtered_res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/protects?commitServer=p4-commit-02")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered_res.status(), StatusCode::OK);
+        let body = to_bytes(filtered_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let filtered: Value = serde_json::from_slice(&body).unwrap();
+        let filtered = filtered.as_array().unwrap();
+        assert!(!filtered.is_empty());
+        assert!(filtered
+            .iter()
+            .all(|entry| entry["commitServer"] == "commit-eu-central"));
+
+        // The `?user=` filter expands wildcard rules and mock group
+        // memberships.
+        let user_res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/protects?user=alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(user_res.status(), StatusCode::OK);
+        let body = to_bytes(user_res.into_body(), usize::MAX).await.unwrap();
+        let user_matches: Value = serde_json::from_slice(&body).unwrap();
+        let user_matches = user_matches.as_array().unwrap();
+        assert!(!user_matches.is_empty());
+        assert!(user_matches.iter().any(|entry| entry["name"] == "*"));
+
+        // The `?path=` filter narrows by depot prefix, including `-`
+        // exclusions.
+        let path_res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/protects?path=%2F%2Fengine%2F...")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(path_res.status(), StatusCode::OK);
+        let body = to_bytes(path_res.into_body(), usize::MAX).await.unwrap();
+        let path_matches: Value = serde_json::from_slice(&body).unwrap();
+        let path_matches = path_matches.as_array().unwrap();
+        assert!(!path_matches.is_empty());
+        assert!(path_matches.iter().all(|entry| {
+            entry["path"] == "//..."
+                || entry["path"] == "-//engine/security/..."
+                || entry["path"].as_str().unwrap().starts_with("//engine/")
+        }));
+    }
+
+    /// Flag-injection attempts and malformed depot specs are rejected as 400
+    /// before any `p4` invocation.
+    #[tokio::test]
+    async fn protects_endpoint_rejects_invalid_filters() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/protects?user=-super")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/protects?path=%2F%2Fgame%23have")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// `p4_list_protects` returns the mock effective protects with commit
+    /// server attribution, honors the `commitServer`/`user` arguments, and
+    /// rejects invalid arguments with JSON-RPC errors.
+    #[tokio::test]
+    async fn mcp_p4_list_protects_tool_works_and_validates_args() {
+        async fn call(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_list_protects", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let ok = call(json!({ "commitServer": "commit-us-west" })).await;
+        assert!(ok["result"]["content"][0]["text"].is_string());
+        let text = ok["result"]["content"][0]["text"].as_str().unwrap();
+        let rows: Value = serde_json::from_str(text).unwrap();
+        let rows = rows.as_array().unwrap();
+        assert!(!rows.is_empty());
+        assert!(rows
+            .iter()
+            .all(|row| row["commitServer"] == "commit-us-west"));
+
+        let filtered = call(json!({ "user": "alice" })).await;
+        let text = filtered["result"]["content"][0]["text"].as_str().unwrap();
+        let rows: Value = serde_json::from_str(text).unwrap();
+        let rows = rows.as_array().unwrap();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|row| {
+            matches!(
+                row["name"].as_str().unwrap(),
+                "*" | "alice" | "contractors" | "release-eng"
+            )
+        }));
+
+        let bad_user = call(json!({ "user": 42 })).await;
+        assert_eq!(bad_user["error"]["code"], -32602);
+
+        let bad_path = call(json!({ "path": "//game#have" })).await;
+        assert_eq!(bad_path["error"]["code"], -32602);
     }
 
     #[tokio::test]
