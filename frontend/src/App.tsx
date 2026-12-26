@@ -34,6 +34,7 @@ import DepotsStreamsView from './DepotsStreamsView';
 import GroupsView from './GroupsView';
 import LicenseView from './LicenseView';
 import MonitorView from './MonitorView';
+import ProtectView from './ProtectView';
 import ReviewsView from './ReviewsView';
 import UsersView from './UsersView';
 import { useTheme, type ThemeMode } from './theme';
@@ -75,6 +76,7 @@ type Tab =
   | 'topology'
   | 'depots'
   | 'changes'
+  | 'protect'
   | 'license'
   | 'monitor'
   | 'clients'
@@ -86,6 +88,7 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'topology', label: 'Topology' },
   { id: 'depots', label: 'Depots & Streams' },
   { id: 'changes', label: 'Changelists' },
+  { id: 'protect', label: 'Protections' },
   { id: 'license', label: 'License' },
   { id: 'monitor', label: 'Monitor' },
   { id: 'clients', label: 'Clients' },
@@ -891,6 +894,7 @@ export default function App() {
         {tab === 'topology' && <TopologyView />}
         {tab === 'depots' && <DepotsStreamsView />}
         {tab === 'changes' && <ChangesView />}
+        {tab === 'protect' && <ProtectView />}
         {tab === 'license' && <LicenseView />}
         {tab === 'monitor' && <MonitorView />}
         {tab === 'clients' && <ClientsView />}

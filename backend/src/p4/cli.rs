@@ -5,8 +5,9 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
     validate_commit_group_label, validate_depot_name, Changelist, ClientWorkspace, Depot,
-    HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group, P4User, ReviewSubscription,
-    ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
+    HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group, P4User, ProtectEntry,
+    ProtectTable, ReviewSubscription, ServerNode, ServerRole, SetCommitGroupResult, Stream,
+    TopologySnapshot, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -611,6 +612,73 @@ pub fn depot_from_record(record: &HashMap<String, String>) -> Depot {
         stream_depth: ztag_field(record, &["streamDepth", "StreamDepth", "streamdepth"])
             .and_then(|depth| depth.parse::<u32>().ok()),
         spec_map: ztag_field(record, &["specMap", "SpecMap"]).map(str::to_string),
+    }
+}
+
+/// Parses one `Protections<N>` line from `p4 -ztag protect -o` into a typed
+/// [`ProtectEntry`], preserving the raw text verbatim.
+///
+/// The first four whitespace-separated tokens are `access`, `kind`, `name`,
+/// and `host`; everything remaining (trimmed) is kept as `path` so quoted
+/// depot paths with spaces and leading `-` exclusions stay intact.
+pub fn parse_protect_entry(index: usize, raw: &str) -> ProtectEntry {
+    let trimmed = raw.trim();
+    let mut parts = Vec::with_capacity(4);
+    let mut rest = trimmed;
+    for _ in 0..4 {
+        rest = rest.trim_start();
+        if let Some(pos) = rest.find(char::is_whitespace) {
+            parts.push(&rest[..pos]);
+            rest = &rest[pos..];
+        } else {
+            parts.push(rest);
+            rest = "";
+            break;
+        }
+    }
+    let path = rest.trim();
+
+    ProtectEntry {
+        index,
+        access: parts.first().copied().unwrap_or_default().to_string(),
+        kind: parts.get(1).copied().unwrap_or_default().to_string(),
+        name: parts.get(2).copied().unwrap_or_default().to_string(),
+        host: parts.get(3).copied().unwrap_or_default().to_string(),
+        path: path.to_string(),
+        raw: trimmed.to_string(),
+    }
+}
+
+/// Maps one `p4 -ztag protect -o` record onto a typed [`ProtectTable`],
+/// preserving every field reported by the server (`Update`, `Description`,
+/// `SubProtections`, and indexed `Protections<N>` entries sorted numerically).
+pub fn protect_table_from_record(record: &HashMap<String, String>) -> ProtectTable {
+    let mut indexed_entries: Vec<(usize, ProtectEntry)> = record
+        .iter()
+        .filter_map(|(key, value)| {
+            let suffix = key
+                .strip_prefix("Protections")
+                .or_else(|| key.strip_prefix("protections"))?;
+            let index = suffix.parse::<usize>().ok()?;
+            Some((index, parse_protect_entry(index, value)))
+        })
+        .collect();
+    indexed_entries.sort_by_key(|(index, _)| *index);
+
+    ProtectTable {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        update: ztag_field(record, &["Update", "update"]).map(str::to_string),
+        description: ztag_field(record, &["Description", "desc", "description"])
+            .map(str::to_string),
+        sub_protections: ztag_field(record, &["SubProtections", "subProtections"])
+            .map(str::to_string),
+        protections: indexed_entries
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .collect(),
+        error: None,
     }
 }
 
@@ -1470,6 +1538,79 @@ impl P4Client for CliP4Client {
         Ok(changes)
     }
 
+    async fn get_protect(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ProtectTable>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Fan out read-only `p4 -ztag protect -o` queries concurrently across
+        // all selected commit servers (Parallelize-First).
+        let mut join_set = tokio::task::JoinSet::new();
+        for target in selected {
+            let client = self.clone();
+            join_set.spawn(async move {
+                // Strictly read-only: never pass mutating flags such as `-i`.
+                let result = client
+                    .run_ztag(target.port.as_deref(), &["protect", "-o"])
+                    .await;
+                let mut table = match result {
+                    Ok(records) => records
+                        .first()
+                        .map(protect_table_from_record)
+                        .unwrap_or_else(|| ProtectTable {
+                            commit_server: String::new(),
+                            commit_group: String::new(),
+                            server_id: String::new(),
+                            update: None,
+                            description: None,
+                            sub_protections: None,
+                            protections: Vec::new(),
+                            error: None,
+                        }),
+                    Err(err) => {
+                        // Gracefully degrade per server (e.g. insufficient
+                        // `super`/`admin` permissions) without breaking other
+                        // commit servers.
+                        tracing::warn!(
+                            commit_server = %target.id,
+                            %err,
+                            "p4 -ztag protect -o failed; returning per-server error"
+                        );
+                        ProtectTable {
+                            commit_server: String::new(),
+                            commit_group: String::new(),
+                            server_id: String::new(),
+                            update: None,
+                            description: None,
+                            sub_protections: None,
+                            protections: Vec::new(),
+                            error: Some(err.to_string()),
+                        }
+                    }
+                };
+                table.commit_server.clone_from(&target.id);
+                table.commit_group.clone_from(&target.commit_group);
+                table.server_id.clone_from(&target.id);
+                table
+            });
+        }
+
+        let mut tables = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(table) => tables.push(table),
+                Err(err) => return Err(P4Error::CommandFailed(err.to_string())),
+            }
+        }
+        tables.sort_by(|a, b| a.commit_server.cmp(&b.commit_server));
+        Ok(tables)
+    }
+
     async fn list_licenses(
         &self,
         commit_servers: Option<&[String]>,
@@ -2032,10 +2173,11 @@ mod tests {
     use super::{
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
         depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
-        license_from_record, merge_licenses, monitor_from_record, node_from_info, parse_ztag,
-        resolve_commit_group_target, review_from_record, server_node_from_record,
-        server_role_from_service_token, server_role_from_services, server_role_from_type,
-        stream_from_record, user_from_record, CommitServerTarget, HealthStatus, ServerRole,
+        license_from_record, merge_licenses, monitor_from_record, node_from_info,
+        parse_protect_entry, parse_ztag, protect_table_from_record, resolve_commit_group_target,
+        review_from_record, server_node_from_record, server_role_from_service_token,
+        server_role_from_services, server_role_from_type, stream_from_record, user_from_record,
+        CommitServerTarget, HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -5517,5 +5659,64 @@ esac"#,
                 Err(P4Error::CommandFailed(_))
             ));
         }
+    }
+
+    #[test]
+    fn parses_ztag_protect_record_and_entries() {
+        let sample = "\
+... Update 2025/02/19 14:22:10
+... Description Primary protections table
+... SubProtections 0
+... Protections0 write user * * //...
+... Protections1 super user p4admin 10.0.0.0/8 //...
+... Protections2 read group devs * \"//depot/my folder/...\"
+... Protections10 =open user bob * -//depot/secret/...
+";
+        let records = parse_ztag(sample);
+        assert_eq!(records.len(), 1);
+        let table = protect_table_from_record(&records[0]);
+        assert_eq!(table.update.as_deref(), Some("2025/02/19 14:22:10"));
+        assert_eq!(
+            table.description.as_deref(),
+            Some("Primary protections table")
+        );
+        assert_eq!(table.sub_protections.as_deref(), Some("0"));
+        assert_eq!(table.protections.len(), 4);
+        assert_eq!(table.protections[0].index, 0);
+        assert_eq!(table.protections[0].access, "write");
+        assert_eq!(table.protections[0].kind, "user");
+        assert_eq!(table.protections[0].name, "*");
+        assert_eq!(table.protections[0].host, "*");
+        assert_eq!(table.protections[0].path, "//...");
+        assert_eq!(table.protections[2].path, "\"//depot/my folder/...\"");
+        // Numeric sort places index 10 after index 2.
+        assert_eq!(table.protections[3].index, 10);
+        assert_eq!(table.protections[3].access, "=open");
+        assert_eq!(table.protections[3].path, "-//depot/secret/...");
+        assert!(table.error.is_none());
+
+        let parsed = parse_protect_entry(5, "list group qa * -//private/...");
+        assert_eq!(parsed.index, 5);
+        assert_eq!(parsed.access, "list");
+        assert_eq!(parsed.kind, "group");
+        assert_eq!(parsed.name, "qa");
+        assert_eq!(parsed.host, "*");
+        assert_eq!(parsed.path, "-//private/...");
+        assert_eq!(parsed.raw, "list group qa * -//private/...");
+    }
+
+    #[test]
+    fn parses_ztag_protect_record_with_missing_optional_fields() {
+        let sample = "\
+... Protections0 write user * * //...
+";
+        let records = parse_ztag(sample);
+        assert_eq!(records.len(), 1);
+        let table = protect_table_from_record(&records[0]);
+        assert_eq!(table.update, None);
+        assert_eq!(table.description, None);
+        assert_eq!(table.sub_protections, None);
+        assert_eq!(table.protections.len(), 1);
+        assert_eq!(table.protections[0].access, "write");
     }
 }
