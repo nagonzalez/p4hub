@@ -128,6 +128,25 @@ number) across commit servers before `limit` is applied.
 Non-string `depot` or `commitServer` arguments are rejected with JSON-RPC error
 `-32602` (invalid params).
 
+### `p4_list_hotfiles`
+
+List the files most frequently accessed on the commit servers (backed by
+`p4 -ztag hotfiles`, strictly read-only) across every configured commit server
+with commit server attribution. Servers that deny the query (it is typically
+restricted to super/admin users) are skipped without affecting the others; if
+every selected commit server denies it, the tool returns a JSON-RPC error.
+
+- **Input schema:**
+
+  | Argument | Type | Required | Description |
+  | --- | --- | --- | --- |
+  | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit hot files to those commit servers. |
+
+- **Output:** JSON array of hot files, each with `commitServer`, `file`, `user` (`null` when the server aggregates across users or omits the field), `client` (`null` when not reported), and `count` (`null` when not reported).
+
+Non-string `commitServer` arguments are rejected with JSON-RPC error `-32602`
+(invalid params).
+
 ## Example `curl` requests
 
 Replace `localhost:3001` with your p4hub host/port if different.

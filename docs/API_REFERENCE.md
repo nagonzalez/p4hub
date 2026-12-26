@@ -420,6 +420,64 @@ curl "http://localhost:8080/api/v1/changes?commitServer=commit-eu-central"
 
 ---
 
+## `GET /api/v1/hotfiles`
+
+Lists the files most frequently accessed on the commit servers (backed by
+`p4 -ztag hotfiles`) across every configured commit server, with commit server
+attribution. The query is strictly read-only.
+
+**Query parameters**
+
+| Parameter      | Type   | Required | Description                                                              |
+|----------------|--------|----------|--------------------------------------------------------------------------|
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
+| `refresh`      | bool   | no       | Bypass the cache and query the commit servers directly. Default `false`. |
+
+`p4 hotfiles` is restricted to super/admin users on many installations;
+commit servers that deny the command are skipped without affecting the others.
+If every selected commit server denies the query, the endpoint returns
+`502 Bad Gateway`.
+
+**Example request**
+
+```bash
+curl "http://localhost:8080/api/v1/hotfiles"
+curl "http://localhost:8080/api/v1/hotfiles?commitServer=commit-eu-central"
+```
+
+**Example response** — `200 OK`
+
+```json
+[
+  {
+    "commitServer": "commit-us-west",
+    "file": "//game/main/Source/Engine/TerrainRenderer.cpp",
+    "user": "alice",
+    "client": "alice_game_ws",
+    "count": 1284
+  },
+  {
+    "commitServer": "commit-eu-central",
+    "file": "//tools/main/Build/Scripts/package_build.py",
+    "user": "build-service",
+    "client": null,
+    "count": 772
+  }
+]
+```
+
+`HotFile` fields:
+
+| Field          | Type            | Description                                                        |
+|----------------|-----------------|--------------------------------------------------------------------|
+| `commitServer` | string          | Identifier of the commit server that reported the record.           |
+| `file`         | string          | Depot file path of the hot file.                                    |
+| `user`         | string \| null  | User the access activity is attributed to; `null` when the server aggregates across users or omits the field. |
+| `client`       | string \| null  | Client workspace the access activity came from; `null` when not reported. |
+| `count`        | integer \| null | Number of accesses reported by the server; `null` when not reported. |
+
+---
+
 ## Endpoint summary
 
 | Method | Path                 | Description                                  |
@@ -429,3 +487,4 @@ curl "http://localhost:8080/api/v1/changes?commitServer=commit-eu-central"
 | GET    | `/api/v1/depots`     | Depots across all commit servers, with `?commitServer=` filter. |
 | GET    | `/api/v1/streams`    | Streams, with `?depot=` and `?commitServer=` filters. |
 | GET    | `/api/v1/changes`    | Recent changelists, with `?limit=`, `?depot=`, and `?commitServer=` filters. |
+| GET    | `/api/v1/hotfiles`   | Most-accessed files, with `?commitServer=` and `?refresh=` filters. |

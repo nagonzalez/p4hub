@@ -32,6 +32,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/changes", get(api::changes))
         .route("/api/v1/users", get(api::users))
         .route("/api/v1/clients", get(api::clients))
+        .route("/api/v1/hotfiles", get(api::hotfiles))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -151,6 +152,7 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["changesSecs"], 10);
         assert_eq!(json["cache"]["ttls"]["usersSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["clientsSecs"], 300);
+        assert_eq!(json["cache"]["ttls"]["hotfilesSecs"], 60);
     }
 
     #[tokio::test]
@@ -423,7 +425,7 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 9);
 
         let call_req = Request::builder()
             .method("POST")
@@ -1066,6 +1068,9 @@ mod tests {
             ("p4_list_clients", json!({ "commitServer": 123 })),
             ("p4_list_clients", json!({ "commitGroup": ["commit-a"] })),
             ("p4_list_clients", json!({ "commitServer": null })),
+            ("p4_list_hotfiles", json!({ "commitServer": 123 })),
+            ("p4_list_hotfiles", json!({ "commitGroup": ["commit-a"] })),
+            ("p4_list_hotfiles", json!({ "commitServer": null })),
         ] {
             let req = Request::builder()
                 .method("POST")
@@ -1167,6 +1172,7 @@ mod tests {
             "p4_list_changes",
             "p4_list_users",
             "p4_list_clients",
+            "p4_list_hotfiles",
         ] {
             let tool = tools
                 .iter()
@@ -1593,6 +1599,163 @@ mod tests {
                 "dave_engine_ws",
                 "erin_game_ws",
                 "build-service"
+            ]
+        );
+
+        let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
+        let text = unknown["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    /// `GET /api/v1/hotfiles` exposes every mock hot file with the complete
+    /// `p4 -ztag hotfiles` field set and commit server attribution.
+    #[tokio::test]
+    async fn hotfiles_endpoint_returns_mock_hotfiles_with_full_field_set() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/hotfiles")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let hotfiles = json.as_array().unwrap();
+        // The mock dataset has 10 hot files across both commit servers.
+        assert_eq!(hotfiles.len(), 10);
+
+        let terrain = hotfiles
+            .iter()
+            .find(|hotfile| hotfile["file"] == "//game/main/Source/Engine/TerrainRenderer.cpp")
+            .expect("TerrainRenderer.cpp");
+        assert_eq!(terrain["user"], "alice");
+        assert_eq!(terrain["client"], "alice_game_ws");
+        assert_eq!(terrain["count"], 1_284);
+        assert_eq!(terrain["commitServer"], "commit-us-west");
+        assert_eq!(terrain["commitGroup"], "commit-us-west");
+        assert_eq!(terrain["serverId"], "commit-us-west");
+
+        // Server-aggregated rows omit the accessing user/client fields
+        // without breaking the record.
+        let aggregated = hotfiles
+            .iter()
+            .find(|hotfile| hotfile["file"] == "//game/main/Content/Shared/terrain_atlas.vdb")
+            .expect("terrain_atlas.vdb");
+        assert!(aggregated["user"].is_null());
+        assert!(aggregated["client"].is_null());
+        assert_eq!(aggregated["count"], 4_210);
+    }
+
+    /// `?commitServer=` / `?commitGroup=` narrow the hot-file list to the
+    /// requested commit servers; unknown identifiers match nothing.
+    #[tokio::test]
+    async fn hotfiles_endpoint_supports_commit_server_filter() {
+        async fn get_json(uri: &str) -> Value {
+            let res = test_app()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        // Either spelling of the commit server identifier is accepted.
+        let by_id = get_json("/api/v1/hotfiles?commitServer=commit-eu-central").await;
+        let by_name = get_json("/api/v1/hotfiles?commitServer=p4-commit-02").await;
+        assert_eq!(by_id, by_name);
+        let files: Vec<&str> = by_id
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hotfile| hotfile["file"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            files,
+            vec![
+                "//tools/main/Build/Scripts/package_build.py",
+                "//tools/main/Build/Cache/distiller_cache.bin",
+                "//tools/integration/Config/tools_common.ini",
+                "//docs/main/StyleGuide.md",
+                "//tools/main/License/LICENSE",
+            ]
+        );
+        let eu = by_id.as_array().unwrap();
+        assert!(eu
+            .iter()
+            .all(|hotfile| hotfile["commitGroup"] == "commit-eu-central"
+                && hotfile["serverId"] == "commit-eu-central"));
+
+        // Comma-separated filters aggregate both commit servers.
+        let combined =
+            get_json("/api/v1/hotfiles?commitServer=commit-us-west,commit-eu-central").await;
+        assert_eq!(combined.as_array().unwrap().len(), 10);
+
+        let unknown = get_json("/api/v1/hotfiles?commitServer=commit-nowhere").await;
+        assert_eq!(unknown.as_array().unwrap().len(), 0);
+    }
+
+    /// The `p4_list_hotfiles` MCP tool returns the full hot-file field set
+    /// and honors the shared `commitServer` / `commitGroup` filters.
+    #[tokio::test]
+    async fn mcp_p4_list_hotfiles_tool_works() {
+        async fn call(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_list_hotfiles", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let all = call(json!({})).await;
+        assert!(all["error"].is_null(), "{all:?}");
+        let text = all["result"]["content"][0]["text"].as_str().unwrap();
+        let hotfiles: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(hotfiles.as_array().unwrap().len(), 10);
+        assert!(text.contains("//game/main/Source/Engine/TerrainRenderer.cpp"));
+        assert!(text.contains("//tools/main/Build/Scripts/package_build.py"));
+
+        let filtered = call(json!({ "commitServer": "commit-us-west" })).await;
+        assert!(filtered["error"].is_null(), "{filtered:?}");
+        let text = filtered["result"]["content"][0]["text"].as_str().unwrap();
+        let hotfiles: Value = serde_json::from_str(text).unwrap();
+        let files: Vec<&str> = hotfiles
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hotfile| hotfile["file"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            files,
+            vec![
+                "//game/main/Source/Engine/TerrainRenderer.cpp",
+                "//game/main/Content/Shared/terrain_atlas.vdb",
+                "//engine/main/Source/Core/PhysicsScene.cpp",
+                "//game/main/Config/Levels/terran_skies.ini",
+                "//game/main/Content/Build/AssetCache.bin",
             ]
         );
 

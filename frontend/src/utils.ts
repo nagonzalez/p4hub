@@ -1,4 +1,4 @@
-import type { Changelist, ClientWorkspace, P4User, ServerRole, Stream } from './types';
+import type { Changelist, ClientWorkspace, HotFile, P4User, ServerRole, Stream } from './types';
 
 export function formatUptime(seconds: number): string {
   if (seconds <= 0) return '0m';
@@ -76,6 +76,18 @@ export function clientMatchesQuery(client: ClientWorkspace, query: string): bool
     (client.root?.toLowerCase().includes(needle) ?? false) ||
     (client.stream?.toLowerCase().includes(needle) ?? false) ||
     client.description.toLowerCase().includes(needle)
+  );
+}
+
+/** Case-insensitive hot-file search across depot file path, user, and client. */
+export function hotFileMatchesQuery(hotFile: HotFile, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    (hotFile.file?.toLowerCase().includes(needle) ?? false) ||
+    (hotFile.user?.toLowerCase().includes(needle) ?? false) ||
+    (hotFile.client?.toLowerCase().includes(needle) ?? false)
   );
 }
 

@@ -220,3 +220,20 @@ export interface ClientWorkspace {
   /** Last access time (unix epoch seconds) reported by `p4 -ztag clients`. */
   access: number | null;
 }
+
+export interface HotFile {
+  /** Identifier of the commit server that reported this record (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this record's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server that reported this record. */
+  serverId: string;
+  /** Depot file path of the hot file reported by `p4 -ztag hotfiles`. */
+  file: string | null;
+  /** User the access activity is attributed to; `null` when the server aggregates across users or omits it. */
+  user: string | null;
+  /** Client workspace the access activity came from; `null` when not reported. */
+  client: string | null;
+  /** Number of accesses reported by the server; `null` when not reported. */
+  count: number | null;
+}

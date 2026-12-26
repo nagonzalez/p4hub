@@ -34,8 +34,8 @@ use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 use super::{
-    Changelist, ClientWorkspace, Depot, P4Client, P4Error, P4User, SetCommitGroupResult, Stream,
-    TopologySnapshot,
+    Changelist, ClientWorkspace, Depot, HotFile, P4Client, P4Error, P4User, SetCommitGroupResult,
+    Stream, TopologySnapshot,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -72,6 +72,7 @@ pub struct CacheTtls {
     pub changes: Duration,
     pub users: Duration,
     pub clients: Duration,
+    pub hotfiles: Duration,
 }
 
 impl Default for CacheTtls {
@@ -86,6 +87,9 @@ impl Default for CacheTtls {
             // share that cadence.
             users: Duration::from_secs(300),
             clients: Duration::from_secs(300),
+            // Hot-file access counts move faster than workspaces but slower
+            // than changelists, so they get a middle-ground default TTL.
+            hotfiles: Duration::from_secs(60),
         }
     }
 }
@@ -101,6 +105,7 @@ impl CacheTtls {
             changes: env_duration("P4HUB_CACHE_TTL_CHANGES_SECS", 10),
             users: env_duration("P4HUB_CACHE_TTL_USERS_SECS", 300),
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
+            hotfiles: env_duration("P4HUB_CACHE_TTL_HOTFILES_SECS", 60),
         }
     }
 }
@@ -1195,6 +1200,26 @@ impl CachedP4Client {
         .await
     }
 
+    pub async fn list_hotfiles_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<HotFile>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached(
+            "hotfiles",
+            &params,
+            self.ttls.hotfiles,
+            refresh,
+            move || {
+                let servers = servers.clone();
+                async move { self.inner.list_hotfiles(servers.as_deref()).await }
+            },
+        )
+        .await
+    }
+
     /// Invalidates every cached entry belonging to this provider (topology,
     /// depots, streams, changes, and users).
     pub async fn invalidate_all(&self) {
@@ -1269,6 +1294,15 @@ impl P4Client for CachedP4Client {
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<ClientWorkspace>, P4Error> {
         self.list_clients_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_hotfiles(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<HotFile>, P4Error> {
+        self.list_hotfiles_cached(commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1372,6 +1406,15 @@ mod tests {
             &self,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<ClientWorkspace>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_hotfiles(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<HotFile>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
@@ -2414,5 +2457,6 @@ mod tests {
         assert_eq!(ttls.changes, Duration::from_secs(10));
         assert_eq!(ttls.users, Duration::from_secs(300));
         assert_eq!(ttls.clients, Duration::from_secs(300));
+        assert_eq!(ttls.hotfiles, Duration::from_secs(60));
     }
 }
