@@ -201,6 +201,31 @@ failed (a healthy server reporting zero steps returns an empty list).
 Non-string `commitServer` or `commitGroup` arguments are rejected with JSON-RPC
 error `-32602` (invalid params).
 
+### `p4_get_diskspace`
+
+Report read-only Perforce server filesystem disk usage (strictly read-only
+`p4 -ztag diskspace`) across every configured commit server with commit server
+attribution, filesystem type, total size, used and available bytes, the raw
+used percentage, and the mount point. The command never mutates server state;
+it only reports filesystem disk usage. Each server's filesystems keep the
+server's reported order across commit servers. `p4 diskspace` may require
+`super`/`admin` access: commit servers that refuse it are skipped individually
+so the other servers' results survive; the tool only fails when every
+configured commit server failed (a healthy server reporting zero filesystems
+returns an empty list).
+
+- **Input schema:**
+
+  | Argument | Type | Required | Description |
+  | --- | --- | --- | --- |
+  | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit disk usage entries to those commit servers. |
+  | `commitGroup` | string | no | Optional commit group identifier(s) (comma-separated for several) matching an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+
+- **Output:** JSON array of disk usage entries, each with `commitServer`, `commitGroup` (commit root `ServerID`), `serverId` (the reporting commit server's `ServerID`), `filesystemType` (filesystem type reported by `type`, e.g. `external`), `size` (total filesystem size in bytes; `null` when not reported), `used` (used space in bytes; `null` when not reported), `avail` (available space in bytes; `null` when not reported), `usedPct` (raw used percentage exactly as reported by p4; `null` when not reported), and `mountPoint` (filesystem mount point; `null` when not reported).
+
+Non-string `commitServer` or `commitGroup` arguments are rejected with JSON-RPC
+error `-32602` (invalid params).
+
 ### `p4_get_license`
 
 Read Perforce license details across every configured commit server as one

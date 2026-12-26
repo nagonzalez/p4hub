@@ -35,6 +35,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/license", get(api::license))
         .route("/api/v1/monitor", get(api::monitor))
         .route("/api/v1/upgrades", get(api::upgrades))
+        .route("/api/v1/diskspace", get(api::diskspace))
         .route("/api/v1/users", get(api::users))
         .route("/api/v1/clients", get(api::clients))
         .route("/api/v1/sizes", get(api::sizes))
@@ -161,6 +162,7 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["clientsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["groupsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["upgradesSecs"], 300);
+        assert_eq!(json["cache"]["ttls"]["diskspaceSecs"], 300);
     }
 
     #[tokio::test]
@@ -255,6 +257,18 @@ mod tests {
         assert_eq!(res.headers()["x-cache"], "BYPASS");
         // Filtered and unfiltered upgrade queries are distinct cache keys.
         let res = get(app.clone(), "/api/v1/upgrades?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+
+        // Disk space entries carry the same cache semantics, including
+        // ?refresh=true.
+        let res = get(app.clone(), "/api/v1/diskspace").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/diskspace").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/diskspace?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        // Filtered and unfiltered diskspace queries are distinct cache keys.
+        let res = get(app.clone(), "/api/v1/diskspace?commitServer=commit-us-west").await;
         assert_eq!(res.headers()["x-cache"], "MISS");
     }
 
@@ -584,10 +598,11 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(tool_names.len(), 15);
+        assert_eq!(tool_names.len(), 16);
         assert!(tool_names.contains(&"p4_get_sizes".to_string()));
         assert!(tool_names.contains(&"p4_get_triggers".to_string()));
         assert!(tool_names.contains(&"p4_list_upgrades".to_string()));
+        assert!(tool_names.contains(&"p4_get_diskspace".to_string()));
 
         let call_req = Request::builder()
             .method("POST")
@@ -670,6 +685,69 @@ mod tests {
 
         // A non-string commitServer argument is rejected with -32602.
         let json = call_triggers(json!({ "commitServer": 42 })).await;
+        assert_eq!(json["error"]["code"], -32602);
+    }
+
+    /// `p4_get_diskspace` returns the mock disk space entries with commit
+    /// server attribution and the full real `p4 -ztag diskspace` field set,
+    /// and its `commitServer` argument narrows the result.
+    #[tokio::test]
+    async fn mcp_p4_get_diskspace_tool_works() {
+        async fn call_diskspace(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_get_diskspace", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        let json = call_diskspace(json!({})).await;
+        assert!(json["error"].is_null(), "unexpected error: {json}");
+        let text = json["result"]["content"][0]["text"].as_str().unwrap();
+        let entries: Value = serde_json::from_str(text).unwrap();
+        let entries = entries.as_array().unwrap();
+        // 2 filesystems on commit-us-west plus 1 on commit-eu-central.
+        assert_eq!(entries.len(), 3);
+        assert!(entries.iter().all(|entry| {
+            entry["commitServer"]
+                .as_str()
+                .is_some_and(|server| server == "commit-us-west" || server == "commit-eu-central")
+        }));
+        let root = entries
+            .iter()
+            .find(|entry| entry["mountPoint"] == "/opt/perforce/servers/commit-us-west")
+            .expect("us-west root filesystem");
+        assert_eq!(root["filesystemType"], "external");
+        assert!(root["size"].is_i64());
+        assert!(root["used"].is_i64());
+        assert!(root["avail"].is_i64());
+        assert_eq!(root["usedPct"], "9.56");
+        assert_eq!(root["commitGroup"], "commit-us-west");
+        assert_eq!(root["serverId"], "commit-us-west");
+
+        // The commitServer argument narrows the result to one commit server.
+        let json = call_diskspace(json!({ "commitServer": "p4-commit-02" })).await;
+        let text = json["result"]["content"][0]["text"].as_str().unwrap();
+        let entries: Value = serde_json::from_str(text).unwrap();
+        let entries = entries.as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["commitServer"], "commit-eu-central");
+
+        // A non-string commitServer argument is rejected with -32602.
+        let json = call_diskspace(json!({ "commitServer": 42 })).await;
         assert_eq!(json["error"]["code"], -32602);
     }
 
@@ -1348,6 +1426,8 @@ mod tests {
             ("p4_list_monitor", json!({ "commitGroup": ["commit-a"] })),
             ("p4_list_upgrades", json!({ "commitServer": 123 })),
             ("p4_list_upgrades", json!({ "commitGroup": ["commit-a"] })),
+            ("p4_get_diskspace", json!({ "commitServer": 123 })),
+            ("p4_get_diskspace", json!({ "commitGroup": ["commit-a"] })),
             ("p4_list_users", json!({ "commitServer": 123 })),
             ("p4_list_users", json!({ "commitGroup": ["commit-a"] })),
             ("p4_list_users", json!({ "commitServer": null })),
@@ -1460,6 +1540,7 @@ mod tests {
             "p4_get_license",
             "p4_list_monitor",
             "p4_list_upgrades",
+            "p4_get_diskspace",
             "p4_list_users",
             "p4_list_clients",
             "p4_list_groups",
@@ -2059,6 +2140,104 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/upgrades?commitServer=commit-nowhere")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::OK);
+        let body = to_bytes(unknown.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 0);
+    }
+
+    /// `GET /api/v1/diskspace` exposes every mock disk space entry with the
+    /// complete real `p4 -ztag diskspace` field set and commit server
+    /// attribution.
+    #[tokio::test]
+    async fn diskspace_endpoint_returns_mock_entries() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/diskspace")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let entries = json.as_array().unwrap();
+        // 2 filesystems on commit-us-west plus 1 on commit-eu-central.
+        assert_eq!(entries.len(), 3);
+
+        let root = entries
+            .iter()
+            .find(|entry| entry["mountPoint"] == "/opt/perforce/servers/commit-us-west")
+            .expect("us-west root filesystem");
+        assert_eq!(root["filesystemType"], "external");
+        assert_eq!(root["size"], 916_109_312);
+        assert_eq!(root["used"], 87_539_712);
+        assert_eq!(root["avail"], 828_569_600);
+        assert_eq!(root["usedPct"], "9.56");
+        assert_eq!(root["commitServer"], "commit-us-west");
+        assert_eq!(root["commitGroup"], "commit-us-west");
+        assert_eq!(root["serverId"], "commit-us-west");
+
+        // The journal filesystem on commit-us-west reports its own fields.
+        let journal = entries
+            .iter()
+            .find(|entry| entry["mountPoint"] == "/var/opt/perforce/journal")
+            .expect("journal filesystem");
+        assert_eq!(journal["filesystemType"], "ext4");
+        assert_eq!(journal["usedPct"], "1.12");
+    }
+
+    #[tokio::test]
+    async fn diskspace_endpoint_supports_commit_server_filter() {
+        let filtered = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/diskspace?commitServer=commit-eu-central")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered.status(), StatusCode::OK);
+        let body = to_bytes(filtered.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let entries = json.as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries
+            .iter()
+            .all(|entry| { entry["commitServer"] == "commit-eu-central" }));
+
+        // `commitGroup` filters exactly like `commitServer`.
+        let by_group = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/diskspace?commitGroup=p4-commit-01")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_group.status(), StatusCode::OK);
+        let body = to_bytes(by_group.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let entries = json.as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .all(|entry| entry["commitServer"] == "commit-us-west"));
+
+        let unknown = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/diskspace?commitServer=commit-nowhere")
                     .body(Body::empty())
                     .unwrap(),
             )

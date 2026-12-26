@@ -34,9 +34,9 @@ use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 use super::{
-    Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep,
+    Changelist, ClientWorkspace, Depot, DiskSpace, License, MonitorProcess, P4Client, P4Error,
+    P4Group, P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot,
+    Trigger, UpgradeStep,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -76,6 +76,7 @@ pub struct CacheTtls {
     pub clients: Duration,
     pub groups: Duration,
     pub upgrades: Duration,
+    pub diskspace: Duration,
 }
 
 impl Default for CacheTtls {
@@ -95,6 +96,9 @@ impl Default for CacheTtls {
             // Server upgrade steps change only around server upgrades, so
             // they are slow-moving data like users/clients/groups.
             upgrades: Duration::from_secs(300),
+            // Filesystem disk usage changes slowly enough to share the
+            // same long default TTL as upgrade steps.
+            diskspace: Duration::from_secs(300),
         }
     }
 }
@@ -113,6 +117,7 @@ impl CacheTtls {
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
             groups: env_duration("P4HUB_CACHE_TTL_GROUPS_SECS", 300),
             upgrades: env_duration("P4HUB_CACHE_TTL_UPGRADES_SECS", 300),
+            diskspace: env_duration("P4HUB_CACHE_TTL_DISKSPACE_SECS", 300),
         }
     }
 }
@@ -1264,6 +1269,29 @@ impl CachedP4Client {
         .await
     }
 
+    /// Cached `p4 -ztag diskspace` fan-out across every configured commit
+    /// server. Filesystem disk usage changes slowly, so this is slow-moving
+    /// data keyed by the optional commit server filter.
+    pub async fn list_diskspace_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<DiskSpace>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached(
+            "diskspace",
+            &params,
+            self.ttls.diskspace,
+            refresh,
+            move || {
+                let servers = servers.clone();
+                async move { self.inner.list_diskspace(servers.as_deref()).await }
+            },
+        )
+        .await
+    }
+
     /// Invalidates every cached entry belonging to this provider (topology,
     /// depots, streams, changes, and users).
     pub async fn invalidate_all(&self) {
@@ -1408,6 +1436,15 @@ impl P4Client for CachedP4Client {
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<UpgradeStep>, P4Error> {
         self.list_upgrades_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_diskspace(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<DiskSpace>, P4Error> {
+        self.list_diskspace_cached(commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1579,6 +1616,14 @@ mod tests {
             &self,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<UpgradeStep>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![])
+        }
+
+        async fn list_diskspace(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<DiskSpace>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(vec![])
         }
@@ -2511,6 +2556,15 @@ mod tests {
         let (_, outcome, _) = client.list_upgrades_cached(None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
         assert_eq!(inner.calls(), 8);
+
+        // Disk space entries are keyed by their own endpoint name as well:
+        // the first load misses, an identical filter set hits.
+        let (_, outcome, _) = client.list_diskspace_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 9);
+        let (_, outcome, _) = client.list_diskspace_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 9);
     }
 
     #[tokio::test]

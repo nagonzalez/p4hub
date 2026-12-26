@@ -6,10 +6,10 @@ use async_trait::async_trait;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
-    validate_depot_name, validate_sizes_path, Changelist, ClientWorkspace, Depot, HealthStatus,
-    License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectEntry,
-    ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep, COMMIT_GROUP_PROPERTY,
+    validate_depot_name, validate_sizes_path, Changelist, ClientWorkspace, Depot, DiskSpace,
+    HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize,
+    ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream,
+    TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -540,6 +540,49 @@ fn mock_upgrade_steps() -> Vec<UpgradeStep> {
             state: "needed".into(),
             began: None,
             finished: None,
+        },
+    ]
+}
+
+/// Realistic `p4 -ztag diskspace` fixtures mirroring the real Helix Core
+/// filesystem disk usage field set (`type`, `size`, `used`, `avail`,
+/// `usedPct`, `mountPoint`). Each mock commit server reports its root
+/// filesystem plus, on commit-us-west, a dedicated journal filesystem; the
+/// byte counts are plausible production-scale values.
+fn mock_disk_space_entries() -> Vec<DiskSpace> {
+    vec![
+        DiskSpace {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            filesystem_type: "external".into(),
+            size: Some(916_109_312),
+            used: Some(87_539_712),
+            avail: Some(828_569_600),
+            used_pct: Some("9.56".into()),
+            mount_point: Some("/opt/perforce/servers/commit-us-west".into()),
+        },
+        DiskSpace {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            filesystem_type: "ext4".into(),
+            size: Some(462_755_328),
+            used: Some(5_242_880),
+            avail: Some(457_512_448),
+            used_pct: Some("1.12".into()),
+            mount_point: Some("/var/opt/perforce/journal".into()),
+        },
+        DiskSpace {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            filesystem_type: "external".into(),
+            size: Some(1_073_741_824),
+            used: Some(214_748_364),
+            avail: Some(858_993_460),
+            used_pct: Some("20.00".into()),
+            mount_point: Some("/opt/perforce/servers/commit-eu-central".into()),
         },
     ]
 }
@@ -1539,6 +1582,24 @@ impl P4Client for MockP4Client {
             .collect())
     }
 
+    async fn list_diskspace(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<DiskSpace>, P4Error> {
+        // Mirror the CLI provider: `p4 diskspace` is read-only across every
+        // commit server, each server's filesystems stay in reported order,
+        // and the optional filter accepts either the ServerID or the p4
+        // server name.
+        Ok(mock_disk_space_entries()
+            .into_iter()
+            .filter(|entry| self.matches_filter(&entry.commit_server, commit_servers))
+            .map(|mut entry| {
+                entry.commit_group = self.commit_group_for(&entry.commit_server);
+                entry
+            })
+            .collect())
+    }
+
     async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error> {
         Ok(mock_users()
             .into_iter()
@@ -1939,6 +2000,75 @@ mod tests {
         assert!(by_p4_name
             .iter()
             .all(|step| step.commit_server == COMMIT_US_WEST));
+    }
+
+    /// Every mock disk space entry is attributed to one of the two mock
+    /// commit servers, carries the full real `p4 -ztag diskspace` field set
+    /// (`type`, `size`, `used`, `avail`, `usedPct`, `mountPoint`), and
+    /// answers to `commitServer` filters spelled either as the `ServerID` or
+    /// the `p4` server name.
+    #[tokio::test]
+    async fn mock_diskspace_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client::default();
+        let entries = client.list_diskspace(None).await.expect("diskspace");
+        assert!(!entries.is_empty());
+        for entry in &entries {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == entry.commit_server),
+                "unattributed diskspace entry {}",
+                entry.filesystem_type
+            );
+            assert_eq!(entry.commit_group, entry.commit_server);
+            assert_eq!(entry.server_id, entry.commit_server);
+            assert!(!entry.filesystem_type.is_empty());
+            assert!(entry.size.is_some());
+            assert!(entry.used.is_some());
+            assert!(entry.avail.is_some());
+            assert!(entry.used_pct.is_some());
+            assert!(entry.mount_point.is_some());
+        }
+
+        // commit-us-west reports its root filesystem plus a dedicated journal
+        // filesystem; commit-eu-central reports only its root.
+        let us_west: Vec<&str> = entries
+            .iter()
+            .filter(|entry| entry.commit_server == COMMIT_US_WEST)
+            .map(|entry| entry.mount_point.as_deref().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            us_west,
+            vec![
+                "/opt/perforce/servers/commit-us-west",
+                "/var/opt/perforce/journal"
+            ]
+        );
+        let eu_central: Vec<&DiskSpace> = entries
+            .iter()
+            .filter(|entry| entry.commit_server == COMMIT_EU_CENTRAL)
+            .collect();
+        assert_eq!(eu_central.len(), 1);
+        assert_eq!(eu_central[0].size, Some(1_073_741_824));
+
+        // `commitServer` filters accept either the ServerID or the p4 server
+        // name, like every other mock list.
+        let by_server_id = client
+            .list_diskspace(filters(Some(COMMIT_EU_CENTRAL)).as_deref())
+            .await
+            .expect("filtered by server id");
+        assert!(!by_server_id.is_empty());
+        assert!(by_server_id
+            .iter()
+            .all(|entry| entry.commit_server == COMMIT_EU_CENTRAL));
+        let by_p4_name = client
+            .list_diskspace(filters(Some("p4-commit-01")).as_deref())
+            .await
+            .expect("filtered by p4 name");
+        assert!(!by_p4_name.is_empty());
+        assert!(by_p4_name
+            .iter()
+            .all(|entry| entry.commit_server == COMMIT_US_WEST));
     }
 
     /// Every mock group is attributed to one of the two mock commit servers,

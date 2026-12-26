@@ -336,6 +336,33 @@ export interface UpgradeStep {
 }
 
 /**
+ * One Perforce server filesystem disk usage entry via `GET /api/v1/diskspace`,
+ * attributed to the commit server that reported it. Mirrors the real
+ * `p4 -ztag diskspace` field set (`type`, `size`, `used`, `avail`, `usedPct`,
+ * `mountPoint`); servers may omit individual fields.
+ */
+export interface DiskSpace {
+  /** Identifier of the commit server reporting this entry (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this entry's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server reporting this entry. */
+  serverId: string;
+  /** Filesystem type reported by `p4 -ztag diskspace` (`type`, e.g. `external`). */
+  filesystemType: string;
+  /** Total filesystem size in bytes (`size`); `null` when not reported. */
+  size: number | null;
+  /** Used space in bytes (`used`); `null` when not reported. */
+  used: number | null;
+  /** Available space in bytes (`avail`); `null` when not reported. */
+  avail: number | null;
+  /** Raw used percentage exactly as reported by p4 (`usedPct`); `null` when not reported. */
+  usedPct: string | null;
+  /** Filesystem mount point (`mountPoint`); `null` when not reported. */
+  mountPoint: string | null;
+}
+
+/**
  * A Perforce user via `GET /api/v1/users`, attributed to the commit server
  * that reported it.
  */
