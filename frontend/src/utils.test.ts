@@ -12,6 +12,7 @@ import {
   formatUptime,
   groupMatchesQuery,
   licenseMatchesQuery,
+  lockStatMatchesQuery,
   monitorMatchesQuery,
   protectEntryMatchesQuery,
   sizeMatchesQuery,
@@ -27,6 +28,7 @@ import type {
   License,
   MonitorProcess,
   P4Group,
+  P4LockStat,
   P4User,
   PathSize,
   ProtectEntry,
@@ -375,6 +377,35 @@ describe('userMatchesQuery', () => {
     const sparse = user({ email: null, fullName: null, userType: null, authMethod: null });
     expect(userMatchesQuery(sparse, 'alice')).toBe(true);
     expect(userMatchesQuery(sparse, 'example.com')).toBe(false);
+  });
+});
+
+describe('lockStatMatchesQuery', () => {
+  const stat = (overrides: Partial<P4LockStat> = {}): P4LockStat => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    lockType: 'read',
+    table: 'db.user',
+    ...overrides,
+  });
+
+  it('matches every lock entry when the query is empty or blank', () => {
+    expect(lockStatMatchesQuery(stat(), '')).toBe(true);
+    expect(lockStatMatchesQuery(stat(), '   ')).toBe(true);
+  });
+
+  it('matches the table name and lock type case-insensitively', () => {
+    expect(lockStatMatchesQuery(stat(), 'DB.USER')).toBe(true);
+    expect(lockStatMatchesQuery(stat({ table: 'db.working' }), 'WORKING')).toBe(true);
+    expect(lockStatMatchesQuery(stat({ lockType: 'write' }), 'WRITE')).toBe(true);
+    // Fragments of either field match too.
+    expect(lockStatMatchesQuery(stat({ table: 'db.rev' }), 'REV')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(lockStatMatchesQuery(stat(), 'zzz')).toBe(false);
+    expect(lockStatMatchesQuery(stat({ lockType: 'read' }), 'write')).toBe(false);
   });
 });
 

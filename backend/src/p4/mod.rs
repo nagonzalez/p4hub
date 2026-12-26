@@ -653,6 +653,62 @@ pub struct P4Group {
     pub user: Option<String>,
 }
 
+/// The lock operation `p4 lockstat` reports a database table held for.
+///
+/// Serialized as lowercase JSON identifiers (`read` / `write`), mirroring
+/// the `Read :` / `Write:` lock-type prefixes of real `p4 lockstat` output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LockType {
+    /// Table currently locked for a read operation.
+    Read,
+    /// Table currently locked for a write operation.
+    Write,
+}
+
+/// One database lock entry as reported by read-only `p4 -ztag lockstat`,
+/// tagged with the commit server that reported it.
+///
+/// Mirrors the complete field set real `p4 lockstat` output reports. Verified
+/// against Helix Core 2026.2: `lockstat` does **not** emit `... key value`
+/// ztag records even under `-ztag`; each currently locked table is reported
+/// as a fixed-width plain-text line (`Read : db.rev` / `Write: db.change`)
+/// naming the lock operation and the table. A table can legitimately appear
+/// more than once with different lock types (read- and write-locked at the
+/// same time), so callers must never deduplicate entries by table name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct P4LockStat {
+    /// Commit server that reported this entry (`ServerID` / commit root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this entry's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this entry.
+    pub server_id: String,
+    /// Lock operation the table is currently held for (`Read` / `Write`).
+    pub lock_type: LockType,
+    /// Database table currently locked (e.g. `db.user`).
+    pub table: String,
+}
+
+/// Result of a multi-commit-server read-only `p4 lockstat` fan-out.
+///
+/// `p4 lockstat` requires `super`/`admin` rights on many servers; a commit
+/// server that denies the command is skipped so the other servers still
+/// answer. [`LockStatReport::skipped_servers`] lists exactly which commit
+/// servers were skipped so callers can distinguish complete results from
+/// partial ones instead of mistaking a silent skip for "nothing locked".
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LockStatReport {
+    /// Lock entries reported by the commit servers that answered.
+    pub stats: Vec<P4LockStat>,
+    /// Commit servers skipped because they denied `p4 lockstat` (insufficient
+    /// permissions). Empty when every selected commit server answered.
+    pub skipped_servers: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -1064,6 +1120,18 @@ pub trait P4Client: Send + Sync {
     /// server identifiers; `None` queries every configured server.
     async fn list_groups(&self, commit_servers: Option<&[String]>)
         -> Result<Vec<P4Group>, P4Error>;
+    /// Lists database locks currently held (`p4 -ztag lockstat`, strictly
+    /// read-only) across every configured commit server, each attributed to
+    /// the commit server that reported it, plus the commit servers that
+    /// denied the command and were skipped.
+    ///
+    /// Never invokes interactive or mutating flags. `commit_servers`
+    /// optionally limits the fan-out to the given commit server
+    /// identifiers; `None` queries every configured server.
+    async fn list_lockstat(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<LockStatReport, P4Error>;
     /// Persists a new `commitGroup` display label for a commit server via
     /// `p4 property -a -n p4hub.commitGroup -v <new_commit_group>`.
     async fn set_commit_group(

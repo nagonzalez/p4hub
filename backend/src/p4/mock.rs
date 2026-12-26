@@ -7,9 +7,9 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
     validate_depot_name, validate_sizes_path, Changelist, ClientWorkspace, Depot, HealthStatus,
-    License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectEntry,
-    ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep, COMMIT_GROUP_PROPERTY,
+    License, LockStatReport, LockType, MonitorProcess, P4Client, P4Error, P4Group, P4LockStat,
+    P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult,
+    Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -417,6 +417,76 @@ fn mock_monitor_processes() -> Vec<MonitorProcess> {
     ];
     sort_monitors_newest_first(&mut processes);
     processes
+}
+
+/// Database locks currently held across both mock commit servers, mirroring
+/// read-only `p4 -ztag lockstat` semantics: each entry names one table
+/// locked for a read or write operation, carrying the `ServerID` of the
+/// commit server that reported it. The busy US West server reflects a real
+/// contention capture: `db.working` is legitimately read- and write-locked
+/// at the same time, so it appears twice with different lock types (entries
+/// are never deduplicated by table name).
+fn mock_lock_stats() -> Vec<P4LockStat> {
+    vec![
+        P4LockStat {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            lock_type: LockType::Read,
+            table: "db.user".into(),
+        },
+        P4LockStat {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            lock_type: LockType::Read,
+            table: "db.change".into(),
+        },
+        P4LockStat {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            lock_type: LockType::Write,
+            table: "db.working".into(),
+        },
+        // The same table locked for a read operation as well: real Helix
+        // Core servers report both entries at once under contention.
+        P4LockStat {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            lock_type: LockType::Read,
+            table: "db.working".into(),
+        },
+        P4LockStat {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            lock_type: LockType::Read,
+            table: "db.rev".into(),
+        },
+        P4LockStat {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            lock_type: LockType::Read,
+            table: "db.user".into(),
+        },
+        P4LockStat {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            lock_type: LockType::Write,
+            table: "db.storage".into(),
+        },
+        P4LockStat {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            lock_type: LockType::Read,
+            table: "db.job".into(),
+        },
+    ]
 }
 
 /// Realistic `p4 -ztag upgrades` fixtures mirroring the real Helix Core
@@ -1572,6 +1642,24 @@ impl P4Client for MockP4Client {
             .collect())
     }
 
+    async fn list_lockstat(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<LockStatReport, P4Error> {
+        Ok(LockStatReport {
+            stats: mock_lock_stats()
+                .into_iter()
+                .filter(|stat| mock_commit_server_matches(&stat.commit_server, commit_servers))
+                .map(|mut stat| {
+                    stat.commit_group = self.commit_group_for(&stat.commit_server);
+                    stat
+                })
+                .collect(),
+            // The mock fleet never denies `p4 lockstat`.
+            skipped_servers: Vec::new(),
+        })
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -2081,6 +2169,86 @@ mod tests {
             .list_users(filters(Some("commit-ap-south")).as_deref())
             .await
             .unwrap()
+            .is_empty());
+    }
+
+    /// Every mock database lock entry is attributed to one of the two mock
+    /// commit servers, carries the real `p4 lockstat` field set (lock type +
+    /// table), keeps same-table entries with different lock types distinct,
+    /// and answers to `commitServer` filters spelled either as the `ServerID`
+    /// or the `p4` server name.
+    #[tokio::test]
+    async fn mock_lockstat_is_attributed_to_both_commit_servers() {
+        let client = MockP4Client::default();
+        let report = client.list_lockstat(None).await.expect("lockstat");
+        assert!(report.skipped_servers.is_empty());
+        let stats = &report.stats;
+        assert_eq!(stats.len(), 8);
+        for stat in stats {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == stat.commit_server),
+                "unattributed lockstat {}",
+                stat.table
+            );
+            assert_eq!(stat.commit_group, stat.commit_server);
+            assert_eq!(stat.server_id, stat.commit_server);
+        }
+        let us_west: Vec<(&str, LockType)> = stats
+            .iter()
+            .filter(|stat| stat.commit_server == COMMIT_US_WEST)
+            .map(|stat| (stat.table.as_str(), stat.lock_type))
+            .collect();
+        assert_eq!(
+            us_west,
+            vec![
+                ("db.user", LockType::Read),
+                ("db.change", LockType::Read),
+                ("db.working", LockType::Write),
+                ("db.working", LockType::Read),
+                ("db.rev", LockType::Read),
+            ]
+        );
+
+        // `db.working` is legitimately read- and write-locked at the same
+        // time on the busy server: both entries survive.
+        let working_write = stats
+            .iter()
+            .filter(|stat| stat.table == "db.working" && stat.commit_server == COMMIT_US_WEST)
+            .count();
+        assert_eq!(working_write, 2);
+
+        // `commitServer` filters accept the ServerID or the p4 server name.
+        let eu = client
+            .list_lockstat(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("filtered lockstat");
+        let tables: Vec<(&str, LockType)> = eu
+            .stats
+            .iter()
+            .map(|stat| (stat.table.as_str(), stat.lock_type))
+            .collect();
+        assert_eq!(
+            tables,
+            vec![
+                ("db.user", LockType::Read),
+                ("db.storage", LockType::Write),
+                ("db.job", LockType::Read),
+            ]
+        );
+
+        assert!(client
+            .list_lockstat(Some(&[]))
+            .await
+            .unwrap()
+            .stats
+            .is_empty());
+        assert!(client
+            .list_lockstat(filters(Some("commit-ap-south")).as_deref())
+            .await
+            .unwrap()
+            .stats
             .is_empty());
     }
 

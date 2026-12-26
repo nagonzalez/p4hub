@@ -364,6 +364,30 @@ export interface P4User {
   authMethod: string | null;
 }
 
+/** The lock operation `p4 lockstat` reports a database table held for (lowercase JSON identifiers). */
+export type LockType = 'read' | 'write';
+
+/**
+ * One database lock entry as reported by read-only `p4 -ztag lockstat`.
+ *
+ * Real `p4 lockstat` does not emit ztag records even under `-ztag`; each
+ * currently locked table is reported as a plain-text line (`Read : db.rev`
+ * / `Write: db.change`). The same table can legitimately appear more than
+ * once with different lock types (read- and write-locked at the same time).
+ */
+export interface P4LockStat {
+  /** Identifier of the commit server that reported this entry (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this entry's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server that reported this entry. */
+  serverId: string;
+  /** Lock operation the table is currently held for. */
+  lockType: LockType;
+  /** Database table currently locked (e.g. `db.user`). */
+  table: string;
+}
+
 export interface ClientWorkspace {
   /** Identifier of the commit server that reported this workspace (`ServerID`). */
   commitServer: string;

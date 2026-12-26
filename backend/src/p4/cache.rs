@@ -34,9 +34,9 @@ use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 use super::{
-    Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep,
+    Changelist, ClientWorkspace, Depot, License, LockStatReport, MonitorProcess, P4Client, P4Error,
+    P4Group, P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot,
+    Trigger, UpgradeStep,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -75,6 +75,7 @@ pub struct CacheTtls {
     pub users: Duration,
     pub clients: Duration,
     pub groups: Duration,
+    pub lockstat: Duration,
     pub upgrades: Duration,
 }
 
@@ -92,6 +93,10 @@ impl Default for CacheTtls {
             users: Duration::from_secs(300),
             clients: Duration::from_secs(300),
             groups: Duration::from_secs(300),
+            // Database locks are transient, fast-moving data: keep them
+            // fresher than user accounts but avoid hammering `p4 lockstat`
+            // on every dashboard refresh.
+            lockstat: Duration::from_secs(30),
             // Server upgrade steps change only around server upgrades, so
             // they are slow-moving data like users/clients/groups.
             upgrades: Duration::from_secs(300),
@@ -112,6 +117,7 @@ impl CacheTtls {
             users: env_duration("P4HUB_CACHE_TTL_USERS_SECS", 300),
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
             groups: env_duration("P4HUB_CACHE_TTL_GROUPS_SECS", 300),
+            lockstat: env_duration("P4HUB_CACHE_TTL_LOCKSTAT_SECS", 30),
             upgrades: env_duration("P4HUB_CACHE_TTL_UPGRADES_SECS", 300),
         }
     }
@@ -1241,6 +1247,26 @@ impl CachedP4Client {
         .await
     }
 
+    pub async fn list_lockstat_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(LockStatReport, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached(
+            "lockstat",
+            &params,
+            self.ttls.lockstat,
+            refresh,
+            move || {
+                let servers = servers.clone();
+                async move { self.inner.list_lockstat(servers.as_deref()).await }
+            },
+        )
+        .await
+    }
+
     /// Cached `p4 -ztag upgrades` fan-out across every configured commit
     /// server. Upgrade steps change only around server upgrades, so this is
     /// slow-moving data keyed by the optional commit server filter.
@@ -1265,7 +1291,7 @@ impl CachedP4Client {
     }
 
     /// Invalidates every cached entry belonging to this provider (topology,
-    /// depots, streams, changes, and users).
+    /// depots, streams, changes, users, clients, groups, and lockstat).
     pub async fn invalidate_all(&self) {
         let prefix = format!("p4hub:{}:", self.inner.provider_name());
         self.store.invalidate_prefix(&prefix).await;
@@ -1380,6 +1406,15 @@ impl P4Client for CachedP4Client {
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<P4Group>, P4Error> {
         self.list_groups_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_lockstat(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<LockStatReport, P4Error> {
+        self.list_lockstat_cached(commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1550,6 +1585,18 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
+        }
+
+        async fn list_lockstat(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<LockStatReport, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(LockStatReport {
+                stats: vec![],
+                skipped_servers: vec![],
+            })
         }
 
         async fn set_commit_group(
@@ -2486,31 +2533,39 @@ mod tests {
         assert_eq!(outcome, CacheOutcome::Hit);
         assert_eq!(inner.calls(), 5);
 
+        // Lockstat is keyed by its own endpoint name too.
+        let (_, outcome, _) = client.list_lockstat_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 6);
+        let (_, outcome, _) = client.list_lockstat_cached(None, false).await.unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 6);
+
         // Upgrade steps are keyed by their own endpoint name as well: the
         // first load misses, an identical filter set hits, and a different
         // `commitServer` filter is a different cache key.
         let (_, outcome, _) = client.list_upgrades_cached(None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
-        assert_eq!(inner.calls(), 6);
+        assert_eq!(inner.calls(), 7);
         let (_, outcome, _) = client.list_upgrades_cached(None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
-        assert_eq!(inner.calls(), 6);
+        assert_eq!(inner.calls(), 7);
         let filtered = vec!["commit-a".to_string()];
         let (_, outcome, _) = client
             .list_upgrades_cached(Some(&filtered), false)
             .await
             .unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
-        assert_eq!(inner.calls(), 7);
+        assert_eq!(inner.calls(), 8);
 
         // `?refresh=true` bypasses the cached read (BYPASS) while still
         // refreshing the entry for subsequent normal loads.
         let (_, outcome, _) = client.list_upgrades_cached(None, true).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Bypass);
-        assert_eq!(inner.calls(), 8);
+        assert_eq!(inner.calls(), 9);
         let (_, outcome, _) = client.list_upgrades_cached(None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
-        assert_eq!(inner.calls(), 8);
+        assert_eq!(inner.calls(), 9);
     }
 
     #[tokio::test]
@@ -2633,5 +2688,6 @@ mod tests {
         assert_eq!(ttls.users, Duration::from_secs(300));
         assert_eq!(ttls.clients, Duration::from_secs(300));
         assert_eq!(ttls.groups, Duration::from_secs(300));
+        assert_eq!(ttls.lockstat, Duration::from_secs(30));
     }
 }
