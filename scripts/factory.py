@@ -123,7 +123,13 @@ BASALT_REVIEW_ENABLED = os.environ.get(
     "FACTORY_BASALT_REVIEW_ENABLED", "true"
 ).strip().lower() not in ("false", "0")
 BASALT_REVIEW_TIMEOUT_SECONDS = int(
-    os.environ.get("FACTORY_BASALT_REVIEW_TIMEOUT_SECONDS", "600")
+    os.environ.get("FACTORY_BASALT_REVIEW_TIMEOUT_SECONDS", "1200")
+)
+BASALT_REVIEW_MAX_TOKENS = int(
+    os.environ.get("FACTORY_BASALT_REVIEW_MAX_TOKENS", "4096")
+)
+BASALT_REVIEW_CONCURRENCY = int(
+    os.environ.get("FACTORY_BASALT_REVIEW_CONCURRENCY", "1")
 )
 MAX_CONCURRENCY = int(os.environ.get("BASALT_MAX_CONCURRENCY", "2"))
 # Shared hard cap on concurrent local Basalt workers. Gates both issue
@@ -2795,12 +2801,44 @@ def fetch_linked_issue(pr: dict) -> dict | None:
     return issue
 
 
+NOISY_DIFF_FILENAMES = {
+    "Cargo.lock",
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "yarn.lock",
+}
+NOISY_DIFF_SUFFIXES = (".svg", ".snap", ".min.js", ".min.css")
+
+
+def strip_noisy_diff_sections(diff: str) -> str:
+    """Replace lockfile and generated asset hunks in a unified diff with a
+    1-line note so reviewers spend tokens on source code, not lockfile churn."""
+    if not diff or "diff --git " not in diff:
+        return diff
+    parts = re.split(r"(?m)^(?=diff --git )", diff)
+    kept: list[str] = []
+    for part in parts:
+        if not part:
+            continue
+        first_line = part.splitlines()[0]
+        m = re.match(r"^diff --git a/\S+ b/(\S+)", first_line)
+        if m:
+            path = m.group(1)
+            base = path.rsplit("/", 1)[-1]
+            if base in NOISY_DIFF_FILENAMES or base.endswith(NOISY_DIFF_SUFFIXES):
+                kept.append(f"{first_line}\n# [diff omitted for reviewer speed: {path}]\n")
+                continue
+        kept.append(part)
+    return "".join(kept).strip()
+
+
 def fetch_pr_diff(pr_num: int) -> str:
-    """Fetch `gh pr diff`, truncated safely so a huge diff cannot blow up the prompt."""
+    """Fetch `gh pr diff`, stripping lockfiles/generated noise and truncating
+    safely so a huge diff cannot blow up the prompt."""
     res = run(["gh", "pr", "diff", str(pr_num), "--repo", REPO], check=False)
     if res.returncode != 0:
         return f"(could not fetch PR diff: {(res.stderr or res.stdout).strip()[:300]})"
-    diff = (res.stdout or "").strip()
+    diff = strip_noisy_diff_sections((res.stdout or "").strip())
     if len(diff) > PR_DIFF_MAX_CHARS:
         diff = diff[:PR_DIFF_MAX_CHARS] + "\n\n... (diff truncated for reviewer safety) ..."
     return diff or "(empty diff)"
@@ -2980,12 +3018,15 @@ def run_basalt_pr_review(
     payload = {
         "model": model,
         "temperature": 0.1,
+        "max_tokens": BASALT_REVIEW_MAX_TOKENS,
         "messages": [
             {
                 "role": "system",
                 "content": (
                     "You are an isolated, strictly read-only code reviewer. "
                     "Do NOT assume access to tools or files beyond what is provided. "
+                    "Keep your internal reasoning brief and focused — check correctness, "
+                    "security, and acceptance criteria only; do not re-derive unchanged code. "
                     "Return ONLY a single valid JSON object matching the verdict schema "
                     '({"verdict": "APPROVE" | "REQUEST_CHANGES", "summary": "...", "findings": [...]}).'
                 ),
@@ -4130,9 +4171,10 @@ def review_open_prs() -> bool:
         log(f"PR review: reviewer selection — {review_msg}")
 
     # Review eligible PRs concurrently (capped by FACTORY_REVIEW_CONCURRENCY
-    # for cloud reviews, or BASALT_MAX_CONCURRENCY for local Basalt reviews).
+    # for cloud reviews, or FACTORY_BASALT_REVIEW_CONCURRENCY=1 for local
+    # Basalt deepseek-review so PRs do not split VRAM/bandwidth).
     max_review_workers = (
-        min(MAX_CONCURRENCY, len(candidates))
+        min(max(1, BASALT_REVIEW_CONCURRENCY), len(candidates))
         if use_basalt_review
         else min(REVIEW_CONCURRENCY, len(candidates))
     )

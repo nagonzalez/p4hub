@@ -1937,7 +1937,26 @@ class BasaltDeepSeekReviewTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(captured["url"], "http://basalt.example:8080/v1/chat/completions")
         self.assertEqual(captured["body"]["model"], "deepseek-review")
+        self.assertEqual(captured["body"]["max_tokens"], factory.BASALT_REVIEW_MAX_TOKENS)
         self.assertIn("APPROVE", content)
+
+    def test_strip_noisy_diff_sections_omits_lockfiles_keeps_source(self) -> None:
+        raw_diff = (
+            "diff --git a/backend/Cargo.lock b/backend/Cargo.lock\n"
+            "index 111..222 100644\n"
+            "+huge lockfile churn\n"
+            "diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx\n"
+            "index 333..444 100644\n"
+            "+const ok = true;\n"
+            "diff --git a/frontend/pnpm-lock.yaml b/frontend/pnpm-lock.yaml\n"
+            "+more lockfile churn\n"
+        )
+        cleaned = factory.strip_noisy_diff_sections(raw_diff)
+        self.assertIn("const ok = true;", cleaned)
+        self.assertIn("diff omitted for reviewer speed: backend/Cargo.lock", cleaned)
+        self.assertIn("diff omitted for reviewer speed: frontend/pnpm-lock.yaml", cleaned)
+        self.assertNotIn("huge lockfile churn", cleaned)
+        self.assertNotIn("more lockfile churn", cleaned)
 
     def test_basalt_review_defers_while_qwen4_queue_has_work(self) -> None:
         pr = {
