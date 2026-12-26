@@ -250,6 +250,44 @@ pub struct Changelist {
     pub description: String,
 }
 
+/// A read-only entry of the Perforce triggers table, as reported by
+/// `p4 -ztag triggers -o`.
+///
+/// `p4 -ztag triggers -o` prints the triggers spec as a single record whose
+/// indexed `Triggers0`, `Triggers1`, ... fields each hold one
+/// `<name> <type> <path> <command>` table entry. Every entry is preserved in
+/// table order (a trigger name may legitimately repeat on consecutive lines
+/// to map additional paths), so entries carry their `TriggersN` index.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Trigger {
+    /// Identifier of the commit server this trigger was read from
+    /// (`ServerID`).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this trigger's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server this trigger was read from.
+    pub server_id: String,
+    /// Position of this entry in the commit server's triggers table, parsed
+    /// from the numeric suffix of its `TriggersN` `-ztag` field.
+    pub index: usize,
+    /// Trigger name (first token of the `TriggersN` entry).
+    pub name: String,
+    /// Trigger type (second token), e.g. `change-commit`, `change-content`,
+    /// `change-submit`, `change-spec`, `form-in`, `form-out`, `spec-init`,
+    /// or `spec-sync`.
+    pub trigger_type: String,
+    /// Depot/file path the trigger applies to (third token of the entry).
+    pub path: String,
+    /// Command invoked by the trigger (everything after the path token,
+    /// re-joined with single spaces).
+    pub command: String,
+    /// Raw `TriggersN` spec line this entry was parsed from, for display and
+    /// debugging fidelity.
+    pub raw: String,
+}
+
 /// One parsed line from the `Protections` table of `p4 -ztag protect -o`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -914,6 +952,16 @@ pub trait P4Client: Send + Sync {
         depot: Option<&str>,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<Changelist>, P4Error>;
+    /// Lists the read-only triggers table (`p4 -ztag triggers -o`) across
+    /// every configured commit server, optionally filtered to a set of
+    /// commit servers.
+    ///
+    /// Strictly read-only: implementations must never invoke mutating or
+    /// interactive `p4` flags.
+    async fn list_triggers(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Trigger>, P4Error>;
     /// Reads the protections table (`p4 -ztag protect -o`, strictly read-only)
     /// across every configured commit server, optionally filtered to a set of
     /// commit servers.
