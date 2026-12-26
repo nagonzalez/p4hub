@@ -195,6 +195,100 @@ export interface ChangeDetail {
   affectedFiles: ChangeAffectedFile[];
 }
 
+export interface ProtectEntry {
+  /** Zero-based entry index from the `p4 -ztag` key (e.g. `Protections0` -> `0`). */
+  index: number;
+  /** Access level / permission token (e.g. `list`, `read`, `write`, `admin`, `super`, `=open`). */
+  access: string;
+  /** Entity kind (`user` or `group`). */
+  kind: string;
+  /** User name, group name, or `*`. */
+  name: string;
+  /** Host / IP / CIDR specification (e.g. `*`, `10.0.0.0/8`). */
+  host: string;
+  /** Depot path pattern (including leading `-` exclusion or quotes). */
+  path: string;
+  /** Verbatim raw value reported by `p4 -ztag protect -o`. */
+  raw: string;
+}
+
+export interface ProtectTable {
+  /** Identifier of the commit server this protections table belongs to (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server this protections table belongs to. */
+  serverId: string;
+  /** Optional `Update` field reported by `p4 -ztag protect -o`. */
+  update: string | null;
+  /** Optional `Description` field reported by `p4 -ztag protect -o`. */
+  description: string | null;
+  /** Optional `SubProtections` field reported by `p4 -ztag protect -o`. */
+  subProtections: string | null;
+  /** Parsed `Protections0..N` entries in table order. */
+  protections: ProtectEntry[];
+  /** Optional per-server error (e.g. insufficient `super`/`admin` permissions). */
+  error: string | null;
+}
+
+/**
+ * One license entry for a commit server via `GET /api/v1/license`, merging
+ * the license spec reported by `p4 -ztag license -o` with the server
+ * usage/limit detail reported by `p4 -ztag license -u`. An unlicensed server
+ * fails `license -o`, so its spec fields stay `null` while the usage fields
+ * still report the free-tier limits.
+ */
+export interface License {
+  /** Identifier of the commit server reporting this license entry (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this license entry's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server reporting this license entry. */
+  serverId: string;
+  /** License name reported by `p4 -ztag license -o` (`License`), e.g. `osdc`; `null` when unlicensed. */
+  license: string | null;
+  /** Raw license expiration as reported by p4 (`License-Expires` / `licenseExpires`); `null` when permanent or omitted. */
+  licenseExpires: string | null;
+  /** Raw support expiration as reported by p4 (`Support-Expires` / `supportExpires`); `null` when omitted. */
+  supportExpires: string | null;
+  /** Customer name reported by p4 (`Customer`); `null` when unlicensed. */
+  customer: string | null;
+  /** Application name reported by p4 (`Application`); `null` when unlicensed. */
+  application: string | null;
+  /** Licensed IP address reported by p4 (`IPaddress`), e.g. `any`; `null` when unlicensed. */
+  ipAddress: string | null;
+  /** Licensed platform reported by p4 (`Platform`), e.g. `linux-x64`; `null` when unlicensed. */
+  platform: string | null;
+  /** Raw licensed user count reported by p4 (`Users`); `null` when unlicensed. */
+  users: string | null;
+  /** Raw licensed client count reported by p4 (`Clients`); `null` when unlicensed. */
+  clients: string | null;
+  /** Raw licensed file count reported by p4 (`Files`); `null` when unlicensed. */
+  files: string | null;
+  /** Licensed capabilities reported by p4 (`Capabilities*`); empty when unlicensed. */
+  capabilities: string[];
+  /** Whether the server is licensed (`p4 -ztag license -u` `isLicensed`); `null` when not reported. */
+  isLicensed: boolean | null;
+  /** Current user count reported by p4 (`userCount`); `null` when not reported. */
+  userCount: number | null;
+  /** User limit reported by p4 (`userLimit`); `null` when not reported. */
+  userLimit: number | null;
+  /** Current client workspace count reported by p4 (`clientCount`); `null` when not reported. */
+  clientCount: number | null;
+  /** Client workspace limit reported by p4 (`clientLimit`); `null` when not reported. */
+  clientLimit: number | null;
+  /** Current filed file count reported by p4 (`fileCount`); `null` when not reported. */
+  fileCount: number | null;
+  /** File limit reported by p4 (`fileLimit`); `null` when not reported. */
+  fileLimit: number | null;
+  /** Current repository count reported by p4 (`repoCount`); `null` when not reported. */
+  repoCount: number | null;
+  /** Repository limit reported by p4 (`repoLimit`); `null` when not reported. */
+  repoLimit: number | null;
+  /** Raw license time remaining as reported by p4 (`licenseTimeRemaining`); `null` when omitted. */
+  licenseTimeRemaining: string | null;
+}
+
 /** One monitored Perforce server process reported by read-only `p4 -ztag monitor show -a -l`. */
 export interface MonitorProcess {
   /** Identifier of the commit server reporting this process (`ServerID`). */
@@ -216,6 +310,10 @@ export interface MonitorProcess {
   args: string | null;
 }
 
+/**
+ * A Perforce user via `GET /api/v1/users`, attributed to the commit server
+ * that reported it.
+ */
 export interface P4User {
   /** Identifier of the commit server that reported this user (`ServerID`). */
   commitServer: string;

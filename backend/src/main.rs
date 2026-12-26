@@ -31,6 +31,8 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/streams", get(api::streams))
         .route("/api/v1/changes", get(api::changes))
         .route("/api/v1/changes/{id}", get(api::change_detail))
+        .route("/api/v1/protect", get(api::protect))
+        .route("/api/v1/license", get(api::license))
         .route("/api/v1/monitor", get(api::monitor))
         .route("/api/v1/users", get(api::users))
         .route("/api/v1/clients", get(api::clients))
@@ -465,7 +467,7 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 13);
 
         let call_req = Request::builder()
             .method("POST")
@@ -1443,6 +1445,8 @@ mod tests {
             "p4_list_streams",
             "p4_list_changes",
             "p4_describe_change",
+            "p4_get_protect",
+            "p4_get_license",
             "p4_list_monitor",
             "p4_list_users",
             "p4_list_clients",
@@ -1711,6 +1715,145 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn protect_endpoint_returns_tables_and_filters_by_commit_server() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/protect")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let tables: Value = serde_json::from_slice(&body).unwrap();
+        let arr = tables.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["commitServer"], "commit-us-west");
+        assert_eq!(arr[0]["commitGroup"], "commit-us-west");
+        assert_eq!(arr[0]["serverId"], "commit-us-west");
+        assert!(!arr[0]["protections"].as_array().unwrap().is_empty());
+
+        let filtered_res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/protect?commitServer=p4-commit-02")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered_res.status(), StatusCode::OK);
+        let body = to_bytes(filtered_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let filtered: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(filtered.as_array().unwrap().len(), 1);
+        assert_eq!(filtered[0]["commitServer"], "commit-eu-central");
+    }
+
+    #[tokio::test]
+    async fn license_endpoint_returns_mock_licenses_with_full_field_set() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/license")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let licenses = json.as_array().unwrap();
+        // One merged license entry per commit server across both mock servers.
+        assert_eq!(licenses.len(), 2);
+
+        // Licensed server: the merged `p4 -ztag license -o` spec fields and
+        // `p4 -ztag license -u` usage fields both come through.
+        let licensed = licenses
+            .iter()
+            .find(|license| license["commitServer"] == "commit-us-west")
+            .expect("licensed server entry");
+        assert_eq!(licensed["license"], "osdc");
+        assert_eq!(licensed["licenseExpires"], "2027-06-30");
+        assert_eq!(licensed["customer"], "Acme Game Studios");
+        assert!(!licensed["capabilities"].as_array().unwrap().is_empty());
+        assert_eq!(licensed["isLicensed"], true);
+        assert!(licensed["userCount"].is_number());
+        assert!(licensed["userLimit"].is_number());
+        assert_eq!(licensed["commitServer"], "commit-us-west");
+        assert_eq!(licensed["commitGroup"], "commit-us-west");
+        assert_eq!(licensed["serverId"], "commit-us-west");
+
+        // Unlicensed server: `license -o` failed, so the spec fields are
+        // null, but the `license -u` usage fields still report the limits.
+        let unlicensed = licenses
+            .iter()
+            .find(|license| license["commitServer"] == "commit-eu-central")
+            .expect("unlicensed server entry");
+        assert_eq!(unlicensed["isLicensed"], false);
+        assert!(unlicensed["license"].is_null());
+        assert!(unlicensed["licenseExpires"].is_null());
+        assert_eq!(unlicensed["userLimit"], 5);
+        assert!(unlicensed["capabilities"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn license_endpoint_supports_commit_server_filter() {
+        let single = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/license?commitServer=commit-eu-central")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(single.status(), StatusCode::OK);
+        let body = to_bytes(single.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let licenses = json.as_array().unwrap();
+        assert_eq!(licenses.len(), 1);
+        assert!(licenses
+            .iter()
+            .all(|license| license["commitServer"] == "commit-eu-central"));
+
+        // The `commitGroup` parameter filters exactly like `commitServer`.
+        let by_group = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/license?commitGroup=commit-us-west")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = to_bytes(by_group.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let licenses = json.as_array().unwrap();
+        assert_eq!(licenses.len(), 1);
+
+        // An unknown commit server simply matches nothing.
+        let unknown = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/license?commitServer=commit-nowhere")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::OK);
+        let body = to_bytes(unknown.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 0);
+    }
+
     /// `GET /api/v1/monitor` exposes the read-only `p4 monitor show` view:
     /// every mock commit server is represented, processes are merged
     /// newest-first, and each carries full commit server attribution.
@@ -1808,6 +1951,83 @@ mod tests {
         assert_eq!(json.as_array().unwrap().len(), 0);
     }
 
+    #[tokio::test]
+    async fn mcp_p4_get_license_tool_works() {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "p4_get_license", "arguments": {} }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
+        let licenses: Value = serde_json::from_str(text).unwrap();
+        let licenses = licenses.as_array().unwrap();
+        assert_eq!(licenses.len(), 2);
+        assert!(text.contains("osdc"));
+        assert!(text.contains("Acme Game Studios"));
+
+        // A comma-separated commitServer filter aggregates both servers.
+        let filtered_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_get_license",
+                        "arguments": { "commitServer": "commit-eu-central" }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(filtered_req).await.unwrap();
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
+        let licenses: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(licenses.as_array().unwrap().len(), 1);
+
+        // A non-string commitServer must be rejected, not silently dropped.
+        let invalid_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_get_license",
+                        "arguments": { "commitServer": 123 }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(invalid_req).await.unwrap();
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body_json["error"]["code"], -32602);
+        assert!(body_json["result"].is_null());
+    }
+
     /// The `p4_list_monitor` MCP tool returns the read-only monitor view and
     /// forwards its commit server filter.
     #[tokio::test]
@@ -1845,6 +2065,35 @@ mod tests {
         assert_eq!(ids, vec![8_831, 8_802, 8_755]);
         assert!(text.contains("franz"));
         assert!(text.contains("commit-eu-central"));
+    }
+
+    #[tokio::test]
+    async fn mcp_get_protect_returns_filtered_tables() {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "p4_get_protect",
+                        "arguments": { "commitServer": "commit-us-west" }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = test_app().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        let text = body_json["result"]["content"][0]["text"].as_str().unwrap();
+        let tables: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(tables.as_array().unwrap().len(), 1);
+        assert_eq!(tables[0]["commitServer"], "commit-us-west");
     }
 
     /// `GET /api/v1/clients` exposes every mock client workspace with the
