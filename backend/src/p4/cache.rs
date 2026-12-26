@@ -34,9 +34,9 @@ use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 use super::{
-    Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep,
+    Changelist, ClientWorkspace, DbStatRow, Depot, License, MonitorProcess, P4Client, P4Error,
+    P4Group, P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot,
+    Trigger, UpgradeStep,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -75,6 +75,7 @@ pub struct CacheTtls {
     pub users: Duration,
     pub clients: Duration,
     pub groups: Duration,
+    pub dbstat: Duration,
     pub upgrades: Duration,
 }
 
@@ -92,6 +93,10 @@ impl Default for CacheTtls {
             users: Duration::from_secs(300),
             clients: Duration::from_secs(300),
             groups: Duration::from_secs(300),
+            // Database table statistics grow/shrink continuously but stay
+            // informative at minute-level freshness, so they sit between
+            // the changelist and slow-entity TTLs.
+            dbstat: Duration::from_secs(60),
             // Server upgrade steps change only around server upgrades, so
             // they are slow-moving data like users/clients/groups.
             upgrades: Duration::from_secs(300),
@@ -112,6 +117,7 @@ impl CacheTtls {
             users: env_duration("P4HUB_CACHE_TTL_USERS_SECS", 300),
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
             groups: env_duration("P4HUB_CACHE_TTL_GROUPS_SECS", 300),
+            dbstat: env_duration("P4HUB_CACHE_TTL_DBSTAT_SECS", 60),
             upgrades: env_duration("P4HUB_CACHE_TTL_UPGRADES_SECS", 300),
         }
     }
@@ -1241,6 +1247,23 @@ impl CachedP4Client {
         .await
     }
 
+    /// Cached `p4 -ztag dbstat -a` fan-out across every configured commit
+    /// server. Database table statistics are minute-level fresh, keyed by
+    /// the optional commit server filter.
+    pub async fn list_dbstat_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<DbStatRow>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached("dbstat", &params, self.ttls.dbstat, refresh, move || {
+            let servers = servers.clone();
+            async move { self.inner.list_dbstat(servers.as_deref()).await }
+        })
+        .await
+    }
+
     /// Cached `p4 -ztag upgrades` fan-out across every configured commit
     /// server. Upgrade steps change only around server upgrades, so this is
     /// slow-moving data keyed by the optional commit server filter.
@@ -1265,7 +1288,7 @@ impl CachedP4Client {
     }
 
     /// Invalidates every cached entry belonging to this provider (topology,
-    /// depots, streams, changes, and users).
+    /// depots, streams, changes, users, and dbstat).
     pub async fn invalidate_all(&self) {
         let prefix = format!("p4hub:{}:", self.inner.provider_name());
         self.store.invalidate_prefix(&prefix).await;
@@ -1380,6 +1403,15 @@ impl P4Client for CachedP4Client {
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<P4Group>, P4Error> {
         self.list_groups_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_dbstat(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<DbStatRow>, P4Error> {
+        self.list_dbstat_cached(commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1549,6 +1581,14 @@ mod tests {
         ) -> Result<Vec<P4Group>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_dbstat(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<DbStatRow>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(vec![])
         }
 
@@ -2633,5 +2673,6 @@ mod tests {
         assert_eq!(ttls.users, Duration::from_secs(300));
         assert_eq!(ttls.clients, Duration::from_secs(300));
         assert_eq!(ttls.groups, Duration::from_secs(300));
+        assert_eq!(ttls.dbstat, Duration::from_secs(60));
     }
 }

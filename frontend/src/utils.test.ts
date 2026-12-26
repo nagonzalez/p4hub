@@ -4,6 +4,7 @@ import {
   clientMatchesQuery,
   commitServerIdentities,
   commitServerMatches,
+  dbStatMatchesQuery,
   formatBytes,
   formatEpoch,
   formatLag,
@@ -24,6 +25,7 @@ import {
 import type {
   Changelist,
   ClientWorkspace,
+  DbStatRow,
   License,
   MonitorProcess,
   P4Group,
@@ -468,6 +470,38 @@ describe('groupMatchesQuery', () => {
     const sparse = group({ user: null, maxMemory: null, isOwner: null });
     expect(groupMatchesQuery(sparse, 'gamedevs')).toBe(true);
     expect(groupMatchesQuery(sparse, 'gamedevs-owner')).toBe(false);
+  });
+});
+
+describe('dbStatMatchesQuery', () => {
+  const row = (overrides: Partial<DbStatRow> = {}): DbStatRow => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    dbType: 'db.master',
+    numRows: 4_821,
+    numObjects: 3_120,
+    ...overrides,
+  });
+
+  it('matches every row when the query is empty or blank', () => {
+    expect(dbStatMatchesQuery(row(), '')).toBe(true);
+    expect(dbStatMatchesQuery(row(), '   ')).toBe(true);
+  });
+
+  it('matches the table name case-insensitively', () => {
+    const entry = row();
+    expect(dbStatMatchesQuery(entry, 'DB.MASTER')).toBe(true);
+    expect(dbStatMatchesQuery(entry, 'have')).toBe(false);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(dbStatMatchesQuery(row(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates rows with missing optional counts', () => {
+    const sparse = row({ numRows: null, numObjects: null });
+    expect(dbStatMatchesQuery(sparse, 'db.master')).toBe(true);
   });
 });
 

@@ -436,3 +436,18 @@ export interface P4Group {
   user: string | null;
 }
 
+
+export interface DbStatRow {
+  /** Identifier of the commit server that reported this table statistic (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this statistic's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server that reported this table statistic. */
+  serverId: string;
+  /** Database table name reported by `p4 -ztag dbstat` (`dbType`, e.g. `db.master`). */
+  dbType: string;
+  /** Number of rows in the table (`numRows`); `null` when the server omits it. */
+  numRows: number | null;
+  /** Number of objects in the table (`numObjects`); `null` when the server omits it. */
+  numObjects: number | null;
+}

@@ -653,6 +653,36 @@ pub struct P4Group {
     pub user: Option<String>,
 }
 
+/// A Helix Core database table statistic as reported by the read-only
+/// `p4 -ztag dbstat -a` command, tagged with the commit server that reported
+/// it.
+///
+/// Mirrors the complete field set real `p4 -ztag dbstat` output reports:
+/// `dbType` (the metadata table name, e.g. `db.master`), `numRows`, and
+/// `numObjects`. The `Option` fields are those some server versions omit for
+/// individual tables.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DbStatRow {
+    /// Commit server that reported this table statistic (`ServerID` / commit
+    /// root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this statistic's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this table statistic.
+    pub server_id: String,
+    /// Database table name reported by `p4 -ztag dbstat` (`dbType`, e.g.
+    /// `db.master`).
+    pub db_type: String,
+    /// Number of rows in the table (`numRows`); optional when the server
+    /// omits it.
+    pub num_rows: Option<i64>,
+    /// Number of objects in the table (`numObjects`); optional when the
+    /// server omits it.
+    pub num_objects: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -1064,6 +1094,16 @@ pub trait P4Client: Send + Sync {
     /// server identifiers; `None` queries every configured server.
     async fn list_groups(&self, commit_servers: Option<&[String]>)
         -> Result<Vec<P4Group>, P4Error>;
+    /// Lists database table statistics (`p4 -ztag dbstat -a`, strictly
+    /// read-only) across every configured commit server, each attributed to
+    /// the commit server that reported it.
+    ///
+    /// `commit_servers` optionally limits the fan-out to the given commit
+    /// server identifiers; `None` queries every configured server.
+    async fn list_dbstat(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<DbStatRow>, P4Error>;
     /// Persists a new `commitGroup` display label for a commit server via
     /// `p4 property -a -n p4hub.commitGroup -v <new_commit_group>`.
     async fn set_commit_group(

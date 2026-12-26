@@ -5,9 +5,9 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
     validate_commit_group_label, validate_depot_name, validate_sizes_path, Changelist,
-    ClientWorkspace, Depot, HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult,
-    Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
+    ClientWorkspace, DbStatRow, Depot, HealthStatus, License, MonitorProcess, P4Client, P4Error,
+    P4Group, P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole,
+    SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -1469,6 +1469,30 @@ pub fn group_from_record(record: &HashMap<String, String>) -> Option<P4Group> {
     })
 }
 
+/// Maps one `p4 -ztag dbstat -a` record onto a typed [`DbStatRow`],
+/// preserving every field reported by real `p4 -ztag dbstat` output:
+/// `dbType` (the metadata table name, e.g. `db.master`), `numRows`, and
+/// `numObjects`. Some server versions omit `numRows`/`numObjects` for
+/// individual tables, so those stay optional. Records without a `dbType`
+/// table name are skipped. [`DbStatRow::commit_server`] is stamped by the
+/// multi-commit fan-out in [`P4Client::list_dbstat`](super::P4Client::list_dbstat).
+pub fn dbstat_row_from_record(record: &HashMap<String, String>) -> Option<DbStatRow> {
+    // Real `p4 -ztag dbstat` emits the table name under the `dbType` key;
+    // the remaining spellings are tolerated for robustness.
+    let db_type =
+        ztag_field(record, &["dbType", "DbType", "dbtype", "table", "Table"])?.to_string();
+    Some(DbStatRow {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        db_type,
+        num_rows: ztag_field(record, &["numRows", "NumRows", "numrows"])
+            .and_then(|rows| rows.parse::<i64>().ok()),
+        num_objects: ztag_field(record, &["numObjects", "NumObjects", "numobjects"])
+            .and_then(|objects| objects.parse::<i64>().ok()),
+    })
+}
+
 /// True when `version` carries a real server version rather than the
 /// `"unknown"` placeholder (or an empty value) reported before a
 /// `p4 -ztag info` enrichment ran.
@@ -2379,6 +2403,105 @@ impl P4Client for CliP4Client {
         Ok(groups)
     }
 
+    /// Runs `p4 -ztag dbstat -a` concurrently across every configured commit
+    /// server (Parallelize-First) and merges the table statistics, tagging
+    /// each row with the `ServerID` of the connection it came from.
+    ///
+    /// Strictly read-only: the invocation is plain `p4 -ztag dbstat -a` with
+    /// no interactive or mutating flags. `dbstat` commonly requires
+    /// `super`/`admin` privileges, so a commit server that refuses the
+    /// command (or otherwise fails it) is logged and skipped while other
+    /// commit servers succeed, keeping one server's permission gap from
+    /// hiding the rest. Only when every selected commit server failed does
+    /// the first failure propagate — a healthy server legitimately
+    /// reporting zero rows is a valid result.
+    async fn list_dbstat(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<DbStatRow>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected = Self::selected_targets(&targets, commit_servers);
+
+        // Parallelize-First: fan the read-only dbstat query out to every
+        // selected commit server concurrently instead of awaiting each
+        // server sequentially. Completion order is arbitrary, so results
+        // are re-ordered by target index to keep merged output
+        // deterministic.
+        let mut probes = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            let port = target.port.clone();
+            let id = target.id.clone();
+            let commit_group = target.commit_group.clone();
+            probes.spawn(async move {
+                // Strictly read-only: `p4 dbstat -a` only reports database
+                // table statistics; it never invokes a mutating command.
+                let result = client.run_ztag(port.as_deref(), &["dbstat", "-a"]).await;
+                (index, id, commit_group, result)
+            });
+        }
+        let mut ordered: Vec<(
+            usize,
+            String,
+            String,
+            Result<Vec<HashMap<String, String>>, P4Error>,
+        )> = Vec::with_capacity(probes.len());
+        while let Some(probed) = probes.join_next().await {
+            ordered.push(
+                probed.map_err(|err| {
+                    P4Error::CommandFailed(format!("p4 dbstat probe failed: {err}"))
+                })?,
+            );
+        }
+        ordered.sort_by_key(|(index, _, _, _)| *index);
+
+        let mut rows = Vec::new();
+        let mut seen = HashSet::new();
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        let mut first_error: Option<P4Error> = None;
+        for (_, id, commit_group, result) in ordered {
+            match result {
+                Ok(records) => {
+                    succeeded += 1;
+                    for record in &records {
+                        let Some(mut row) = dbstat_row_from_record(record) else {
+                            continue;
+                        };
+                        row.commit_server.clone_from(&id);
+                        row.commit_group.clone_from(&commit_group);
+                        row.server_id.clone_from(&id);
+                        // One server can report a table name only once;
+                        // other commit servers legitimately report the same
+                        // table.
+                        if seen.insert((id.clone(), row.db_type.clone())) {
+                            rows.push(row);
+                        }
+                    }
+                }
+                Err(err) => {
+                    // A refused or failed commit server (e.g. missing
+                    // `super`/`admin` rights for `p4 dbstat`) is logged and
+                    // skipped so it never breaks the other servers'
+                    // results; the all-failed case fails below.
+                    failed += 1;
+                    tracing::warn!(
+                        commit_server = %id,
+                        %err,
+                        "p4 -ztag dbstat failed; skipping this commit server"
+                    );
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        if succeeded == 0 && failed > 0 {
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+        }
+        Ok(rows)
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -2482,13 +2605,13 @@ fn resolve_commit_group_target<'a>(
 mod tests {
     use super::{
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
-        depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
-        license_from_record, merge_licenses, monitor_from_record, node_from_info,
-        parse_protect_entry, parse_ztag, path_size_from_record, protect_table_from_record,
-        resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
-        server_role_from_services, server_role_from_type, stream_from_record, trigger_from_entry,
-        triggers_from_record, upgrade_from_record, user_from_record, CommitServerTarget,
-        HealthStatus, ServerRole,
+        dbstat_row_from_record, depot_from_record, group_from_record, is_permission_error,
+        is_property_permission_error, license_from_record, merge_licenses, monitor_from_record,
+        node_from_info, parse_protect_entry, parse_ztag, path_size_from_record,
+        protect_table_from_record, resolve_commit_group_target, server_node_from_record,
+        server_role_from_service_token, server_role_from_services, server_role_from_type,
+        stream_from_record, trigger_from_entry, triggers_from_record, upgrade_from_record,
+        user_from_record, CommitServerTarget, HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -3750,6 +3873,46 @@ Reviewed-by: QA. Fixes #4812.
     fn group_from_record_skips_records_without_a_group_name() {
         let record = HashMap::from([("maxResults".to_string(), "50000".to_string())]);
         assert!(group_from_record(&record).is_none());
+    }
+
+    /// Realistic `p4 -ztag dbstat -a` fixture: one fully populated table row
+    /// and one row omitting the optional `numObjects` tag some server
+    /// versions do not report, shaped like verbatim server output.
+    const DBSTAT_FIXTURE: &str = "\
+... dbType db.master
+... numRows 4821
+... numObjects 3120
+
+... dbType db.protect
+... numRows 96
+";
+
+    #[test]
+    fn parses_ztag_dbstat_records() {
+        let records = parse_ztag(DBSTAT_FIXTURE);
+        assert_eq!(records.len(), 2);
+
+        let master = dbstat_row_from_record(&records[0]).expect("db.master");
+        assert_eq!(master.db_type, "db.master");
+        assert_eq!(master.num_rows, Some(4_821));
+        assert_eq!(master.num_objects, Some(3_120));
+        // Attribution is stamped by the multi-commit fan-out, never parsed.
+        assert!(master.commit_server.is_empty());
+        assert!(master.commit_group.is_empty());
+        assert!(master.server_id.is_empty());
+
+        // The optional `numObjects` tag stays `None` when the server omits
+        // it instead of failing the record.
+        let protect = dbstat_row_from_record(&records[1]).expect("db.protect");
+        assert_eq!(protect.db_type, "db.protect");
+        assert_eq!(protect.num_rows, Some(96));
+        assert_eq!(protect.num_objects, None);
+    }
+
+    #[test]
+    fn dbstat_row_from_record_skips_records_without_a_table_name() {
+        let record = HashMap::from([("numRows".to_string(), "4821".to_string())]);
+        assert!(dbstat_row_from_record(&record).is_none());
     }
 
     /// Realistic `p4 -ztag servers` fixture: one commit server, one edge, one
@@ -6239,6 +6402,94 @@ esac"#,
             ));
         }
 
+        /// `p4 -ztag dbstat -a` fans out read-only across both commit
+        /// servers, merges the table statistics with per-server attribution,
+        /// accepts `?commitServer=`-style filters, and skips commit servers
+        /// that refuse the command (insufficient `super`/`admin` rights).
+        #[tokio::test]
+        async fn list_dbstat_fans_out_read_only_and_tolerates_denied_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let args_file = std::env::temp_dir().join("p4hub-fake-p4-dbstat-args.txt");
+            let _ = std::fs::remove_file(&args_file);
+            // Quoted so temp paths with spaces cannot break the shell command.
+            let args_path = args_file.to_string_lossy();
+            let binary = write_fake_p4(
+                "dbstat-fan-out",
+                &format!(
+                    r#"printf '%s\n' "$*" >> '{args_path}'
+case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*dbstat*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... dbType db.master' \
+    '... numRows 4821' \
+    '... numObjects 3120' \
+    '' \
+    '... dbType db.have' \
+    '... numRows 912' \
+    '... numObjects 880' ;;
+  *) printf '%s\n' \
+    '... dbType db.master' \
+    '... numRows 2044' \
+    '... numObjects 1901' ;;
+  esac ;;
+esac"#
+                ),
+            );
+            let client = multi_commit_client(binary);
+
+            let rows = client.list_dbstat(None).await.expect("dbstat rows");
+            let attributed: Vec<(&str, &str)> = rows
+                .iter()
+                .map(|row| (row.db_type.as_str(), row.commit_server.as_str()))
+                .collect();
+            // Every table from both servers survives the merge: identical
+            // table names on different commit servers are distinct rows.
+            assert_eq!(
+                attributed,
+                vec![
+                    ("db.master", "commit-a"),
+                    ("db.have", "commit-a"),
+                    ("db.master", "commit-b"),
+                ]
+            );
+            for row in &rows {
+                assert_eq!(row.commit_group, row.commit_server);
+                assert_eq!(row.server_id, row.commit_server);
+            }
+            assert_eq!(rows[0].num_rows, Some(4_821));
+            assert_eq!(rows[0].num_objects, Some(3_120));
+
+            // The query is strictly read-only and identical on every server.
+            let args = std::fs::read_to_string(&args_file).expect("read captured args");
+            let dbstat_calls: Vec<&str> = args
+                .lines()
+                .filter(|line| line.contains("dbstat"))
+                .collect();
+            assert_eq!(dbstat_calls.len(), 2, "captured args: {args}");
+            for call in &dbstat_calls {
+                assert!(
+                    call.ends_with("-ztag dbstat -a"),
+                    "dbstat call must be read-only: {call}"
+                );
+            }
+
+            // `commitServer` filters narrow the fan-out like every other list.
+            let filtered = client
+                .list_dbstat(Some(&filters(" commit-b ")))
+                .await
+                .expect("filtered dbstat rows");
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].commit_server, "commit-b");
+
+            let _ = std::fs::remove_file(&args_file);
+        }
+
         /// `list_upgrades` shells out to the strictly read-only
         /// `p4 -ztag upgrades` on every configured commit server, fans the
         /// queries out concurrently, attributes each step to its commit
@@ -6342,6 +6593,67 @@ esac"#
             assert!(filtered.iter().all(|step| step.commit_server == "commit-b"));
 
             let _ = std::fs::remove_file(&args_file);
+        }
+
+        /// A commit server that refuses `p4 dbstat` (insufficient `super`/`
+        /// admin` permissions) is skipped with a warning so the other commit
+        /// servers' results survive; only when every server refuses does the
+        /// failure propagate.
+        #[tokio::test]
+        async fn list_dbstat_tolerates_permission_denied_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "dbstat-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*dbstat*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... dbType db.master' '... numRows 4821' '... numObjects 3120' ;;
+  *)
+    echo 'User not authorized to run "p4 dbstat".' >&2
+    exit 1 ;;
+  esac ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            // The refused commit server is skipped; commit-a's rows still
+            // come back cleanly.
+            let rows = client.list_dbstat(None).await.expect("dbstat rows");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].commit_server, "commit-a");
+            assert_eq!(rows[0].db_type, "db.master");
+
+            // A filter selecting only the refusing server has nothing to
+            // return: the single failure propagates instead of an empty 200.
+            assert!(matches!(
+                client.list_dbstat(Some(&filters("commit-b"))).await,
+                Err(P4Error::CommandFailed(_))
+            ));
+
+            // When every commit server refuses, the first failure propagates.
+            let binary = write_fake_p4(
+                "dbstat-denied-all",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*dbstat*)
+  echo 'User not authorized to run "p4 dbstat".' >&2
+  exit 1 ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+            assert!(matches!(
+                client.list_dbstat(None).await,
+                Err(P4Error::CommandFailed(_))
+            ));
         }
 
         /// A commit server that refuses `p4 upgrades` (`super` access is
