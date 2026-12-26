@@ -8,7 +8,7 @@ use super::{
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
     validate_depot_name, Changelist, ClientWorkspace, Depot, HealthStatus, License, MonitorProcess,
     P4Client, P4Error, P4Group, P4User, ProtectEntry, ProtectTable, ServerNode, ServerRole,
-    SetCommitGroupResult, Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
+    SetCommitGroupResult, Stream, TopologySnapshot, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -416,6 +416,131 @@ fn mock_monitor_processes() -> Vec<MonitorProcess> {
     ];
     sort_monitors_newest_first(&mut processes);
     processes
+}
+
+/// Realistic `p4 -ztag upgrades` fixtures mirroring the real Helix Core
+/// upgrade-step field set (`upgrade`, `state`, plus the optional
+/// `began`/`finished` unix epoch timestamps servers only report for steps
+/// that started or completed). Steps stay in each server's reported upgrade
+/// order; deprecated placeholder steps report only `state`, a running step
+/// reports `began` without `finished`, and a `needed` step reports neither.
+fn mock_upgrade_steps() -> Vec<UpgradeStep> {
+    // Upgrade began timestamps observed on a real Helix Core 2026.2 server.
+    const BEGAN: i64 = 1_798_248_565;
+    vec![
+        UpgradeStep {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            upgrade: "SplitInteg".into(),
+            state: "completed".into(),
+            began: Some(BEGAN),
+            finished: Some(BEGAN + 1),
+        },
+        UpgradeStep {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            upgrade: "SplitHave".into(),
+            state: "completed".into(),
+            began: Some(BEGAN + 1),
+            finished: Some(BEGAN + 1),
+        },
+        UpgradeStep {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            upgrade: "IntializeDepotDepot".into(),
+            state: "completed".into(),
+            began: Some(BEGAN + 1),
+            finished: Some(BEGAN + 2),
+        },
+        UpgradeStep {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            upgrade: "ManglePasswords".into(),
+            state: "completed".into(),
+            began: Some(BEGAN + 2),
+            finished: Some(BEGAN + 2),
+        },
+        // Deprecated placeholder steps repeat and report only `state`.
+        UpgradeStep {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            upgrade: "DeprecatedUpgradeStep".into(),
+            state: "completed".into(),
+            began: None,
+            finished: None,
+        },
+        UpgradeStep {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            upgrade: "BuildHeadRev".into(),
+            state: "completed".into(),
+            began: Some(BEGAN + 2),
+            finished: Some(BEGAN + 3),
+        },
+        UpgradeStep {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            upgrade: "PerformUpgrade201".into(),
+            state: "completed".into(),
+            began: Some(BEGAN + 3),
+            finished: Some(BEGAN + 4),
+        },
+        UpgradeStep {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            upgrade: "SplitInteg".into(),
+            state: "completed".into(),
+            began: Some(BEGAN),
+            finished: Some(BEGAN + 1),
+        },
+        UpgradeStep {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            upgrade: "SplitHave".into(),
+            state: "completed".into(),
+            began: Some(BEGAN + 1),
+            finished: Some(BEGAN + 1),
+        },
+        UpgradeStep {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            upgrade: "DeprecatedUpgradeStep".into(),
+            state: "completed".into(),
+            began: None,
+            finished: None,
+        },
+        // This commit server is mid-upgrade: the running step reports `began`
+        // but no `finished` yet.
+        UpgradeStep {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            upgrade: "BuildShelfStorageIndex".into(),
+            state: "running".into(),
+            began: Some(BEGAN + 4),
+            finished: None,
+        },
+        // A step that has not run yet reports neither timestamp.
+        UpgradeStep {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            upgrade: "CleanServerLocks".into(),
+            state: "needed".into(),
+            began: None,
+            finished: None,
+        },
+    ]
 }
 
 /// Recent changelists mixing submitted and pending changes across both mock
@@ -1250,6 +1375,24 @@ impl P4Client for MockP4Client {
         Ok(monitors)
     }
 
+    async fn list_upgrades(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<UpgradeStep>, P4Error> {
+        // Mirror the CLI provider: `p4 upgrades` is read-only across every
+        // commit server, each server's steps stay in reported upgrade order,
+        // and the optional filter accepts either the ServerID or the p4
+        // server name.
+        Ok(mock_upgrade_steps()
+            .into_iter()
+            .filter(|step| self.matches_filter(&step.commit_server, commit_servers))
+            .map(|mut step| {
+                step.commit_group = self.commit_group_for(&step.commit_server);
+                step
+            })
+            .collect())
+    }
+
     async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error> {
         Ok(mock_users()
             .into_iter()
@@ -1571,6 +1714,85 @@ mod tests {
             assert_eq!(change.commit_group, change.commit_server);
             assert_eq!(change.server_id, change.commit_server);
         }
+    }
+
+    /// Every mock upgrade step is attributed to one of the two mock commit
+    /// servers, carries the full real `p4 -ztag upgrades` field set
+    /// (including the optional `began`/`finished` tags some steps omit), and
+    /// answers to `commitServer` filters spelled either as the `ServerID` or
+    /// the `p4` server name.
+    #[tokio::test]
+    async fn mock_upgrades_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client::default();
+        let upgrades = client.list_upgrades(None).await.expect("upgrades");
+        assert!(!upgrades.is_empty());
+        for step in &upgrades {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == step.commit_server),
+                "unattributed upgrade step {}",
+                step.upgrade
+            );
+            assert_eq!(step.commit_group, step.commit_server);
+            assert_eq!(step.server_id, step.commit_server);
+        }
+
+        // Both commit servers report the same early steps in upgrade order.
+        let us_west: Vec<&str> = upgrades
+            .iter()
+            .filter(|step| step.commit_server == COMMIT_US_WEST)
+            .map(|step| step.upgrade.as_str())
+            .collect();
+        assert_eq!(
+            us_west,
+            vec![
+                "SplitInteg",
+                "SplitHave",
+                "IntializeDepotDepot",
+                "ManglePasswords",
+                "DeprecatedUpgradeStep",
+                "BuildHeadRev",
+                "PerformUpgrade201",
+            ]
+        );
+
+        // Completed steps carry `began`/`finished`; steps that never ran keep
+        // them `None` instead of failing the record.
+        let split_integ = upgrades
+            .iter()
+            .find(|step| step.commit_server == COMMIT_US_WEST && step.upgrade == "SplitInteg")
+            .expect("SplitInteg step");
+        assert_eq!(split_integ.state, "completed");
+        assert!(split_integ.began.is_some());
+        assert!(split_integ.finished.is_some());
+        let deprecated = upgrades
+            .iter()
+            .find(|step| {
+                step.commit_server == COMMIT_US_WEST && step.upgrade == "DeprecatedUpgradeStep"
+            })
+            .expect("DeprecatedUpgradeStep");
+        assert_eq!(deprecated.began, None);
+        assert_eq!(deprecated.finished, None);
+
+        // `commitServer` filters accept either the ServerID or the p4 server
+        // name, like every other mock list.
+        let by_server_id = client
+            .list_upgrades(filters(Some(COMMIT_EU_CENTRAL)).as_deref())
+            .await
+            .expect("filtered by server id");
+        assert!(!by_server_id.is_empty());
+        assert!(by_server_id
+            .iter()
+            .all(|step| step.commit_server == COMMIT_EU_CENTRAL));
+        let by_p4_name = client
+            .list_upgrades(filters(Some("p4-commit-01")).as_deref())
+            .await
+            .expect("filtered by p4 name");
+        assert!(!by_p4_name.is_empty());
+        assert!(by_p4_name
+            .iter()
+            .all(|step| step.commit_server == COMMIT_US_WEST));
     }
 
     /// Every mock group is attributed to one of the two mock commit servers,
