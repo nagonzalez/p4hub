@@ -1,6 +1,7 @@
 import type {
   Changelist,
   ClientWorkspace,
+  MonitorProcess,
   P4Group,
   P4User,
   ProtectEntry,
@@ -71,6 +72,21 @@ export function protectEntryMatchesQuery(entry: ProtectEntry, query: string): bo
     entry.host.toLowerCase().includes(needle) ||
     entry.path.toLowerCase().includes(needle) ||
     entry.raw.toLowerCase().includes(needle)
+  );
+}
+
+/** Case-insensitive monitor search across PID, status, user, elapsed time, program, and args. */
+export function monitorMatchesQuery(monitor: MonitorProcess, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    String(monitor.id).includes(needle) ||
+    monitor.status.toLowerCase().includes(needle) ||
+    monitor.user.toLowerCase().includes(needle) ||
+    (monitor.time?.toLowerCase().includes(needle) ?? false) ||
+    monitor.prog.toLowerCase().includes(needle) ||
+    (monitor.args?.toLowerCase().includes(needle) ?? false)
   );
 }
 

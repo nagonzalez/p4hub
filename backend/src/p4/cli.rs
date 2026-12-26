@@ -3,10 +3,10 @@ use tokio::process::Command;
 
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
-    stamp_commit_groups, summarize_servers, validate_commit_group_label, validate_depot_name,
-    Changelist, ClientWorkspace, Depot, HealthStatus, P4Client, P4Error, P4Group, P4User,
-    ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream,
-    TopologySnapshot, COMMIT_GROUP_PROPERTY,
+    sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
+    validate_commit_group_label, validate_depot_name, Changelist, ClientWorkspace, Depot,
+    HealthStatus, MonitorProcess, P4Client, P4Error, P4Group, P4User, ProtectEntry, ProtectTable,
+    ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -937,6 +937,38 @@ pub fn changelist_from_record(record: &HashMap<String, String>) -> Option<Change
     })
 }
 
+/// Maps one `p4 -ztag monitor show -a -l` record onto a typed
+/// [`MonitorProcess`], preserving every field reported by real
+/// `p4 -ztag monitor show` output: `id` (PID), `status`, `user`, `time`
+/// (elapsed `HH:MM:SS` duration), `prog`, and `args` (reported by `-a`).
+/// Fields such as `client`/`host` require `-e`, which this endpoint never
+/// passes.
+///
+/// Records without a numeric `id` are skipped. `time` (not every record
+/// reports an elapsed duration) and `args` (empty when the process has no
+/// arguments) stay optional. [`MonitorProcess::commit_server`] is stamped by
+/// the multi-commit fan-out in [`P4Client::list_monitor`](super::P4Client::list_monitor).
+pub fn monitor_from_record(record: &HashMap<String, String>) -> Option<MonitorProcess> {
+    let id = ztag_field(record, &["id", "Id"])?.parse::<u64>().ok()?;
+    Some(MonitorProcess {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        id,
+        status: ztag_field(record, &["status", "Status"])
+            .unwrap_or_default()
+            .to_string(),
+        user: ztag_field(record, &["user", "User"])
+            .unwrap_or_default()
+            .to_string(),
+        time: ztag_field(record, &["time", "Time"]).map(str::to_string),
+        prog: ztag_field(record, &["prog", "Prog"])
+            .unwrap_or_default()
+            .to_string(),
+        args: ztag_field(record, &["args", "Args"]).map(str::to_string),
+    })
+}
+
 /// Maps one `p4 -ztag users` record onto a typed [`P4User`], preserving
 /// every field reported by real `p4 -ztag users` output.
 ///
@@ -1336,6 +1368,91 @@ impl P4Client for CliP4Client {
         Ok(tables)
     }
 
+    async fn list_monitor(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<MonitorProcess>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected = Self::selected_targets(&targets, commit_servers);
+
+        // Parallelize-First: fan the read-only monitor query out to every
+        // selected commit server concurrently instead of awaiting each server
+        // sequentially. Completion order is arbitrary, so results are
+        // re-ordered by target index to keep merged output deterministic.
+        let mut probes = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            let port = target.port.clone();
+            let id = target.id.clone();
+            let commit_group = target.commit_group.clone();
+            probes.spawn(async move {
+                // Strictly read-only: `p4 monitor show` never invokes the
+                // interactive/mutating `p4 monitor -c`/`-k`/`-r` forms.
+                let result = client
+                    .run_ztag(port.as_deref(), &["monitor", "show", "-a", "-l"])
+                    .await;
+                (index, id, commit_group, result)
+            });
+        }
+        let mut ordered: Vec<(
+            usize,
+            String,
+            String,
+            Result<Vec<HashMap<String, String>>, P4Error>,
+        )> = Vec::with_capacity(probes.len());
+        while let Some(probed) = probes.join_next().await {
+            ordered.push(probed.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 monitor probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _, _, _)| *index);
+
+        // `p4 monitor show` may be restricted on some servers (e.g. missing
+        // `super`/`admin` rights): a refused or failed commit server is logged
+        // and skipped so it never breaks the other servers' results. Only when
+        // every commit server failed does the first failure propagate — a
+        // healthy server reporting zero processes is a valid `200 []`.
+        let mut monitors = Vec::new();
+        let mut first_error: Option<P4Error> = None;
+        let mut succeeded = 0;
+        let mut failed = 0;
+        for (_, id, commit_group, result) in ordered {
+            match result {
+                Ok(records) => {
+                    succeeded += 1;
+                    for record in &records {
+                        let Some(mut process) = monitor_from_record(record) else {
+                            continue;
+                        };
+                        process.commit_server.clone_from(&id);
+                        process.commit_group.clone_from(&commit_group);
+                        process.server_id.clone_from(&id);
+                        monitors.push(process);
+                    }
+                }
+                Err(err) => {
+                    failed += 1;
+                    tracing::warn!(
+                        commit_server = %id,
+                        %err,
+                        "p4 -ztag monitor show failed; skipping commit server"
+                    );
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        if succeeded == 0 && failed > 0 {
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+        }
+
+        // PIDs are independent per commit server, so the merged list is
+        // re-sorted newest-first across servers.
+        sort_monitors_newest_first(&mut monitors);
+        Ok(monitors)
+    }
+
     /// Runs `p4 -ztag users` concurrently across every configured commit
     /// server (Parallelize-First) and merges the results, tagging each user
     /// with the `ServerID` of the connection it came from.
@@ -1691,10 +1808,10 @@ mod tests {
     use super::{
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
         depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
-        node_from_info, parse_protect_entry, parse_ztag, protect_table_from_record,
-        resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
-        server_role_from_services, server_role_from_type, stream_from_record, user_from_record,
-        CommitServerTarget, HealthStatus, ServerRole,
+        monitor_from_record, node_from_info, parse_protect_entry, parse_ztag,
+        protect_table_from_record, resolve_commit_group_target, server_node_from_record,
+        server_role_from_service_token, server_role_from_services, server_role_from_type,
+        stream_from_record, user_from_record, CommitServerTarget, HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -2243,6 +2360,89 @@ Reviewed-by: QA. Fixes #4812.
 
         record.insert("change".to_string(), "not-a-number".to_string());
         assert!(changelist_from_record(&record).is_none());
+    }
+
+    /// Realistic `p4 -ztag monitor show -a -l` reference output shaped like
+    /// verbatim server output: one fully populated running `submit`, one idle
+    /// `verify`, and one `sync` that omits the optional `args` field (a
+    /// process started without arguments).
+    const MONITOR_FIXTURE: &str = "\
+... id 22652
+... status R
+... user alice
+... time 0:02:41
+... prog p4
+... args submit -c 48233
+
+... id 22410
+... status I
+... user bob
+... time 1:15:03
+... prog p4
+... args verify -p //engine/... //engine/depot/...
+
+... id 22107
+... status R
+... user erin
+... time 0:00:07
+... prog p4
+";
+
+    #[test]
+    fn parse_ztag_monitor_fixture_keeps_full_field_set() {
+        let records = parse_ztag(MONITOR_FIXTURE);
+        assert_eq!(
+            records.len(),
+            3,
+            "blank lines must not split monitor records"
+        );
+
+        let submit = monitor_from_record(&records[0]).expect("running submit");
+        assert_eq!(submit.id, 22652);
+        assert_eq!(submit.status, "R");
+        assert_eq!(submit.user, "alice");
+        assert_eq!(submit.time.as_deref(), Some("0:02:41"));
+        assert_eq!(submit.prog, "p4");
+        assert_eq!(submit.args.as_deref(), Some("submit -c 48233"));
+
+        let verify = monitor_from_record(&records[1]).expect("idle verify");
+        assert_eq!(verify.id, 22410);
+        assert_eq!(verify.status, "I");
+        assert_eq!(verify.time.as_deref(), Some("1:15:03"));
+        assert_eq!(
+            verify.args.as_deref(),
+            Some("verify -p //engine/... //engine/depot/...")
+        );
+
+        // Optional fields stay optional when the server omits them.
+        let sync = monitor_from_record(&records[2]).expect("running sync");
+        assert_eq!(sync.id, 22107);
+        assert_eq!(sync.prog, "p4");
+        assert_eq!(sync.args, None);
+    }
+
+    #[test]
+    fn monitor_from_record_maps_missing_optional_fields_and_skips_records_without_id() {
+        // A minimal record keeps `time` and `args` optional.
+        let record = HashMap::from([
+            ("id".to_string(), "22651".to_string()),
+            ("status".to_string(), "R".to_string()),
+        ]);
+        let process = monitor_from_record(&record).expect("minimal monitor");
+        assert_eq!(process.id, 22651);
+        assert_eq!(process.status, "R");
+        assert_eq!(process.time, None);
+        assert_eq!(process.args, None);
+        assert_eq!(process.user, "");
+        assert_eq!(process.prog, "");
+
+        // Records without a numeric `id` are skipped.
+        let orphanless = HashMap::from([("user".to_string(), "alice".to_string())]);
+        assert!(monitor_from_record(&orphanless).is_none());
+
+        let mut bad_id = HashMap::from([("id".to_string(), "not-a-number".to_string())]);
+        bad_id.insert("status".to_string(), "R".to_string());
+        assert!(monitor_from_record(&bad_id).is_none());
     }
 
     /// Realistic `p4 -ztag users` fixture: one fully populated regular user
@@ -4406,6 +4606,194 @@ esac"#,
                 .await
                 .expect("server name filter");
             assert_eq!(depot_names(&depots), vec!["//game"]);
+        }
+
+        /// `list_monitor` shells out to the strictly read-only
+        /// `p4 -ztag monitor show -a -l` on every configured commit server,
+        /// fans the queries out concurrently, attributes each process to its
+        /// commit server, and merges the merged list newest-first. PIDs are
+        /// independent per server, so overlapping PIDs survive the merge.
+        #[tokio::test]
+        async fn list_monitor_fans_out_read_only_and_merges_newest_first() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let args_file = std::env::temp_dir().join("p4hub-fake-p4-monitor-args.txt");
+            let _ = std::fs::remove_file(&args_file);
+            // Quoted so temp paths with spaces cannot break the shell command.
+            let args_path = args_file.to_string_lossy();
+            let binary = write_fake_p4(
+                "monitor-fan-out",
+                &format!(
+                    r#"printf '%s\n' "$*" >> '{args_path}'
+case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*monitor*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... id 22652' \
+    '... status R' \
+    '... user alice' \
+    '... time 0:02:41' \
+    '... prog p4' \
+    '... args submit -c 48233' \
+    '' \
+    '... id 240' \
+    '... status R' \
+    '... user bob' \
+    '... time 0:00:12' \
+    '... prog p4' \
+    '... args sync //engine/...' ;;
+  *) printf '%s\n' \
+    '... id 1100' \
+    '... status I' \
+    '... user franz' \
+    '... time 0:15:30' \
+    '... prog p4' \
+    '... args verify -p //tools/...' ;;
+  esac ;;
+esac"#
+                ),
+            );
+            let client = multi_commit_client(binary);
+
+            let monitors = client.list_monitor(None).await.expect("monitors");
+            let attributed: Vec<(u64, &str)> = monitors
+                .iter()
+                .map(|monitor| (monitor.id, monitor.commit_server.as_str()))
+                .collect();
+            // Merged newest-first: 22652 (commit-a) > 1100 (commit-b) >
+            // 240 (commit-a). PIDs are independent per server, so every
+            // entry survives the merge.
+            assert_eq!(
+                attributed,
+                vec![(22652, "commit-a"), (1100, "commit-b"), (240, "commit-a")]
+            );
+            for monitor in &monitors {
+                assert_eq!(monitor.commit_group, monitor.commit_server);
+                assert_eq!(monitor.server_id, monitor.commit_server);
+            }
+            assert_eq!(monitors[0].user, "alice");
+            assert_eq!(monitors[0].status, "R");
+            assert_eq!(monitors[0].args.as_deref(), Some("submit -c 48233"));
+
+            // The query is strictly read-only and identical on every server.
+            let args = std::fs::read_to_string(&args_file).expect("read captured args");
+            let monitor_calls: Vec<&str> = args
+                .lines()
+                .filter(|line| line.contains("monitor"))
+                .collect();
+            assert_eq!(monitor_calls.len(), 2, "captured args: {args}");
+            for call in &monitor_calls {
+                assert!(
+                    call.ends_with("-ztag monitor show -a -l"),
+                    "monitor call must be read-only: {call}"
+                );
+            }
+
+            // `commitServer` filters narrow the fan-out like every other list.
+            let filtered = client
+                .list_monitor(Some(&filters(" commit-b ")))
+                .await
+                .expect("filtered monitors");
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].commit_server, "commit-b");
+
+            let _ = std::fs::remove_file(&args_file);
+        }
+
+        /// A commit server that refuses `p4 monitor show` (insufficient
+        /// `super`/`admin` permissions) is skipped with a warning so the other
+        /// commit servers' results survive; only when every server refuses
+        /// does the failure propagate.
+        #[tokio::test]
+        async fn list_monitor_tolerates_permission_denied_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "monitor-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*monitor*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... id 22652' \
+    '... status R' \
+    '... user alice' \
+    '... time 0:02:41' \
+    '... prog p4' \
+    '... args submit -c 48233' ;;
+  *)
+    echo 'User not authorized to run "p4 monitor".' >&2
+    exit 1 ;;
+  esac ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            // The refused commit server is skipped; commit-a's process still
+            // comes back cleanly.
+            let monitors = client.list_monitor(None).await.expect("monitors");
+            assert_eq!(monitors.len(), 1);
+            assert_eq!(monitors[0].commit_server, "commit-a");
+            assert_eq!(monitors[0].id, 22652);
+
+            // A filter selecting only the refusing server has nothing to
+            // return: the single failure propagates instead of an empty 200.
+            assert!(matches!(
+                client.list_monitor(Some(&filters("commit-b"))).await,
+                Err(P4Error::CommandFailed(_))
+            ));
+
+            // A healthy commit server that legitimately reports zero
+            // processes must return `Ok([])`, never the other server's
+            // permission error (regression: `monitors.is_empty()` used to
+            // propagate the failure of a healthy-but-empty result).
+            let empty_ok = write_fake_p4(
+                "monitor-empty-ok",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*monitor*)
+  case "$*" in
+  *p4a*) : ;;
+  *)
+    echo 'User not authorized to run "p4 monitor".' >&2
+    exit 1 ;;
+  esac ;;
+esac"#,
+            );
+            let client = multi_commit_client(empty_ok);
+            let monitors = client.list_monitor(None).await.expect("healthy empty");
+            assert!(monitors.is_empty());
+
+            // When every commit server refuses, the first failure propagates.
+            let binary = write_fake_p4(
+                "monitor-denied-all",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac ;;
+*monitor*)
+  echo 'User not authorized to run "p4 monitor".' >&2
+  exit 1 ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+            assert!(matches!(
+                client.list_monitor(None).await,
+                Err(P4Error::CommandFailed(_))
+            ));
         }
     }
 
