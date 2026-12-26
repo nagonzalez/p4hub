@@ -244,6 +244,18 @@ pub async fn handle_mcp(
                         }
                     },
                     {
+                        "name": "p4_list_remotes",
+                        "description": "List Perforce remote server specs (strictly read-only p4 remotes query) across every configured commit server, each attributed to the commit server that reported it, with the remote name, optional service type, optional address, optional last update/access timestamps, and (multiline-safe) description. May require super or admin privileges on the commit servers.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    {
                         "name": "p4_set_commit_group",
                         "description": "Relabel a commit server's commitGroup display name by persisting the p4hub.commitGroup Perforce property via `p4 property -a` and invalidating cached views.",
                         "inputSchema": {
@@ -556,6 +568,29 @@ pub async fn handle_mcp(
                     match state.p4.list_groups(commit_servers.as_deref()).await {
                         Ok(groups) => {
                             let text = serde_json::to_string_pretty(&groups).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
+                "p4_list_remotes" => {
+                    let commit_servers =
+                        match commit_server_argument(req.params.get("arguments")) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state.p4.list_remotes(commit_servers.as_deref()).await {
+                        Ok(remotes) => {
+                            let text = serde_json::to_string_pretty(&remotes).unwrap_or_default();
                             Json(JsonRpcResponse::ok(
                                 id,
                                 json!({

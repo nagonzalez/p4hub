@@ -548,6 +548,43 @@ pub struct P4Group {
     pub user: Option<String>,
 }
 
+/// A remote server spec as reported by `p4 -ztag remotes`, tagged with the
+/// commit server that reported it.
+///
+/// Mirrors the complete field set real `p4 -ztag remotes` output reports:
+/// `Remote`, `Description`, `Service`, and `Address`, plus the optional
+/// `Update`/`Access` timestamps the server maintains on every remote spec.
+/// `Option` fields are those real servers omit for some remotes (e.g. a
+/// bare remote without an address or description).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct P4Remote {
+    /// Commit server that reported this remote (`ServerID` / commit root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this remote's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this remote.
+    pub server_id: String,
+    /// Remote server name reported by `p4 -ztag remotes` (`Remote`).
+    pub remote: String,
+    /// Service type reported by p4 (`Service`: `p4web`, `p4p`, ...);
+    /// optional when the server omits it.
+    pub service: Option<String>,
+    /// Address reported by p4 (`Address`, e.g. `http://host:1667/`);
+    /// optional when the server omits it.
+    pub address: Option<String>,
+    /// Epoch seconds when the remote spec was last updated (`Update`);
+    /// optional when the server omits it.
+    pub update: Option<i64>,
+    /// Epoch seconds of the remote server's last access (`Access`);
+    /// optional when the server omits it.
+    pub access: Option<i64>,
+    /// Description, mapped from the multiline `Description` field; the
+    /// holistic `parse_ztag()` parser makes multiline descriptions safe.
+    pub description: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -886,6 +923,16 @@ pub trait P4Client: Send + Sync {
     /// server identifiers; `None` queries every configured server.
     async fn list_groups(&self, commit_servers: Option<&[String]>)
         -> Result<Vec<P4Group>, P4Error>;
+    /// Lists remote server specs (`p4 -ztag remotes`, strictly read-only)
+    /// across every configured commit server, each attributed to the commit
+    /// server that reported it.
+    ///
+    /// `commit_servers` optionally limits the fan-out to the given commit
+    /// server identifiers; `None` queries every configured server.
+    async fn list_remotes(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<P4Remote>, P4Error>;
     /// Persists a new `commitGroup` display label for a commit server via
     /// `p4 property -a -n p4hub.commitGroup -v <new_commit_group>`.
     async fn set_commit_group(

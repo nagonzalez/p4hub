@@ -5,9 +5,9 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
     validate_commit_group_label, validate_depot_name, Changelist, ClientWorkspace, Depot,
-    HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group, P4User, ProtectEntry,
-    ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot,
-    COMMIT_GROUP_PROPERTY,
+    HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group, P4Remote, P4User,
+    ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream,
+    TopologySnapshot, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -1314,6 +1314,33 @@ pub fn group_from_record(record: &HashMap<String, String>) -> Option<P4Group> {
     })
 }
 
+/// Maps one `p4 -ztag remotes` record onto a typed [`P4Remote`], preserving
+/// every field reported by real `p4 -ztag remotes` output.
+///
+/// Some tags (`service`, `address`, `Update`, `Access`) are only reported by
+/// certain server versions/configurations, so those stay optional. Records
+/// without a `remote` name are skipped. [`P4Remote::commit_server`],
+/// [`P4Remote::commit_group`], and [`P4Remote::server_id`] are stamped by the
+/// multi-commit fan-out in [`P4Client::list_remotes`](super::P4Client::list_remotes).
+pub fn remote_from_record(record: &HashMap<String, String>) -> Option<P4Remote> {
+    let remote = ztag_field(record, &["remote", "Remote"])?.to_string();
+    Some(P4Remote {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        remote,
+        service: ztag_field(record, &["service", "Service"]).map(str::to_string),
+        address: ztag_field(record, &["address", "Address"]).map(str::to_string),
+        update: ztag_field(record, &["Update", "update"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        access: ztag_field(record, &["Access", "access"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        description: ztag_field(record, &["Description", "description"])
+            .map(str::to_string)
+            .unwrap_or_default(),
+    })
+}
+
 /// True when `version` carries a real server version rather than the
 /// `"unknown"` placeholder (or an empty value) reported before a
 /// `p4 -ztag info` enrichment ran.
@@ -1960,6 +1987,83 @@ impl P4Client for CliP4Client {
         Ok(groups)
     }
 
+    /// Runs `p4 -ztag remotes` concurrently across every configured commit
+    /// server (Parallelize-First) and merges the remote server specs into
+    /// one strictly read-only list, tagging each remote with the
+    /// `(commitServer, commitGroup, serverId)` triple of the connection it
+    /// came from.
+    ///
+    /// A server that connects successfully but denies `p4 remotes`
+    /// (protected installations, non-super/admin connections) is logged and
+    /// skipped rather than failing the whole request, so one server's
+    /// permission gap never hides the other servers' remotes. `info` probe
+    /// failures still propagate (see [`CliP4Client::commit_server_targets`])
+    /// so `?commitServer=` filters never silently degrade into empty results.
+    async fn list_remotes(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<P4Remote>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            queries.spawn(async move {
+                let outcome = client.run_ztag(target.port.as_deref(), &["remotes"]).await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(joined.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 remotes probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut remotes = Vec::new();
+        let mut seen = HashSet::new();
+        for (_, target, outcome) in ordered {
+            let records = match outcome {
+                Ok(records) => records,
+                Err(err) => {
+                    // Insufficient permissions (or any per-server failure)
+                    // must not break the other commit servers: log and skip.
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag remotes failed; skipping this commit server"
+                    );
+                    continue;
+                }
+            };
+            for record in &records {
+                let Some(mut remote) = remote_from_record(record) else {
+                    continue;
+                };
+                remote.commit_server.clone_from(&target.id);
+                remote.commit_group.clone_from(&target.commit_group);
+                remote.server_id.clone_from(&target.id);
+                // One server can report a remote name only once; other commit
+                // servers legitimately report the same name.
+                if seen.insert((target.id.clone(), remote.remote.clone())) {
+                    remotes.push(remote);
+                }
+            }
+        }
+        Ok(remotes)
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -2065,10 +2169,10 @@ mod tests {
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
         depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
         license_from_record, merge_licenses, monitor_from_record, node_from_info,
-        parse_protect_entry, parse_ztag, protect_table_from_record, resolve_commit_group_target,
-        server_node_from_record, server_role_from_service_token, server_role_from_services,
-        server_role_from_type, stream_from_record, user_from_record, CommitServerTarget,
-        HealthStatus, ServerRole,
+        parse_protect_entry, parse_ztag, protect_table_from_record, remote_from_record,
+        resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
+        server_role_from_services, server_role_from_type, stream_from_record, user_from_record,
+        CommitServerTarget, HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -3097,6 +3201,54 @@ Reviewed-by: QA. Fixes #4812.
     fn group_from_record_skips_records_without_a_group_name() {
         let record = HashMap::from([("maxResults".to_string(), "50000".to_string())]);
         assert!(group_from_record(&record).is_none());
+    }
+
+    /// Realistic `p4 -ztag remotes` fixture: one fully populated remote and
+    /// one remote omitting the optional `Service`/`Address`/`Update`/`Access`
+    /// tags some server versions/configurations do not report, shaped like
+    /// verbatim server output (including a multiline description).
+    const REMOTES_FIXTURE: &str = "\
+... remote p4webs
+... service p4web
+... Address http://p4web.example.com:1667/
+... Description Web access to depot browsing
+... Update 1740000000
+... Access 1740086400
+
+... remote p4p-proxy
+";
+
+    #[test]
+    fn parses_ztag_remote_records() {
+        let records = parse_ztag(REMOTES_FIXTURE);
+        assert_eq!(records.len(), 2);
+
+        let p4webs = remote_from_record(&records[0]).expect("p4webs");
+        assert_eq!(p4webs.remote, "p4webs");
+        assert_eq!(p4webs.service.as_deref(), Some("p4web"));
+        assert_eq!(
+            p4webs.address.as_deref(),
+            Some("http://p4web.example.com:1667/")
+        );
+        assert_eq!(p4webs.description, "Web access to depot browsing");
+        assert_eq!(p4webs.update, Some(1_740_000_000));
+        assert_eq!(p4webs.access, Some(1_740_086_400));
+
+        // Optional tags some servers omit for other remotes stay `None`
+        // instead of failing the record.
+        let proxy = remote_from_record(&records[1]).expect("p4p-proxy");
+        assert_eq!(proxy.remote, "p4p-proxy");
+        assert_eq!(proxy.service, None);
+        assert_eq!(proxy.address, None);
+        assert_eq!(proxy.update, None);
+        assert_eq!(proxy.access, None);
+        assert_eq!(proxy.description, "");
+    }
+
+    #[test]
+    fn remote_from_record_skips_records_without_a_remote_name() {
+        let record = HashMap::from([("Service".to_string(), "p4web".to_string())]);
+        assert!(remote_from_record(&record).is_none());
     }
 
     /// Realistic `p4 -ztag servers` fixture: one commit server, one edge, one
@@ -4324,6 +4476,16 @@ esac"#
     '... isUser false' '... user franz' ;;
   esac
   ;;
+*remotes*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... remote p4webs' '... service p4web' \
+    '... Address http://p4web.example.com:1667/' \
+    '... Description Web access to depot browsing' \
+    '... Update 1740000000' '... Access 1740086400' ;;
+  *) printf '%s\n' '... remote p4p-proxy' ;;
+  esac
+  ;;
 esac"#,
             )
         }
@@ -4807,6 +4969,106 @@ esac"#,
             let groups = client.list_groups(None).await.expect("groups");
             let names: Vec<&str> = groups.iter().map(|group| group.group.as_str()).collect();
             assert_eq!(names, vec!["gamedevs"]);
+        }
+
+        /// `list_remotes` shells out to `p4 -ztag remotes` on every configured
+        /// commit server, tagging each remote with the
+        /// `(commitServer, commitGroup, serverId)` triple of the connection it
+        /// came from, preserving the full field set, and honoring
+        /// `commitServer` filters.
+        #[tokio::test]
+        async fn list_remotes_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_p4("multi-commit-remotes"));
+
+            let remotes = client.list_remotes(None).await.expect("remotes");
+            let attributed: Vec<(&str, &str, &str)> = remotes
+                .iter()
+                .map(|remote| {
+                    (
+                        remote.remote.as_str(),
+                        remote.commit_server.as_str(),
+                        remote.commit_group.as_str(),
+                    )
+                })
+                .collect();
+            // Results are re-ordered by configured port index, so commit-a's
+            // remotes always precede commit-b's regardless of completion order.
+            assert_eq!(
+                attributed,
+                vec![
+                    ("p4webs", "commit-a", "commit-a"),
+                    ("p4p-proxy", "commit-b", "commit-b"),
+                ]
+            );
+
+            // The complete `p4 -ztag remotes` field set survives parsing.
+            let p4webs = &remotes[0];
+            assert_eq!(p4webs.service.as_deref(), Some("p4web"));
+            assert_eq!(
+                p4webs.address.as_deref(),
+                Some("http://p4web.example.com:1667/")
+            );
+            assert_eq!(p4webs.description, "Web access to depot browsing");
+            assert_eq!(p4webs.update, Some(1_740_000_000));
+            assert_eq!(p4webs.access, Some(1_740_086_400));
+            // Composite commit-server identity is stamped per connection.
+            assert_eq!(p4webs.server_id, "commit-a");
+
+            // Optional tags only some servers report parse when present.
+            assert_eq!(remotes[1].service, None);
+            assert_eq!(remotes[1].description, "");
+
+            // `commitServer` filters narrow the fan-out; an empty filter list
+            // and unknown identifiers match nothing.
+            let filtered = client
+                .list_remotes(Some(&filters("commit-b")))
+                .await
+                .expect("filtered remotes");
+            let names: Vec<&str> = filtered
+                .iter()
+                .map(|remote| remote.remote.as_str())
+                .collect();
+            assert_eq!(names, vec!["p4p-proxy"]);
+            assert!(client.list_remotes(Some(&[])).await.unwrap().is_empty());
+            assert!(client
+                .list_remotes(Some(&filters("commit-zzz")))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        /// A commit server that denies `p4 remotes` (protected installation,
+        /// non-super/admin connection) must not fail the whole request: the
+        /// other commit servers' remotes are still returned.
+        #[tokio::test]
+        async fn list_remotes_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "remotes-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*remotes*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... remote p4webs' '... service p4web' ;;
+  *) echo 'User not authorized to run this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let remotes = client.list_remotes(None).await.expect("remotes");
+            let names: Vec<&str> = remotes
+                .iter()
+                .map(|remote| remote.remote.as_str())
+                .collect();
+            assert_eq!(names, vec!["p4webs"]);
         }
 
         /// Changelists from independent commit servers are merged newest-first

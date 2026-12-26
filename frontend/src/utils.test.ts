@@ -13,6 +13,7 @@ import {
   licenseMatchesQuery,
   monitorMatchesQuery,
   protectEntryMatchesQuery,
+  remoteMatchesQuery,
   streamKind,
   uniqueCommitServers,
   userMatchesQuery,
@@ -23,6 +24,7 @@ import type {
   License,
   MonitorProcess,
   P4Group,
+  P4Remote,
   P4User,
   ProtectEntry,
   Stream,
@@ -393,6 +395,44 @@ describe('groupMatchesQuery', () => {
     const sparse = group({ user: null, maxMemory: null, isOwner: null });
     expect(groupMatchesQuery(sparse, 'gamedevs')).toBe(true);
     expect(groupMatchesQuery(sparse, 'gamedevs-owner')).toBe(false);
+  });
+});
+
+describe('remoteMatchesQuery', () => {
+  const remote = (overrides: Partial<P4Remote> = {}): P4Remote => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    remote: 'p4webs',
+    service: 'p4web',
+    address: 'http://p4webs.internal.example.com:1667/',
+    update: 1_738_150_000,
+    access: 1_740_086_400,
+    description: 'Web access to depot browsing',
+    ...overrides,
+  });
+
+  it('matches every remote when the query is empty or blank', () => {
+    expect(remoteMatchesQuery(remote(), '')).toBe(true);
+    expect(remoteMatchesQuery(remote(), '   ')).toBe(true);
+  });
+
+  it('matches remote name, service, address, and description case-insensitively', () => {
+    const entry = remote();
+    expect(remoteMatchesQuery(entry, 'P4WEBS')).toBe(true);
+    expect(remoteMatchesQuery(entry, 'p4web')).toBe(true);
+    expect(remoteMatchesQuery(entry, 'p4webs.internal')).toBe(true);
+    expect(remoteMatchesQuery(entry, 'browsing')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(remoteMatchesQuery(remote(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates remotes with missing optional fields', () => {
+    const sparse = remote({ service: null, address: null, description: '' });
+    expect(remoteMatchesQuery(sparse, 'p4webs')).toBe(true);
+    expect(remoteMatchesQuery(sparse, 'p4p')).toBe(false);
   });
 });
 
