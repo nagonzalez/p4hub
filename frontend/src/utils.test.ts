@@ -10,11 +10,21 @@ import {
   formatUptime,
   clientMatchesQuery,
   hotFileMatchesQuery,
+  groupMatchesQuery,
+  monitorMatchesQuery,
   streamKind,
   uniqueCommitServers,
   userMatchesQuery,
 } from './utils';
-import type { Changelist, ClientWorkspace, HotFile, P4User, Stream } from './types';
+import type {
+  Changelist,
+  ClientWorkspace,
+  HotFile,
+  MonitorProcess,
+  P4Group,
+  P4User,
+  Stream,
+} from './types';
 
 describe('formatters', () => {
   it('formats uptime across minutes, hours, and days', () => {
@@ -134,6 +144,46 @@ describe('changeMatchesQuery', () => {
     const sparse = change({ path: null, changeType: null, description: '' });
     expect(changeMatchesQuery(sparse, '48231')).toBe(true);
     expect(changeMatchesQuery(sparse, '//game')).toBe(false);
+  });
+});
+
+describe('monitorMatchesQuery', () => {
+  const monitor = (overrides: Partial<MonitorProcess> = {}): MonitorProcess => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    id: 22652,
+    status: 'R',
+    user: 'alice',
+    time: '0:02:41',
+    prog: 'p4',
+    args: 'submit -c 48233 //game/main/...',
+    ...overrides,
+  });
+
+  it('matches an empty or whitespace-only query', () => {
+    expect(monitorMatchesQuery(monitor(), '')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), '   ')).toBe(true);
+  });
+
+  it('matches PID, status, user, elapsed time, program, and args case-insensitively', () => {
+    expect(monitorMatchesQuery(monitor(), '22652')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'r')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'ALICE')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), '0:02:41')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'P4')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'SUBMIT')).toBe(true);
+    expect(monitorMatchesQuery(monitor(), 'changelist')).toBe(false);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(monitorMatchesQuery(monitor(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates monitor processes with missing optional fields', () => {
+    const sparse = monitor({ time: null, args: null });
+    expect(monitorMatchesQuery(sparse, '22652')).toBe(true);
+    expect(monitorMatchesQuery(sparse, 'submit')).toBe(false);
   });
 });
 
@@ -262,6 +312,49 @@ describe('hotFileMatchesQuery', () => {
     const sparse = hotFile({ user: null, client: null });
     expect(hotFileMatchesQuery(sparse, 'terrain')).toBe(true);
     expect(hotFileMatchesQuery(sparse, 'alice')).toBe(false);
+  });
+});
+
+describe('groupMatchesQuery', () => {
+  const group = (overrides: Partial<P4Group> = {}): P4Group => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    group: 'gamedevs',
+    maxResults: 50_000,
+    maxScanRows: 1_000,
+    maxLockTime: 120,
+    maxOpenFiles: 100,
+    timeout: 300,
+    passwordTimeout: 0,
+    isSubGroup: false,
+    isOwner: true,
+    isUser: false,
+    maxMemory: 0,
+    user: 'gamedevs-owner',
+    ...overrides,
+  });
+
+  it('matches every group when the query is empty or blank', () => {
+    expect(groupMatchesQuery(group(), '')).toBe(true);
+    expect(groupMatchesQuery(group(), '   ')).toBe(true);
+  });
+
+  it('matches group name and user tag case-insensitively', () => {
+    const entry = group();
+    expect(groupMatchesQuery(entry, 'GAMEDEVS')).toBe(true);
+    expect(groupMatchesQuery(entry, 'gamedevs-owner')).toBe(true);
+    expect(groupMatchesQuery(entry, 'OWNER')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(groupMatchesQuery(group(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates groups with missing optional fields', () => {
+    const sparse = group({ user: null, maxMemory: null, isOwner: null });
+    expect(groupMatchesQuery(sparse, 'gamedevs')).toBe(true);
+    expect(groupMatchesQuery(sparse, 'gamedevs-owner')).toBe(false);
   });
 });
 

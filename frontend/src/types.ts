@@ -157,6 +157,27 @@ export interface Changelist {
   description: string;
 }
 
+/** One monitored Perforce server process reported by read-only `p4 -ztag monitor show -a -l`. */
+export interface MonitorProcess {
+  /** Identifier of the commit server reporting this process (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this process's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server reporting this process. */
+  serverId: string;
+  /** Process identifier reported by `p4 monitor show` (the PID). */
+  id: number;
+  /** Raw status character as reported by p4 (`R`, `I`, `B`, `T`, `P`, ...). */
+  status: string;
+  user: string;
+  /** Elapsed run time as `HH:MM:SS`; `null` when `p4` omits `time`. */
+  time: string | null;
+  /** Program of the monitored process (`prog`, e.g. `p4`). */
+  prog: string;
+  /** Command arguments reported by `-a` (e.g. `submit -c 48233`); `null` when not reported. */
+  args: string | null;
+}
+
 export interface P4User {
   /** Identifier of the commit server that reported this user (`ServerID`). */
   commitServer: string;
@@ -236,4 +257,37 @@ export interface HotFile {
   client: string | null;
   /** Number of accesses reported by the server; `null` when not reported. */
   count: number | null;
+}
+
+export interface P4Group {
+  /** Identifier of the commit server that reported this group (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this group's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server that reported this group. */
+  serverId: string;
+  /** Group name reported by `p4 -ztag groups`. */
+  group: string;
+  /** Maximum results reported for this group; `null` when not reported. */
+  maxResults: number | null;
+  /** Maximum scan rows reported for this group; `null` when not reported. */
+  maxScanRows: number | null;
+  /** Maximum lock time in seconds; `null` when not reported. */
+  maxLockTime: number | null;
+  /** Maximum open files reported for this group; `null` when not reported. */
+  maxOpenFiles: number | null;
+  /** Idle timeout in seconds; `null` when not reported. */
+  timeout: number | null;
+  /** Password timeout in hours; `null` when not reported. */
+  passwordTimeout: number | null;
+  /** Whether this group is a subgroup; `null` when not reported. */
+  isSubGroup: boolean | null;
+  /** Owner role flag reported by the server; `null` when not reported. */
+  isOwner: boolean | null;
+  /** User role flag reported by the server; `null` when not reported. */
+  isUser: boolean | null;
+  /** Maximum memory; only some server versions/configurations report it. */
+  maxMemory: number | null;
+  /** User associated with this group (e.g. LDAP-bound account); `null` when not reported. */
+  user: string | null;
 }

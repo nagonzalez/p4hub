@@ -250,6 +250,41 @@ pub struct Changelist {
     pub description: String,
 }
 
+/// One monitored Perforce server process, as reported by the read-only
+/// `p4 -ztag monitor show -a -l` command. The fields mirror the real Helix
+/// Core `p4 monitor show` ztag schema: `id` (PID), `status`, `user`, `time`
+/// (elapsed `HH:MM:SS` duration), `prog`, and `args` (reported by `-a`).
+/// Fields like `client`/`host` require `-e` and are therefore not reported.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorProcess {
+    /// Identifier of the commit server reporting this process (`ServerID`).
+    ///
+    /// p4hub is multi-commit-server first: every Perforce entity carries the
+    /// originating commit server so list views can show and filter by it.
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this process's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server reporting this process.
+    pub server_id: String,
+    /// Process identifier reported by `p4 monitor show` (`id`, the PID).
+    pub id: u64,
+    /// Raw status character as reported by p4 (`status`): `R`, `I`, `B`,
+    /// `T`, `P`, ... Keep the raw value; UI layers map known codes to labels.
+    pub status: String,
+    /// User who started the monitored process (`user`).
+    pub user: String,
+    /// Elapsed run time reported by `p4 monitor show` (`time`), formatted as
+    /// `HH:MM:SS`; optional when the server omits it.
+    pub time: Option<String>,
+    /// Program of the monitored process (`prog`, e.g. `p4`).
+    pub prog: String,
+    /// Command arguments reported by `-a` (`args`, e.g. `submit -c 48233`);
+    /// optional when the process has no arguments or the server omits them.
+    pub args: Option<String>,
+}
+
 /// A Perforce user as reported by `p4 -ztag users`, tagged with the commit
 /// server that reported it.
 ///
@@ -379,6 +414,52 @@ pub struct ClientWorkspace {
     pub update: Option<i64>,
     /// Epoch seconds of the workspace's last access (`Access`).
     pub access: Option<i64>,
+}
+
+/// A Perforce group as reported by `p4 -ztag groups`, tagged with the commit
+/// server that reported it.
+///
+/// Mirrors the complete field set real `p4 -ztag groups` output reports:
+/// `group`, `maxResults`, `maxScanRows`, `maxLockTime`, `maxOpenFiles`,
+/// `timeout`, `passwordTimeout`, `isSubGroup`, `isOwner`, and `isUser`. The
+/// `Option` fields (`maxMemory`, `user`, ...) are those only some server
+/// versions/configurations (e.g. LDAP-backed groups) report.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct P4Group {
+    /// Commit server that reported this group (`ServerID` / commit root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this group's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this group.
+    pub server_id: String,
+    /// Group name reported by `p4 -ztag groups` (`group`).
+    pub group: String,
+    /// Maximum results reported for this group (`maxResults`); optional.
+    pub max_results: Option<i64>,
+    /// Maximum scan rows reported for this group (`maxScanRows`); optional.
+    pub max_scan_rows: Option<i64>,
+    /// Maximum lock time in seconds (`maxLockTime`); optional.
+    pub max_lock_time: Option<i64>,
+    /// Maximum open files reported for this group (`maxOpenFiles`); optional.
+    pub max_open_files: Option<i64>,
+    /// Idle timeout in seconds (`timeout`); optional.
+    pub timeout: Option<i64>,
+    /// Password timeout in hours (`passwordTimeout`); optional.
+    pub password_timeout: Option<i64>,
+    /// Whether this group is a subgroup (`isSubGroup`); optional.
+    pub is_sub_group: Option<bool>,
+    /// Owner role flag reported by the server (`isOwner`); optional.
+    pub is_owner: Option<bool>,
+    /// User role flag reported by the server (`isUser`); optional.
+    pub is_user: Option<bool>,
+    /// Maximum memory reported for this group (`maxMemory`); only reported by
+    /// some server versions/configurations.
+    pub max_memory: Option<i64>,
+    /// User associated with this group (`user`, e.g. an LDAP-bound account);
+    /// only reported by some server versions/configurations.
+    pub user: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -665,6 +746,13 @@ pub trait P4Client: Send + Sync {
         depot: Option<&str>,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<Changelist>, P4Error>;
+    /// Lists monitored server processes (`p4 -ztag monitor show -a -l`,
+    /// strictly read-only) across every configured commit server, merged
+    /// newest-first, optionally filtered by commit server.
+    async fn list_monitor(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<MonitorProcess>, P4Error>;
     /// Lists Perforce users across every configured commit server, each
     /// attributed to the commit server that reported it.
     ///
@@ -692,6 +780,13 @@ pub trait P4Client: Send + Sync {
         &self,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<HotFile>, P4Error>;
+    /// Lists Perforce groups across every configured commit server, each
+    /// attributed to the commit server that reported it.
+    ///
+    /// `commit_servers` optionally limits the fan-out to the given commit
+    /// server identifiers; `None` queries every configured server.
+    async fn list_groups(&self, commit_servers: Option<&[String]>)
+        -> Result<Vec<P4Group>, P4Error>;
     /// Persists a new `commitGroup` display label for a commit server via
     /// `p4 property -a -n p4hub.commitGroup -v <new_commit_group>`.
     async fn set_commit_group(
@@ -789,6 +884,21 @@ pub fn sort_changelists_newest_first(changes: &mut [Changelist]) {
             .unwrap_or(i64::MIN)
             .cmp(&left.time.unwrap_or(i64::MIN))
             .then_with(|| right.change.cmp(&left.change))
+    });
+}
+
+/// Sorts merged monitor processes newest-first by process identifier, with a
+/// deterministic commit-server tie-break.
+///
+/// PIDs are independent per commit server, so the merged cross-server list
+/// is re-sorted here: larger PIDs (newer processes) first, ties broken by
+/// commit server identifier so the merged order stays deterministic.
+pub fn sort_monitors_newest_first(monitors: &mut [MonitorProcess]) {
+    monitors.sort_by(|left, right| {
+        right
+            .id
+            .cmp(&left.id)
+            .then_with(|| left.commit_server.cmp(&right.commit_server))
     });
 }
 
@@ -1385,6 +1495,48 @@ mod tests {
                 (150, "commit-a"),
                 // Changelists without a reported time sort last.
                 (300, "commit-b"),
+            ]
+        );
+    }
+
+    #[test]
+    fn sorts_merged_monitors_newest_first_with_stable_ties() {
+        let process = |server: &str, id: u64| MonitorProcess {
+            commit_server: server.to_string(),
+            commit_group: server.to_string(),
+            server_id: server.to_string(),
+            id,
+            status: "R".into(),
+            user: "alice".into(),
+            time: Some("0:00:05".into()),
+            prog: "p4".into(),
+            args: Some("submit".into()),
+        };
+
+        // Two servers report overlapping PIDs; merge order is arbitrary.
+        let mut monitors = vec![
+            process("commit-b", 100),
+            process("commit-a", 200),
+            process("commit-b", 300),
+            process("commit-a", 150),
+            process("commit-b", 150),
+        ];
+        sort_monitors_newest_first(&mut monitors);
+
+        let order: Vec<(u64, &str)> = monitors
+            .iter()
+            .map(|monitor| (monitor.id, monitor.commit_server.as_str()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                // Largest PID (newest process) first.
+                (300, "commit-b"),
+                (200, "commit-a"),
+                // Same PID on different servers: commit server breaks the tie.
+                (150, "commit-a"),
+                (150, "commit-b"),
+                (100, "commit-b"),
             ]
         );
     }

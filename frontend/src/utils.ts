@@ -1,4 +1,13 @@
-import type { Changelist, ClientWorkspace, HotFile, P4User, ServerRole, Stream } from './types';
+import type {
+  Changelist,
+  ClientWorkspace,
+  HotFile,
+  MonitorProcess,
+  P4Group,
+  P4User,
+  ServerRole,
+  Stream,
+} from './types';
 
 export function formatUptime(seconds: number): string {
   if (seconds <= 0) return '0m';
@@ -50,6 +59,21 @@ export function changeMatchesQuery(change: Changelist, query: string): boolean {
   );
 }
 
+/** Case-insensitive monitor search across PID, status, user, elapsed time, program, and args. */
+export function monitorMatchesQuery(monitor: MonitorProcess, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    String(monitor.id).includes(needle) ||
+    monitor.status.toLowerCase().includes(needle) ||
+    monitor.user.toLowerCase().includes(needle) ||
+    (monitor.time?.toLowerCase().includes(needle) ?? false) ||
+    monitor.prog.toLowerCase().includes(needle) ||
+    (monitor.args?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
 /** Case-insensitive user search across name, email, full name, type, and auth method. */
 export function userMatchesQuery(user: P4User, query: string): boolean {
   if (!query) return true;
@@ -88,6 +112,17 @@ export function hotFileMatchesQuery(hotFile: HotFile, query: string): boolean {
     (hotFile.file?.toLowerCase().includes(needle) ?? false) ||
     (hotFile.user?.toLowerCase().includes(needle) ?? false) ||
     (hotFile.client?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/** Case-insensitive group search across the group name and the optional user tag. */
+export function groupMatchesQuery(group: P4Group, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    group.group.toLowerCase().includes(needle) ||
+    (group.user?.toLowerCase().includes(needle) ?? false)
   );
 }
 

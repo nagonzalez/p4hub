@@ -478,6 +478,69 @@ curl "http://localhost:8080/api/v1/hotfiles?commitServer=commit-eu-central"
 
 ---
 
+## `GET /api/v1/monitor`
+
+Lists monitored Perforce server processes (backed by the strictly read-only
+`p4 -ztag monitor show -a -l`) across every configured commit server. Process
+identifiers (PIDs) are independent per commit server, so the merged result is
+always sorted newest-first (by PID, with a deterministic commit-server
+tie-break).
+
+Commit servers that refuse `p4 monitor show` (for example because the
+configured `p4` user lacks `super` or `admin` privileges) are logged and
+skipped individually, so one restricted server never hides the results of the
+others. The endpoint only fails with `502` when **every** configured commit
+server failed — a healthy server reporting zero processes returns `200 []`.
+
+**Query parameters**
+
+| Parameter      | Type   | Required | Description                                                              |
+|----------------|--------|----------|--------------------------------------------------------------------------|
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
+| `commitGroup`  | string | no       | Commit group filter matching an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+
+**Example request**
+
+```bash
+curl http://localhost:8080/api/v1/monitor
+curl "http://localhost:8080/api/v1/monitor?commitServer=commit-eu-central"
+```
+
+**Example response** — `200 OK`
+
+```json
+[
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "id": 22652,
+    "status": "R",
+    "user": "alice",
+    "time": "0:02:41",
+    "prog": "p4",
+    "args": "submit -c 48233 //game/main/..."
+  }
+]
+```
+
+`MonitorProcess` fields (mirroring the real `p4 -ztag monitor show -a -l`
+field set; `client`/`host` require `-e`, which this endpoint never passes):
+
+| Field         | Type            | Description                                                        |
+|---------------|-----------------|--------------------------------------------------------------------|
+| `commitServer`| string          | Identifier of the commit server reporting the process.              |
+| `commitGroup` | string          | Commit group (commit root `ServerID`) the commit server belongs to. |
+| `serverId`    | string          | `ServerID` of the reporting commit server.                          |
+| `id`          | integer         | Process identifier (PID) reported by `p4 monitor show`.              |
+| `status`      | string          | Raw status character as reported by p4 (`R`, `I`, `B`, `T`, `P`, ...). |
+| `user`        | string          | User who started the monitored process.                             |
+| `time`        | string \| null  | Elapsed run time (`HH:MM:SS`); `null` only when `p4` omits it.      |
+| `prog`        | string          | Program of the monitored process (`prog`, e.g. `p4`).                |
+| `args`        | string \| null  | Command arguments reported by `-a`; `null` when the process has no arguments. |
+
+---
+
 ## Endpoint summary
 
 | Method | Path                 | Description                                  |
@@ -488,3 +551,4 @@ curl "http://localhost:8080/api/v1/hotfiles?commitServer=commit-eu-central"
 | GET    | `/api/v1/streams`    | Streams, with `?depot=` and `?commitServer=` filters. |
 | GET    | `/api/v1/changes`    | Recent changelists, with `?limit=`, `?depot=`, and `?commitServer=` filters. |
 | GET    | `/api/v1/hotfiles`   | Most-accessed files, with `?commitServer=` and `?refresh=` filters. |
+| GET    | `/api/v1/monitor`    | Monitored server processes (read-only `p4 monitor show`), with `?commitServer=` filter. |
