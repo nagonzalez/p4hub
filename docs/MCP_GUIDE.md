@@ -179,6 +179,31 @@ explicit permission denial.
 A missing, zero, negative, or non-integer `change` argument is rejected with
 JSON-RPC error `-32602` (invalid params).
 
+### `p4_list_upgrades`
+
+List Perforce server upgrade steps (strictly read-only
+`p4 -ztag upgrades`) across every configured commit server with commit server
+attribution, upgrade step name, state, and the optional `began`/`finished`
+unix epoch timestamps servers only report for steps that started or
+completed. The command never triggers or mutates an upgrade; it only reports
+upgrade step status. Each server's steps keep the server's reported upgrade
+order across commit servers. `p4 upgrades` requires `super` access: commit
+servers that refuse it are skipped individually so the other servers'
+results survive; the tool only fails when every configured commit server
+failed (a healthy server reporting zero steps returns an empty list).
+
+- **Input schema:**
+
+  | Argument | Type | Required | Description |
+  | --- | --- | --- | --- |
+  | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit upgrade steps to those commit servers. |
+  | `commitGroup` | string | no | Optional commit group identifier(s) (comma-separated for several) matching an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+
+- **Output:** JSON array of upgrade steps, each with `commitServer`, `commitGroup` (commit root `ServerID`), `serverId` (the reporting commit server's `ServerID`), `upgrade` (step name, e.g. `SplitInteg`; not unique — deprecated placeholder steps repeat), `state` (raw state as reported by p4: `needed`, `pending`, `running`, `completed`, `isolated`, or `failed`), `began` (unix epoch seconds when the step began; `null` when the step has not started or ever ran), and `finished` (unix epoch seconds when the step finished; `null` until the step completes).
+
+Non-string `commitServer` or `commitGroup` arguments are rejected with JSON-RPC
+error `-32602` (invalid params).
+
 ### `p4_get_license`
 
 Read Perforce license details across every configured commit server as one
@@ -414,6 +439,35 @@ curl -s http://localhost:3001/mcp \
     "params": {
       "name": "p4_list_monitor",
       "arguments": { "commitServer": "commit-us-west" }
+    }
+  }'
+```
+
+### Call `p4_list_upgrades`
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 13,
+    "method": "tools/call",
+    "params": { "name": "p4_list_upgrades", "arguments": {} }
+  }'
+```
+
+### Call `p4_list_upgrades` (filtered by commit server)
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 14,
+    "method": "tools/call",
+    "params": {
+      "name": "p4_list_upgrades",
+      "arguments": { "commitServer": "commit-eu-central" }
     }
   }'
 ```
