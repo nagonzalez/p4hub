@@ -250,6 +250,49 @@ pub struct Changelist {
     pub description: String,
 }
 
+/// A job fix as reported by `p4 -ztag fixes`, tagged with the commit server
+/// that reported it.
+///
+/// Mirrors the complete field set real `p4 -ztag fixes` output reports for
+/// every changelist that fixes a job: `fix` (the job ID), `change` (the
+/// changelist number), and the submit metadata `time`, `user`, `client`,
+/// `status`, and (multiline-safe) `desc`. `Option` fields are those real
+/// servers may omit.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Fix {
+    /// Identifier of the commit server reporting this fix (`ServerID`).
+    ///
+    /// p4hub is multi-commit-server first: every Perforce entity carries the
+    /// originating commit server so list views can show and filter by it.
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this fix's commit server belongs
+    /// to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server reporting this fix.
+    pub server_id: String,
+    /// Job ID as reported by the `fix` tag: plain job numbers (`12345`) or
+    /// tracker-style IDs (`JIRA-4711`). Never unique on its own — the same
+    /// job can be fixed on more than one commit server — so consumers must
+    /// not key rows by job ID alone.
+    pub fix: String,
+    /// Changelist number (`change`) that fixes the job.
+    pub change: u64,
+    /// Unix epoch seconds when the fixing changelist was submitted (`time`);
+    /// optional because servers may omit it for non-submitted changelists.
+    pub time: Option<i64>,
+    /// User who submitted the fixing changelist (`user`).
+    pub user: String,
+    /// Client workspace the fixing changelist was submitted from (`client`).
+    pub client: String,
+    /// Changelist status as reported by p4 (`status`), e.g. `submitted` or
+    /// `pending`. Keep the raw value; UI layers map known states to
+    /// labels/badges.
+    pub status: String,
+    /// (Multiline-safe) description of the fixing changelist (`desc`).
+    pub description: String,
+}
+
 /// A read-only per-path summary reported by `p4 -ztag sizes -s`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -979,6 +1022,13 @@ pub trait P4Client: Send + Sync {
         depot: Option<&str>,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<Changelist>, P4Error>;
+    /// Lists job fixes (`p4 -ztag fixes`, strictly read-only) across every
+    /// configured commit server, each fix attributed to the commit server
+    /// that reported it and linking the job to the changelist that fixes it.
+    ///
+    /// `commit_servers` optionally limits the fan-out to the given commit
+    /// server identifiers; `None` queries every configured server.
+    async fn list_fixes(&self, commit_servers: Option<&[String]>) -> Result<Vec<Fix>, P4Error>;
     /// Queries read-only `p4 -ztag sizes -s <path>` across every configured
     /// commit server, defaulting to `//...` when `path` is `None`.
     async fn list_sizes(

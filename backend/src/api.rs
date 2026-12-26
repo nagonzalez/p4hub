@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
-    normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, License, MonitorProcess,
-    P4Client, P4Error, P4Group, P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream,
-    TopologySnapshot, Trigger, UpgradeStep,
+    normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, Fix, License,
+    MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectTable,
+    SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -343,6 +343,39 @@ pub async fn clients(
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })?;
     Ok((cache_headers(outcome, backend), Json(clients)))
+}
+
+/// Lists job fixes (`p4 fixes`: the changelists that fix each job) across
+/// every configured commit server.
+///
+/// Backed by the strictly read-only `p4 -ztag fixes` command: it never
+/// mutates a job or changelist, it only reports which changelists fix which
+/// jobs. Each fix carries its originating `commitServer` / `commitGroup` /
+/// `serverId` identity, the fixed job ID, and the fixing changelist number.
+///
+/// Supports the shared `?commitServer=` / `?commitGroup=` filters and
+/// `?refresh=true` cache bypass like every other cached GET endpoint. A
+/// commit server that denies `p4 fixes` (insufficient permissions, e.g. a
+/// non-super/admin connection) is skipped by the provider instead of failing
+/// the whole request.
+pub async fn fixes(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<Fix>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (fixes, outcome, backend) = state
+        .p4
+        .list_fixes_cached(commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(fixes)))
 }
 
 /// Lists Perforce groups across every configured commit server.

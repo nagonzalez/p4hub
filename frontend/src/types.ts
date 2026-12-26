@@ -157,6 +157,33 @@ export interface Changelist {
   description: string;
 }
 
+/**
+ * A job fix via `GET /api/v1/fixes` (`p4 fixes`: the changelists that fix
+ * each job), attributed to the commit server that reported it.
+ */
+export interface Fix {
+  /** Identifier of the commit server reporting this fix (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this fix's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server reporting this fix. */
+  serverId: string;
+  /** Job ID as reported by `p4 fixes` (plain job number like `1042` or tracker-style ID like `JIRA-4711`); never unique on its own. */
+  fix: string;
+  /** Changelist number that fixes the job. */
+  change: number;
+  /** Submit time (unix epoch seconds) of the fixing changelist (`null` when `p4` omits it). */
+  time: number | null;
+  /** User who submitted the fixing changelist. */
+  user: string;
+  /** Client workspace the fixing changelist was submitted from. */
+  client: string;
+  /** Raw changelist status as reported by p4 (`submitted`, `pending`, ...). */
+  status: string;
+  /** Multiline-safe description of the fixing changelist. */
+  description: string;
+}
+
 export interface PathSize {
   /** Identifier of the commit server this size summary was queried from (`ServerID`). */
   commitServer: string;
