@@ -162,11 +162,37 @@ every selected commit server denies it, the tool returns a JSON-RPC error.
   | Argument | Type | Required | Description |
   | --- | --- | --- | --- |
   | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit hot files to those commit servers. |
+  | `commitGroup` | string | no | Optional commit group identifier(s) to limit entries to those commit groups; may be combined with `commitServer`. |
 
-- **Output:** JSON array of hot files, each with `commitServer`, `file`, `user` (`null` when the server aggregates across users or omits the field), `client` (`null` when not reported), and `count` (`null` when not reported).
+- **Output:** JSON array of hot files, each with `commitServer`, `commitGroup` (commit root `ServerID`), `serverId` (the reporting commit server's `ServerID`), `file`, `user` (`null` when the server aggregates across users or omits the field), `client` (`null` when not reported), and `count` (`null` when not reported).
 
-Non-string `commitServer` arguments are rejected with JSON-RPC error `-32602`
-(invalid params).
+Non-string `commitServer` or `commitGroup` arguments are rejected with JSON-RPC
+error `-32602` (invalid params).
+
+### `p4_get_license`
+
+Read Perforce license details across every configured commit server as one
+merged entry per server, combining the license spec (`p4 -ztag license -o`:
+license name, expirations, customer, application, IP address, platform, and
+capabilities) with server usage/limit detail (`p4 -ztag license -u`:
+`isLicensed`, user/client/file/repository counts and limits, and license time
+remaining). Strictly read-only. Each entry is attributed to its commit server
+via `commitServer`, `commitGroup`, and `serverId`. An **unlicensed** server
+still reports its `license -u` usage; only a server where both probes fail
+(e.g. the user lacks `super`/`admin` permission for `p4 license`) is skipped
+instead of failing the whole fan-out.
+
+- **Input schema:**
+
+  | Argument | Type | Required | Description |
+  | --- | --- | --- | --- |
+  | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit license entries to those commit servers. |
+  | `commitGroup` | string | no | Optional commit group identifier(s) to limit entries to those commit groups; may be combined with `commitServer`. |
+
+- **Output:** JSON array of license entries — one merged entry per commit server. Each entry carries the composite identity `commitServer`, `commitGroup`, and `serverId`, plus spec fields from `p4 -ztag license -o` (`license`, `licenseExpires`, `supportExpires`, `customer`, `application`, `ipAddress`, `platform`, `users`, `clients`, `files`, `capabilities`) and usage fields from `p4 -ztag license -u` (`isLicensed`, `userCount` / `userLimit`, `clientCount` / `clientLimit`, `fileCount` / `fileLimit`, `repoCount` / `repoLimit`, `licenseTimeRemaining`). Fields are `null` (or an empty `capabilities` array) when p4 does not report them — for example, an unlicensed server has `license: null` but still populates its usage fields.
+
+Non-string `commitServer` or `commitGroup` arguments are rejected with JSON-RPC
+error `-32602` (invalid params).
 
 ## Example `curl` requests
 
@@ -308,7 +334,7 @@ curl -s http://localhost:3001/mcp \
   }'
 ```
 
-### Call `p4_list_monitor` (filtered by commit server)
+### Call `p4_get_license` (filtered by commit server)
 
 ```bash
 curl -s http://localhost:3001/mcp \
@@ -318,11 +344,41 @@ curl -s http://localhost:3001/mcp \
     "id": 10,
     "method": "tools/call",
     "params": {
+      "name": "p4_get_license",
+      "arguments": { "commitServer": "commit-eu-central" }
+    }
+  }'
+```
+
+### Call `p4_get_license`
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 11,
+    "method": "tools/call",
+    "params": { "name": "p4_get_license", "arguments": {} }
+  }'
+```
+
+### Call `p4_list_monitor` (filtered by commit server)
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 12,
+    "method": "tools/call",
+    "params": {
       "name": "p4_list_monitor",
       "arguments": { "commitServer": "commit-us-west" }
     }
   }'
 ```
+
 
 ## Client setup notes
 

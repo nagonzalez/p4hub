@@ -431,6 +431,7 @@ attribution. The query is strictly read-only.
 | Parameter      | Type   | Required | Description                                                              |
 |----------------|--------|----------|--------------------------------------------------------------------------|
 | `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
+| `commitGroup`  | string | no       | Commit group filter. Matches an entry's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
 | `refresh`      | bool   | no       | Bypass the cache and query the commit servers directly. Default `false`. |
 
 `p4 hotfiles` is restricted to super/admin users on many installations;
@@ -451,6 +452,8 @@ curl "http://localhost:8080/api/v1/hotfiles?commitServer=commit-eu-central"
 [
   {
     "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
     "file": "//game/main/Source/Engine/TerrainRenderer.cpp",
     "user": "alice",
     "client": "alice_game_ws",
@@ -458,6 +461,8 @@ curl "http://localhost:8080/api/v1/hotfiles?commitServer=commit-eu-central"
   },
   {
     "commitServer": "commit-eu-central",
+    "commitGroup": "commit-eu-central",
+    "serverId": "commit-eu-central",
     "file": "//tools/main/Build/Scripts/package_build.py",
     "user": "build-service",
     "client": null,
@@ -471,10 +476,132 @@ curl "http://localhost:8080/api/v1/hotfiles?commitServer=commit-eu-central"
 | Field          | Type            | Description                                                        |
 |----------------|-----------------|--------------------------------------------------------------------|
 | `commitServer` | string          | Identifier of the commit server that reported the record.           |
+| `commitGroup`  | string          | Commit group (commit root `ServerID`) the record's commit server belongs to. |
+| `serverId`     | string          | `ServerID` of the commit server that reported the record.           |
 | `file`         | string          | Depot file path of the hot file.                                    |
 | `user`         | string \| null  | User the access activity is attributed to; `null` when the server aggregates across users or omits the field. |
 | `client`       | string \| null  | Client workspace the access activity came from; `null` when not reported. |
 | `count`        | integer \| null | Number of accesses reported by the server; `null` when not reported. |
+
+---
+
+## `GET /api/v1/license`
+
+Lists Perforce license details across every configured commit server as one
+merged entry per server: the license spec from `p4 -ztag license -o` (license
+name, expirations, customer, application, IP address, platform, licensed
+counts, capabilities) merged with the server usage/limit detail from
+`p4 -ztag license -u` (`isLicensed`, user/client/file/repository counts and
+limits, license time remaining). Both commands are strictly read-only. An
+unlicensed server fails `license -o` but still reports its `license -u`
+usage; only a server where both probes fail (e.g. the connected user lacks
+`super`/`admin` permission for `p4 license`) is skipped instead of breaking
+the whole fan-out.
+
+**Query parameters**
+
+| Parameter      | Type   | Required | Description                                                              |
+|----------------|--------|----------|--------------------------------------------------------------------------|
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
+| `commitGroup`  | string | no       | Commit group filter. Matches an entry's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+
+**Example request**
+
+```bash
+curl "http://localhost:8080/api/v1/license"
+curl "http://localhost:8080/api/v1/license?commitServer=commit-eu-central"
+```
+
+**Example response** — `200 OK`
+
+```json
+[
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "license": "osdc",
+    "licenseExpires": "2027-06-30",
+    "supportExpires": "2027-06-30",
+    "customer": "Acme Game Studios",
+    "application": "p4d",
+    "ipAddress": "any",
+    "platform": "linux-x64 2023/2",
+    "users": "100",
+    "clients": "200",
+    "files": "500000",
+    "capabilities": ["Perforce", "PerforceApplication"],
+    "isLicensed": true,
+    "userCount": 4,
+    "userLimit": 100,
+    "clientCount": 12,
+    "clientLimit": 200,
+    "fileCount": 35000,
+    "fileLimit": 500000,
+    "repoCount": 2,
+    "repoLimit": 10,
+    "licenseTimeRemaining": "2027-06-30"
+  },
+  {
+    "commitServer": "commit-eu-central",
+    "commitGroup": "commit-eu-central",
+    "serverId": "commit-eu-central",
+    "license": null,
+    "licenseExpires": null,
+    "supportExpires": null,
+    "customer": null,
+    "application": null,
+    "ipAddress": null,
+    "platform": null,
+    "users": null,
+    "clients": null,
+    "files": null,
+    "capabilities": [],
+    "isLicensed": false,
+    "userCount": 3,
+    "userLimit": 5,
+    "clientCount": 4,
+    "clientLimit": 20,
+    "fileCount": 1200,
+    "fileLimit": 50000,
+    "repoCount": 1,
+    "repoLimit": 1,
+    "licenseTimeRemaining": null
+  }
+]
+```
+
+`License` fields — one merged entry per commit server. Spec fields come from
+`p4 -ztag license -o` and usage fields from `p4 -ztag license -u`; each is
+`null` (or an empty `capabilities` array) when p4 does not report it, which is
+the normal shape for an **unlicensed** server whose `license -o` probe failed.
+
+| Field                  | Type              | Description                                                        |
+|------------------------|-------------------|----------------------------------------------------------------------|
+| `commitServer`         | string            | Identifier of the commit server reporting the license entry.        |
+| `commitGroup`          | string            | Commit group (commit root `ServerID`) the entry's commit server belongs to. |
+| `serverId`             | string            | `ServerID` of the commit server reporting the entry.                |
+| `license`              | string \| null   | License name reported by p4 (`License`), e.g. `osdc`; `null` when unlicensed. |
+| `licenseExpires`       | string \| null   | Raw license expiration (`License-Expires` / `licenseExpires`); `null` for permanent licenses or when omitted. |
+| `supportExpires`       | string \| null   | Raw support expiration (`Support-Expires` / `supportExpires`); `null` when omitted. |
+| `customer`             | string \| null   | Customer name reported by p4 (`Customer`); `null` when unlicensed.  |
+| `application`          | string \| null   | Application name reported by p4 (`Application`); `null` when unlicensed. |
+| `ipAddress`            | string \| null   | Licensed IP address reported by p4 (`IPaddress`), e.g. `any`; `null` when unlicensed. |
+| `platform`             | string \| null   | Licensed platform reported by p4 (`Platform`), e.g. `linux-x64`; `null` when unlicensed. |
+| `users`                | string \| null   | Raw licensed user count reported by p4 (`Users`); `null` when unlicensed. |
+| `clients`              | string \| null   | Raw licensed client count reported by p4 (`Clients`); `null` when unlicensed. |
+| `files`                | string \| null   | Raw licensed file count reported by p4 (`Files`); `null` when unlicensed. |
+| `capabilities`         | string[]          | Licensed capabilities reported by p4 (`Capabilities*`); empty when unlicensed. |
+| `isLicensed`           | boolean \| null  | Whether the server is licensed (`p4 -ztag license -u` `isLicensed`); `null` when not reported. |
+| `userCount`            | integer \| null  | Current user count reported by p4 (`userCount`); `null` when not reported. |
+| `userLimit`            | integer \| null  | User limit reported by p4 (`userLimit`); `null` when not reported.  |
+| `clientCount`          | integer \| null  | Current client workspace count reported by p4 (`clientCount`); `null` when not reported. |
+| `clientLimit`          | integer \| null  | Client workspace limit reported by p4 (`clientLimit`); `null` when not reported. |
+| `fileCount`            | integer \| null  | Current filed file count reported by p4 (`fileCount`); `null` when not reported. |
+| `fileLimit`            | integer \| null  | File limit reported by p4 (`fileLimit`); `null` when not reported.  |
+| `repoCount`            | integer \| null  | Current repository count reported by p4 (`repoCount`); `null` when not reported. |
+| `repoLimit`            | integer \| null  | Repository limit reported by p4 (`repoLimit`); `null` when not reported. |
+| `licenseTimeRemaining` | string \| null   | Raw license time remaining (`licenseTimeRemaining`); `null` when omitted. |
 
 ---
 
@@ -550,5 +677,6 @@ field set; `client`/`host` require `-e`, which this endpoint never passes):
 | GET    | `/api/v1/depots`     | Depots across all commit servers, with `?commitServer=` filter. |
 | GET    | `/api/v1/streams`    | Streams, with `?depot=` and `?commitServer=` filters. |
 | GET    | `/api/v1/changes`    | Recent changelists, with `?limit=`, `?depot=`, and `?commitServer=` filters. |
-| GET    | `/api/v1/hotfiles`   | Most-accessed files, with `?commitServer=` and `?refresh=` filters. |
+| GET    | `/api/v1/hotfiles`   | Most-accessed files, with `?commitServer=`, `?commitGroup=`, and `?refresh=` filters. |
+| GET    | `/api/v1/license`    | Read-only merged license spec and usage per commit server, with `?commitServer=` filter. |
 | GET    | `/api/v1/monitor`    | Monitored server processes (read-only `p4 monitor show`), with `?commitServer=` filter. |
