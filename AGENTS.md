@@ -91,6 +91,16 @@ p4hub is designed for **multiple commit servers** from day one. Every human cont
 
 ---
 
+## UI Information Architecture (Mandatory)
+
+**API & MCP = 100% `p4` CLI coverage; UI = curated operator workflows.** The REST API and MCP surface must keep pace with full `p4` CLI coverage, while the web UI deliberately surfaces only the workflows operators actually need — the two surfaces grow independently.
+
+- **Never add new top-level header tabs.** The app shell is a collapsible 5-workspace left sidebar plus a global top bar (see `frontend/src/App.tsx`); flat tab bars do not scale as API & MCP coverage grows.
+- **Register every new UI view.** Any new UI view must register into one of the five domain workspaces (Topology, Code & Storage, Identity & Access, Config & Automation, Operations) in the single-source-of-truth registry [frontend/src/navigation.ts](frontend/src/navigation.ts) — with `id`, `label`, `workspace`, `description`, Command Palette `keywords` (including `p4` command terms), and `icon` — or remain API/MCP-only when explicitly requested.
+- **Respect the global scope.** New views must consume the global commit-server scope (`useCommitServerScope`) and their `?view=` / `?commitServer=` URL state so navigation, refresh, and shared links preserve context.
+
+---
+
 ## Verification Gate
 
 Before opening or updating a PR, every change must pass the repository's verification checks (and GitHub Actions CI on `ubuntu-latest`):
@@ -107,4 +117,5 @@ Before opening or updating a PR, every change must pass the repository's verific
 - [.github/workflows/ci.yml](.github/workflows/ci.yml) — GitHub Actions CI verification gate
 - [factory/Dockerfile](factory/Dockerfile) & [factory/models.json](factory/models.json) — Containerized `pi` worker image
 - [scripts/factory.py](scripts/factory.py) — Lightweight issue-to-PR orchestrator
+- [frontend/src/navigation.ts](frontend/src/navigation.ts) — Single-source-of-truth UI navigation registry (5 workspaces, 12 views, Command Palette keywords)
 - [docs/LESSONS_LEARNED.md](docs/LESSONS_LEARNED.md) — Budgeted (<= 80 lines) closed-loop lessons memory injected into every worker prompt

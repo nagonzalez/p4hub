@@ -1,6 +1,7 @@
 import { Boxes, FolderGit2, Globe, RefreshCw, Search } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import CommitServerFilter, { CommitServerBadge } from './CommitServerFilter';
+import { useCommitServerScope } from './CommitServerScope';
 import type { Depot, Stream } from './types';
 import {
   commitServerMatches,
@@ -171,8 +172,9 @@ export default function DepotsStreamsView() {
   const [loading, setLoading] = useState(true);
   const [depotFilter, setDepotFilter] = useState('all');
   const [search, setSearch] = useState('');
-  // Selected commit server IDs (empty = All); options are discovered from data.
-  const [selectedServers, setSelectedServers] = useState<string[]>([]);
+  // Selection is owned by the global app-shell scope (top-bar selector +
+  // `?commitServer=` URL sync); the per-page pills stay in sync with it.
+  const { selected: selectedServers, setSelected: setSelectedServers } = useCommitServerScope();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -204,14 +206,6 @@ export default function DepotsStreamsView() {
     () => uniqueCommitServers([...depots, ...streams]),
     [depots, streams],
   );
-  // Prune stale selections (a server that dropped out after a refresh) from
-  // state so a stale choice cannot silently reactivate when it reappears.
-  useEffect(() => {
-    setSelectedServers((current) => {
-      const pruned = current.filter((server) => commitServerOptions.includes(server));
-      return pruned.length === current.length ? current : pruned;
-    });
-  }, [commitServerOptions]);
 
   const query = search.trim().toLowerCase();
 

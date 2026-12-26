@@ -1,6 +1,7 @@
 import { KeyRound, RefreshCw, Search } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import CommitServerFilter, { CommitServerBadge } from './CommitServerFilter';
+import { useCommitServerScope } from './CommitServerScope';
 import type { License } from './types';
 import { commitServerMatches, licenseMatchesQuery, uniqueCommitServers } from './utils';
 
@@ -106,7 +107,9 @@ export default function LicenseView() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   // Selected commit server IDs (empty = All); options are discovered from data.
-  const [selectedServers, setSelectedServers] = useState<string[]>([]);
+  // Selection is owned by the global app-shell scope (top-bar selector +
+  // `?commitServer=` URL sync); the per-page pills stay in sync with it.
+  const { selected: selectedServers, setSelected: setSelectedServers } = useCommitServerScope();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -133,14 +136,6 @@ export default function LicenseView() {
   // use the unified primary identifier (commit group = commit root `ServerID`),
   // falling back to the server ID / commit server when no group is reported.
   const commitServerOptions = useMemo(() => uniqueCommitServers(licenses), [licenses]);
-  // Prune stale selections (a server that dropped out after a refresh) from
-  // state so a stale choice cannot silently reactivate when it reappears.
-  useEffect(() => {
-    setSelectedServers((current) => {
-      const pruned = current.filter((server) => commitServerOptions.includes(server));
-      return pruned.length === current.length ? current : pruned;
-    });
-  }, [commitServerOptions]);
 
   const query = search.trim().toLowerCase();
   const filtered = useMemo(
