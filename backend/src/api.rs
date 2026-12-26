@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Query, State},
-    http::{header::HeaderName, StatusCode},
+    http::{header::HeaderName, HeaderMap, HeaderValue, StatusCode},
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,11 @@ pub struct AppState {
 const X_CACHE: HeaderName = HeaderName::from_static("x-cache");
 /// `X-Cache-Backend` response header advertising `valkey` or `moka`.
 const X_CACHE_BACKEND: HeaderName = HeaderName::from_static("x-cache-backend");
+/// `X-P4Hub-Skipped-Servers` response header listing the commit servers that
+/// denied read-only `p4 lockstat` (comma-separated `ServerID`s). Only set on
+/// `/api/v1/lockstat` when at least one server was skipped, so clients can
+/// tell partial results from a complete answer.
+const X_SKIPPED_SERVERS: HeaderName = HeaderName::from_static("x-p4hub-skipped-servers");
 
 /// Builds the cache status headers shared by every cached GET endpoint. The
 /// backend is the one that *actually served* the request (returned alongside
@@ -336,26 +341,28 @@ pub async fn groups(
     Ok((cache_headers(outcome, backend), Json(groups)))
 }
 
-/// Lists database lock statistics across every configured commit server.
+/// Lists database locks currently held across every configured commit server.
 ///
 /// Strictly read-only (`p4 -ztag lockstat`): never invokes interactive or
 /// mutating flags. Supports the shared `?commitServer=` / `?commitGroup=`
 /// filters and `?refresh=true` cache bypass like every other cached GET
 /// endpoint. A commit server that denies `p4 lockstat` with a permission
 /// error (insufficient permissions, e.g. a `super`/`admin`-only installation)
-/// is skipped by the provider while other commit servers succeed; genuine
-/// failures (unreachable server, auth error) propagate as 502 instead of
-/// being masked as an empty list.
+/// is skipped by the provider while other commit servers succeed, and its
+/// `ServerID` is listed in the `X-P4Hub-Skipped-Servers` response header so
+/// clients can tell partial results from a complete answer; genuine failures
+/// (unreachable server, auth error) propagate as 502 instead of being masked
+/// as an empty list.
 pub async fn lockstat(
     State(state): State<AppState>,
     Query(query): Query<CommitServerQuery>,
-) -> Result<([(HeaderName, &'static str); 2], Json<Vec<P4LockStat>>), (StatusCode, String)> {
+) -> Result<(HeaderMap, Json<Vec<P4LockStat>>), (StatusCode, String)> {
     let refresh = parse_refresh(query.refresh.as_ref());
     let commit_servers = normalize_commit_server_filters(
         query.commit_server.as_deref(),
         query.commit_group.as_deref(),
     );
-    let (stats, outcome, backend) = state
+    let (report, outcome, backend) = state
         .p4
         .list_lockstat_cached(commit_servers.as_deref(), refresh)
         .await
@@ -363,7 +370,28 @@ pub async fn lockstat(
             P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })?;
-    Ok((cache_headers(outcome, backend), Json(stats)))
+    let mut headers = HeaderMap::new();
+    for (name, value) in cache_headers(outcome, backend) {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    // Only advertise skipped commit servers when any were actually skipped,
+    // so clients can distinguish partial from complete lockstat results.
+    if !report.skipped_servers.is_empty() {
+        let skipped = report.skipped_servers.join(",");
+        match HeaderValue::from_str(&skipped) {
+            Ok(value) => {
+                headers.insert(X_SKIPPED_SERVERS, value);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "skipped commit server IDs are not header-safe; \
+                     X-P4Hub-Skipped-Servers omitted"
+                );
+            }
+        }
+    }
+    Ok((headers, Json(report.stats)))
 }
 
 #[derive(Debug, Deserialize)]

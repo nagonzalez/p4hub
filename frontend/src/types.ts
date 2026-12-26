@@ -265,24 +265,28 @@ export interface P4User {
   authMethod: string | null;
 }
 
-/** One database lock statistic row reported by read-only `p4 -ztag lockstat`. */
+/** The lock operation `p4 lockstat` reports a database table held for (lowercase JSON identifiers). */
+export type LockType = 'read' | 'write';
+
+/**
+ * One database lock entry as reported by read-only `p4 -ztag lockstat`.
+ *
+ * Real `p4 lockstat` does not emit ztag records even under `-ztag`; each
+ * currently locked table is reported as a plain-text line (`Read : db.rev`
+ * / `Write: db.change`). The same table can legitimately appear more than
+ * once with different lock types (read- and write-locked at the same time).
+ */
 export interface P4LockStat {
-  /** Identifier of the commit server that reported this statistic (`ServerID`). */
+  /** Identifier of the commit server that reported this entry (`ServerID`). */
   commitServer: string;
-  /** Commit group (commit root `ServerID`) this statistic's commit server belongs to. */
+  /** Commit group (commit root `ServerID`) this entry's commit server belongs to. */
   commitGroup: string;
-  /** `ServerID` of the commit server that reported this statistic. */
+  /** `ServerID` of the commit server that reported this entry. */
   serverId: string;
-  /** Database table the statistics apply to (e.g. `db.user`). */
+  /** Lock operation the table is currently held for. */
+  lockType: LockType;
+  /** Database table currently locked (e.g. `db.user`). */
   table: string;
-  /** Locks currently held on the table; `null` when not reported. */
-  lockCount: number | null;
-  /** Cumulative lock acquisitions on the table since server startup; `null` when not reported. */
-  lockCountTotal: number | null;
-  /** Lock requests on the table that had to wait; `null` when not reported. */
-  waitCount: number | null;
-  /** Cumulative lock-wait time on the table as reported by the server; `null` when not reported. */
-  waitTime: number | null;
 }
 
 export interface ClientWorkspace {

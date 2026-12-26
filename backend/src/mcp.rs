@@ -233,7 +233,7 @@ pub async fn handle_mcp(
                     },
                     {
                         "name": "p4_get_lockstat",
-                        "description": "Get database lock statistics across every configured commit server (strictly read-only p4 -ztag lockstat query), each attributed to the commit server that reported it, with the database table name and per-table lock count, cumulative lock count total, wait count, and wait time. May require super or admin privileges on the commit servers; a server that denies the command is skipped while the others succeed.",
+                        "description": "Get database locks currently held across every configured commit server (strictly read-only p4 -ztag lockstat query), each attributed to the commit server that reported it. Each entry names the database table currently locked (e.g. db.user) and the lock operation it is held for (read or write); the same table can appear more than once when it is locked for both operations at the same time. Commit servers that deny the command (p4 lockstat requires super/admin rights) are listed under skippedServers while the others succeed, so partial results are never mistaken for complete ones.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -554,8 +554,8 @@ pub async fn handle_mcp(
                             )),
                         };
                     match state.p4.list_lockstat(commit_servers.as_deref()).await {
-                        Ok(stats) => {
-                            let text = serde_json::to_string_pretty(&stats).unwrap_or_default();
+                        Ok(report) => {
+                            let text = serde_json::to_string_pretty(&report).unwrap_or_default();
                             Json(JsonRpcResponse::ok(
                                 id,
                                 json!({

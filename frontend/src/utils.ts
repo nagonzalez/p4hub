@@ -125,17 +125,14 @@ export function userMatchesQuery(user: P4User, query: string): boolean {
   );
 }
 
-/** Case-insensitive lockstat search across the database table name and the numeric statistics. */
+/** Case-insensitive lockstat search across the locked table name and the lock type. */
 export function lockStatMatchesQuery(stat: P4LockStat, query: string): boolean {
   if (!query) return true;
   const needle = query.trim().toLowerCase();
   if (!needle) return true;
   return (
     stat.table.toLowerCase().includes(needle) ||
-    (stat.lockCount?.toString().includes(needle) ?? false) ||
-    (stat.lockCountTotal?.toString().includes(needle) ?? false) ||
-    (stat.waitCount?.toString().includes(needle) ?? false) ||
-    (stat.waitTime?.toString().includes(needle) ?? false)
+    stat.lockType.toLowerCase().includes(needle)
   );
 }
 

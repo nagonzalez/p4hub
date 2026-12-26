@@ -55,33 +55,30 @@ function makeLockStat(
   return {
     commitGroup: overrides.commitServer,
     serverId: overrides.commitServer,
-    lockCount: 0,
-    lockCountTotal: null,
-    waitCount: null,
-    waitTime: null,
+    lockType: 'read',
     ...overrides,
   };
 }
 
+// Real `p4 lockstat` shape: one entry per locked table, naming the lock
+// operation the table is held for. The two `db.working` entries mirror a
+// real capture in which the same table is read- and write-locked at the
+// same time, so both entries must render.
 const FIXTURE_LOCKSTAT: P4LockStat[] = [
-  makeLockStat({
-    commitServer: 'p4-commit-01',
-    table: 'db.user',
-    lockCount: 3,
-    lockCountTotal: 812_345,
-    waitCount: 17,
-    waitTime: 42,
-  }),
-  makeLockStat({
-    commitServer: 'p4-commit-02',
-    table: 'db.submitted',
-    lockCount: 0,
-  }),
+  makeLockStat({ commitServer: 'p4-commit-01', table: 'db.user', lockType: 'read' }),
+  makeLockStat({ commitServer: 'p4-commit-01', table: 'db.working', lockType: 'write' }),
+  makeLockStat({ commitServer: 'p4-commit-01', table: 'db.working', lockType: 'read' }),
+  makeLockStat({ commitServer: 'p4-commit-02', table: 'db.change', lockType: 'read' }),
 ];
 
 /** Minimal `Response`-shaped stub for the mocked `fetch`. */
-function jsonResponse(data: unknown, ok = true, status = 200): Response {
-  return { ok, status, json: async () => data } as Response;
+function jsonResponse(
+  data: unknown,
+  ok = true,
+  status = 200,
+  headers: Record<string, string> = {},
+): Response {
+  return { ok, status, json: async () => data, headers: new Headers(headers) } as Response;
 }
 
 type FetchMock = ReturnType<typeof vi.fn>;
@@ -119,12 +116,12 @@ afterEach(() => {
 });
 
 describe('LockStatView', () => {
-  it('loads lock statistics from an unfiltered /api/v1/lockstat URL and renders rows', async () => {
+  it('loads database locks from an unfiltered /api/v1/lockstat URL and renders rows', async () => {
     const fetchMock = mockFetch();
     render(<LockStatView />);
 
     await waitFor(() => expect(screen.getByText('db.user')).toBeInTheDocument());
-    expect(screen.getByText('db.submitted')).toBeInTheDocument();
+    expect(screen.getByText('db.change')).toBeInTheDocument();
     expect(lockstatFetchUrls(fetchMock)).toContain('/api/v1/lockstat');
   });
 
@@ -176,36 +173,59 @@ describe('LockStatView', () => {
     mockFetch();
     render(<LockStatView />);
 
-    await waitFor(() => expect(screen.getByText('db.submitted')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('db.change')).toBeInTheDocument());
 
     await user.type(
-      screen.getByRole('searchbox', { name: /search perforce lock statistics/i }),
-      'submitted',
+      screen.getByRole('searchbox', { name: /search perforce database locks/i }),
+      'working',
     );
 
     const table = screen.getByRole('table');
-    expect(within(table).getByText('db.submitted')).toBeInTheDocument();
+    // Both `db.working` entries (read- and write-locked) survive the search.
+    expect(within(table).getAllByText('db.working')).toHaveLength(2);
     expect(within(table).queryByText('db.user')).not.toBeInTheDocument();
-    expect(screen.getByText('1 of 2')).toBeInTheDocument();
+    expect(screen.getByText('2 of 4')).toBeInTheDocument();
   });
 
-  it('renders em-dashes for statistics the server never accumulated', async () => {
+  it('renders a lock-type badge per entry, keeping same-table entries distinct', async () => {
     mockFetch();
     render(<LockStatView />);
 
-    await waitFor(() => expect(screen.getByText('db.submitted')).toBeInTheDocument());
-    // The quiet `db.submitted` row omits every optional statistic.
-    const row = screen.getByText('db.submitted').closest('tr');
-    expect(row).not.toBeNull();
-    expect(within(row as HTMLElement).getAllByText('—').length).toBeGreaterThanOrEqual(3);
+    await waitFor(() => expect(screen.getByText('db.user')).toBeInTheDocument());
+    // The same table can appear twice with different lock types (real
+    // `p4 lockstat` reports read- and write-locks simultaneously).
+    const workingRows = screen.getAllByText('db.working');
+    expect(workingRows).toHaveLength(2);
+    const writeRow = workingRows[0].closest('tr') as HTMLElement;
+    const readRow = workingRows[1].closest('tr') as HTMLElement;
+    expect(within(writeRow).getByText('write')).toBeInTheDocument();
+    expect(within(readRow).getByText('read')).toBeInTheDocument();
+    // A quiet read lock renders its own badge.
+    const userRow = screen.getByText('db.user').closest('tr') as HTMLElement;
+    expect(within(userRow).getByText('read')).toBeInTheDocument();
   });
 
-  it('shows the empty state when no lock statistics are returned', async () => {
+  it('shows the empty state when no tables are locked', async () => {
     mockFetch(jsonResponse([]));
     render(<LockStatView />);
 
-    expect(await screen.findByText('No database lock statistics reported.')).toBeInTheDocument();
+    expect(
+      await screen.findByText('No tables are currently locked on the selected commit servers.'),
+    ).toBeInTheDocument();
     expect(screen.getByText(/p4 lockstat/)).toBeInTheDocument();
+  });
+
+  it('surfaces commit servers that denied p4 lockstat via the response header', async () => {
+    mockFetch(
+      jsonResponse(FIXTURE_LOCKSTAT, true, 200, {
+        'x-p4hub-skipped-servers': 'p4-commit-03',
+      }),
+    );
+    render(<LockStatView />);
+
+    // Rows still render, but the partial result is announced.
+    expect(await screen.findByText(/Partial results/)).toHaveTextContent('p4-commit-03');
+    expect(screen.getByText('db.user')).toBeInTheDocument();
   });
 
   it('shows an error banner when the lockstat endpoint fails', async () => {
@@ -213,7 +233,7 @@ describe('LockStatView', () => {
     render(<LockStatView />);
 
     expect(
-      await screen.findByText(/Unable to load database lock statistics from/),
+      await screen.findByText(/Unable to load database locks from/),
     ).toHaveTextContent('HTTP 500');
     expect(screen.getByText('/api/v1/lockstat')).toBeInTheDocument();
     expect(screen.queryByRole('table')).not.toBeInTheDocument();

@@ -34,8 +34,8 @@ use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 use super::{
-    Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4LockStat, P4User, SetCommitGroupResult, Stream, TopologySnapshot,
+    Changelist, ClientWorkspace, Depot, License, LockStatReport, MonitorProcess, P4Client, P4Error,
+    P4Group, P4User, SetCommitGroupResult, Stream, TopologySnapshot,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -89,9 +89,9 @@ impl Default for CacheTtls {
             users: Duration::from_secs(300),
             clients: Duration::from_secs(300),
             groups: Duration::from_secs(300),
-            // Database lock statistics are transient, fast-moving data: keep
-            // them fresher than user accounts but avoid hammering `p4
-            // lockstat` on every dashboard refresh.
+            // Database locks are transient, fast-moving data: keep them
+            // fresher than user accounts but avoid hammering `p4 lockstat`
+            // on every dashboard refresh.
             lockstat: Duration::from_secs(30),
         }
     }
@@ -1222,7 +1222,7 @@ impl CachedP4Client {
         &self,
         commit_servers: Option<&[String]>,
         refresh: bool,
-    ) -> Result<(Vec<P4LockStat>, CacheOutcome, &'static str), P4Error> {
+    ) -> Result<(LockStatReport, CacheOutcome, &'static str), P4Error> {
         let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
         let params = Self::json_params(&servers);
         self.cached(
@@ -1335,7 +1335,7 @@ impl P4Client for CachedP4Client {
     async fn list_lockstat(
         &self,
         commit_servers: Option<&[String]>,
-    ) -> Result<Vec<P4LockStat>, P4Error> {
+    ) -> Result<LockStatReport, P4Error> {
         self.list_lockstat_cached(commit_servers, false)
             .await
             .map(|(value, ..)| value)
@@ -1475,10 +1475,13 @@ mod tests {
         async fn list_lockstat(
             &self,
             _commit_servers: Option<&[String]>,
-        ) -> Result<Vec<P4LockStat>, P4Error> {
+        ) -> Result<LockStatReport, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
-            Ok(vec![])
+            Ok(LockStatReport {
+                stats: vec![],
+                skipped_servers: vec![],
+            })
         }
 
         async fn set_commit_group(
