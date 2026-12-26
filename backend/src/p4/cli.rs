@@ -6,8 +6,8 @@ use super::{
     sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
     validate_commit_group_label, validate_depot_name, validate_sizes_path, Changelist,
     ClientWorkspace, Depot, HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult,
-    Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
+    P4Job, P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole,
+    SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -1469,6 +1469,52 @@ pub fn group_from_record(record: &HashMap<String, String>) -> Option<P4Group> {
     })
 }
 
+/// Maps one `p4 -ztag jobs` record onto a typed [`P4Job`], preserving every
+/// field reported by real `p4 -ztag jobs` output: `Job`, `ModifyTime`,
+/// `ModifyUser`, `ModifyHost`, `ModifyDescription`, `Status`, `Type`,
+/// `Priority`, `Opened`, `OpenedBy`, `OpenedHost`, `Platform`, and
+/// `FixedInCL`.
+///
+/// Some tags are only reported under some conditions: `FixedInCL` appears only
+/// for jobs fixed in a changelist, `Platform` is omitted by some server
+/// versions/configurations, and legacy jobs may lack `Opened*` timestamps, so
+/// those stay optional. Multiline `ModifyDescription` content survives because
+/// [`parse_ztag`] keeps non-tag continuation lines attached to the last field.
+/// Records without a `Job` name are skipped. [`P4Job::commit_server`] is
+/// stamped by the multi-commit fan-out in
+/// [`P4Client::list_jobs`](super::P4Client::list_jobs).
+pub fn job_from_record(record: &HashMap<String, String>) -> Option<P4Job> {
+    // Real `p4 -ztag jobs` emits the job name under the `Job` key; the
+    // remaining spellings are tolerated for robustness across p4 versions.
+    let job = ztag_field(record, &["Job", "job", "JobName", "jobName"])?;
+    Some(P4Job {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        job: job.to_string(),
+        status: ztag_field(record, &["Status", "status"])
+            .unwrap_or_default()
+            .to_string(),
+        job_type: ztag_field(record, &["Type", "type", "JobType", "jobType"]).map(str::to_string),
+        priority: ztag_field(record, &["Priority", "priority"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        description: ztag_field(record, &["ModifyDescription", "modifyDescription"])
+            .unwrap_or_default()
+            .to_string(),
+        modify_time: ztag_field(record, &["ModifyTime", "modifyTime"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        modify_user: ztag_field(record, &["ModifyUser", "modifyUser"]).map(str::to_string),
+        modify_host: ztag_field(record, &["ModifyHost", "modifyHost"]).map(str::to_string),
+        opened: ztag_field(record, &["Opened", "opened"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        opened_by: ztag_field(record, &["OpenedBy", "openedBy", "OpenedUser"]).map(str::to_string),
+        opened_host: ztag_field(record, &["OpenedHost", "openedHost"]).map(str::to_string),
+        platform: ztag_field(record, &["Platform", "platform"]).map(str::to_string),
+        fixed_in_cl: ztag_field(record, &["FixedInCL", "fixedInCl", "fixedincl"])
+            .and_then(|value| value.parse::<i64>().ok()),
+    })
+}
+
 /// True when `version` carries a real server version rather than the
 /// `"unknown"` placeholder (or an empty value) reported before a
 /// `p4 -ztag info` enrichment ran.
@@ -2379,6 +2425,82 @@ impl P4Client for CliP4Client {
         Ok(groups)
     }
 
+    /// Runs the strictly read-only `p4 -ztag jobs` concurrently across every
+    /// configured commit server (Parallelize-First) and merges the results,
+    /// tagging each job with the `ServerID` of the connection it came from.
+    ///
+    /// Never invokes interactive or mutating flags (no `p4 job -i`, `-o`, or
+    /// `-u`). A server that fails `p4 jobs` — including a permission denial
+    /// on protected installations, where `p4 jobs` may be restricted — is
+    /// logged and skipped rather than failing the whole request, so one
+    /// server's permission gap never hides the other servers' jobs.
+    /// `info` probe failures still propagate (see
+    /// [`CliP4Client::commit_server_targets`]) so `?commitServer=` filters
+    /// never silently degrade into empty results.
+    async fn list_jobs(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4Job>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            queries.spawn(async move {
+                let outcome = client.run_ztag(target.port.as_deref(), &["jobs"]).await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(
+                joined.map_err(|err| {
+                    P4Error::CommandFailed(format!("p4 jobs probe failed: {err}"))
+                })?,
+            );
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut jobs = Vec::new();
+        let mut seen = HashSet::new();
+        for (_, target, outcome) in ordered {
+            let records = match outcome {
+                Ok(records) => records,
+                Err(err) => {
+                    // Insufficient permissions (or any per-server failure)
+                    // must not break the other commit servers: log and skip.
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag jobs failed; skipping this commit server"
+                    );
+                    continue;
+                }
+            };
+            for record in &records {
+                let Some(mut job) = job_from_record(record) else {
+                    continue;
+                };
+                job.commit_server.clone_from(&target.id);
+                job.commit_group.clone_from(&target.commit_group);
+                job.server_id.clone_from(&target.id);
+                // One server can report a job name only once; other commit
+                // servers legitimately report the same job name.
+                if seen.insert((target.id.clone(), job.job.clone())) {
+                    jobs.push(job);
+                }
+            }
+        }
+        Ok(jobs)
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -2483,7 +2605,7 @@ mod tests {
     use super::{
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
         depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
-        license_from_record, merge_licenses, monitor_from_record, node_from_info,
+        job_from_record, license_from_record, merge_licenses, monitor_from_record, node_from_info,
         parse_protect_entry, parse_ztag, path_size_from_record, protect_table_from_record,
         resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
         server_role_from_services, server_role_from_type, stream_from_record, trigger_from_entry,
@@ -3752,6 +3874,109 @@ Reviewed-by: QA. Fixes #4812.
         assert!(group_from_record(&record).is_none());
     }
 
+    /// Realistic `p4 -ztag jobs` fixture: one fully populated open job and one
+    /// open job omitting the conditional `Platform` tag some server
+    /// versions/configurations do not report, shaped like verbatim server
+    /// output.
+    const JOBS_FIXTURE: &str = "\
+... Job 4722
+... ModifyTime 1738150000
+... ModifyUser alice
+... ModifyHost alice_game_ws
+... ModifyDescription Crash on loading save slot 3:
+index out of bounds in SaveGame::Load
+
+Repro: load slot 3 on a build >= 2025.2.
+... Status Open
+... Type Bug
+... Priority 2
+... Opened 1738063600
+... OpenedBy alice
+... OpenedHost alice_game_ws
+... Platform all
+
+... Job 4810
+... ModifyTime 1738236400
+... ModifyUser bob
+... ModifyHost bob_game_ws
+... ModifyDescription Add Steam Deck controller presets
+... Status Open
+... Type Task
+... Priority 3
+... Opened 1738150000
+... OpenedBy bob
+... OpenedHost bob_game_ws
+";
+
+    #[test]
+    fn parses_ztag_job_records() {
+        let records = parse_ztag(JOBS_FIXTURE);
+        assert_eq!(records.len(), 2);
+
+        // The fully populated record keeps every reported field, including
+        // the multiline ModifyDescription with its embedded blank line.
+        let crash = job_from_record(&records[0]).expect("job 4722");
+        assert_eq!(crash.job, "4722");
+        assert_eq!(crash.status, "Open");
+        assert_eq!(crash.job_type.as_deref(), Some("Bug"));
+        assert_eq!(crash.priority, Some(2));
+        assert_eq!(crash.modify_time, Some(1_738_150_000));
+        assert_eq!(crash.modify_user.as_deref(), Some("alice"));
+        assert_eq!(crash.modify_host.as_deref(), Some("alice_game_ws"));
+        assert_eq!(crash.opened, Some(1_738_063_600));
+        assert_eq!(crash.opened_by.as_deref(), Some("alice"));
+        assert_eq!(crash.opened_host.as_deref(), Some("alice_game_ws"));
+        assert_eq!(crash.platform.as_deref(), Some("all"));
+        // Open jobs report no FixedInCL tag.
+        assert_eq!(crash.fixed_in_cl, None);
+        assert_eq!(
+            crash.description,
+            "Crash on loading save slot 3:\nindex out of bounds in SaveGame::Load\n\nRepro: load slot 3 on a build >= 2025.2."
+        );
+
+        // The conditional Platform tag stays None for jobs whose server omits
+        // it instead of failing the record.
+        let presets = job_from_record(&records[1]).expect("job 4810");
+        assert_eq!(presets.job, "4810");
+        assert_eq!(presets.status, "Open");
+        assert_eq!(presets.job_type.as_deref(), Some("Task"));
+        assert_eq!(presets.priority, Some(3));
+        assert_eq!(presets.platform, None);
+    }
+
+    /// A fixed job reports `FixedInCL` (and a `Closed`-family status); the
+    /// numeric tag parses even though open jobs omit it entirely.
+    #[test]
+    fn parses_fixed_job_with_fixed_in_cl() {
+        let fixture = "\
+... Job 4680
+... ModifyTime 1737977200
+... ModifyUser carol
+... ModifyHost carol_engine_ws
+... ModifyDescription Audio dropout on level transition
+... Status Closed
+... Type Defect
+... Priority 1
+... Opened 1737890800
+... OpenedBy carol
+... OpenedHost carol_engine_ws
+... Platform Windows
+... FixedInCL 48123
+";
+        let records = parse_ztag(fixture);
+        assert_eq!(records.len(), 1);
+        let fixed = job_from_record(&records[0]).expect("job 4680");
+        assert_eq!(fixed.status, "Closed");
+        assert_eq!(fixed.fixed_in_cl, Some(48_123));
+        assert_eq!(fixed.platform.as_deref(), Some("Windows"));
+    }
+
+    #[test]
+    fn job_from_record_skips_records_without_a_job_name() {
+        let record = HashMap::from([("Status".to_string(), "Open".to_string())]);
+        assert!(job_from_record(&record).is_none());
+    }
+
     /// Realistic `p4 -ztag servers` fixture: one commit server, one edge, one
     /// forwarding replica two hops below the edge, and one build replica.
     const SERVERS_FIXTURE: &str = "\
@@ -4977,6 +5202,20 @@ esac"#
     '... isUser false' '... user franz' ;;
   esac
   ;;
+*jobs*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... Job 4722' '... ModifyTime 1740000000' '... ModifyUser alice' \
+    '... ModifyHost alice-workstation' '... ModifyDescription Crash on save load' \
+    '... Status Open' '... Type Bug' '... Priority 2' \
+    '... Opened 1739900000' '... OpenedBy alice' '... Platform all' ;;
+  *) printf '%s\n' \
+    '... Job 915' '... ModifyTime 1739500000' '... ModifyUser franz' \
+    '... ModifyHost franz-mbp' '... ModifyDescription Tools build fails' \
+    '... Status Open' '... Type Defect' '... Priority 3' \
+    '... Opened 1739400000' '... OpenedBy franz' '... FixedInCL 48123' ;;
+  esac
+  ;;
 esac"#,
             )
         }
@@ -5460,6 +5699,94 @@ esac"#,
             let groups = client.list_groups(None).await.expect("groups");
             let names: Vec<&str> = groups.iter().map(|group| group.group.as_str()).collect();
             assert_eq!(names, vec!["gamedevs"]);
+        }
+
+        /// Tracked jobs fan out across every configured commit server, each
+        /// tagged with the `ServerID` of the connection it came from, with the
+        /// complete `p4 -ztag jobs` field set (including the conditional
+        /// `Platform`/`FixedInCL` tags open jobs omit) preserved.
+        #[tokio::test]
+        async fn list_jobs_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_p4("multi-commit-jobs"));
+
+            let jobs = client.list_jobs(None).await.expect("jobs");
+            let attributed: Vec<(&str, &str)> = jobs
+                .iter()
+                .map(|job| (job.job.as_str(), job.commit_server.as_str()))
+                .collect();
+            // Results are re-ordered by configured port index, so commit-a's
+            // jobs always precede commit-b's regardless of completion order.
+            assert_eq!(attributed, vec![("4722", "commit-a"), ("915", "commit-b")]);
+
+            // The fully populated record keeps every reported field, including
+            // the composite commit-server identity stamped per connection.
+            let crash = &jobs[0];
+            assert_eq!(crash.status, "Open");
+            assert_eq!(crash.job_type.as_deref(), Some("Bug"));
+            assert_eq!(crash.priority, Some(2));
+            assert_eq!(crash.description, "Crash on save load");
+            assert_eq!(crash.modify_time, Some(1_740_000_000));
+            assert_eq!(crash.modify_user.as_deref(), Some("alice"));
+            assert_eq!(crash.modify_host.as_deref(), Some("alice-workstation"));
+            assert_eq!(crash.opened, Some(1_739_900_000));
+            assert_eq!(crash.opened_by.as_deref(), Some("alice"));
+            assert_eq!(crash.platform.as_deref(), Some("all"));
+            // Open jobs report no FixedInCL tag.
+            assert_eq!(crash.fixed_in_cl, None);
+            assert_eq!(crash.commit_group, "commit-a");
+            assert_eq!(crash.server_id, "commit-a");
+
+            // The conditional tags parse when present on another server.
+            let build = &jobs[1];
+            assert_eq!(build.platform, None);
+            assert_eq!(build.fixed_in_cl, Some(48_123));
+
+            // `commitServer` filters narrow the fan-out; an empty filter list
+            // and unknown identifiers match nothing.
+            let filtered = client
+                .list_jobs(Some(&filters("commit-b")))
+                .await
+                .expect("filtered jobs");
+            let names: Vec<&str> = filtered.iter().map(|job| job.job.as_str()).collect();
+            assert_eq!(names, vec!["915"]);
+            assert!(client.list_jobs(Some(&[])).await.unwrap().is_empty());
+            assert!(client
+                .list_jobs(Some(&filters("commit-zzz")))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        /// A commit server that denies `p4 jobs` (protected installation,
+        /// non-super/admin connection) must not fail the whole request: the
+        /// other commit servers' jobs are still returned.
+        #[tokio::test]
+        async fn list_jobs_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "jobs-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*jobs*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... Job 4722' '... Status Open' '... Type Bug' '... Priority 2' ;;
+  *) echo 'User not authorized to run this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let jobs = client.list_jobs(None).await.expect("jobs");
+            let names: Vec<&str> = jobs.iter().map(|job| job.job.as_str()).collect();
+            assert_eq!(names, vec!["4722"]);
         }
 
         /// Changelists from independent commit servers are merged newest-first

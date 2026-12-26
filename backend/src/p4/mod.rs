@@ -653,6 +653,66 @@ pub struct P4Group {
     pub user: Option<String>,
 }
 
+/// A Perforce tracked job as reported by `p4 -ztag jobs`, tagged with the
+/// commit server that reported it.
+///
+/// Mirrors the complete field set real `p4 -ztag jobs` output reports:
+/// `Job`, `ModifyTime`, `ModifyUser`, `ModifyHost`, `ModifyDescription`,
+/// `Status`, `Type`, `Priority`, `Opened`, `OpenedBy`, `OpenedHost`,
+/// `Platform`, and `FixedInCL`. The `Option` fields are those real servers
+/// only emit under some conditions: `FixedInCL` appears only for jobs fixed
+/// in a changelist, `Platform` is omitted by some configurations, and
+/// unopened/legacy jobs may lack `Opened*` tags.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct P4Job {
+    /// Commit server that reported this job (`ServerID` / commit root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this job's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this job.
+    pub server_id: String,
+    /// Job name reported by `p4 -ztag jobs` (`Job`). Some server versions
+    /// report it bare (e.g. `4722`), others with a `jobs/` prefix (e.g.
+    /// `jobs/4722`); the value is kept verbatim as reported.
+    pub job: String,
+    /// Job status reported by `p4 -ztag jobs` (`Status`, e.g. `Open`,
+    /// `Closed`, or a site-configured state such as `Done`).
+    pub status: String,
+    /// Job type reported by `p4 -ztag jobs` (`Type`, e.g. `Bug`, `Task`,
+    /// `Defect`); optional, job types are site-configured.
+    pub job_type: Option<String>,
+    /// Job priority reported by `p4 -ztag jobs` (`Priority`, lower number =
+    /// more urgent); optional.
+    pub priority: Option<i64>,
+    /// Multiline-safe job description mapped from the `ModifyDescription`
+    /// field and made multiline-safe by
+    /// [`parse_ztag`](crate::p4::cli::parse_ztag).
+    pub description: String,
+    /// Unix epoch seconds of the last job spec update (`ModifyTime`);
+    /// optional.
+    pub modify_time: Option<i64>,
+    /// User who last updated the job spec (`ModifyUser`); optional.
+    pub modify_user: Option<String>,
+    /// Client host the job spec was last updated from (`ModifyHost`);
+    /// optional.
+    pub modify_host: Option<String>,
+    /// Unix epoch seconds when the job was opened (`Opened`); optional for
+    /// legacy jobs migrated without open timestamps.
+    pub opened: Option<i64>,
+    /// User who opened the job (`OpenedBy`); optional.
+    pub opened_by: Option<String>,
+    /// Client host the job was opened from (`OpenedHost`); optional.
+    pub opened_host: Option<String>,
+    /// Platform reported by `p4 -ztag jobs` (`Platform`, e.g. `all`,
+    /// `Windows`); only reported by some server versions/configurations.
+    pub platform: Option<String>,
+    /// Changelist the job was fixed in (`FixedInCL`); only reported for jobs
+    /// fixed in a changelist, so open jobs omit it.
+    pub fixed_in_cl: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -1064,6 +1124,15 @@ pub trait P4Client: Send + Sync {
     /// server identifiers; `None` queries every configured server.
     async fn list_groups(&self, commit_servers: Option<&[String]>)
         -> Result<Vec<P4Group>, P4Error>;
+    /// Lists Perforce tracked jobs (`p4 -ztag jobs`, strictly read-only) across
+    /// every configured commit server, each attributed to the commit server
+    /// that reported it.
+    ///
+    /// Strictly read-only: never invokes interactive or mutating flags (no
+    /// `p4 job -i`, `-o`, or `-u`). `commit_servers` optionally limits the
+    /// fan-out to the given commit server identifiers; `None` queries every
+    /// configured server.
+    async fn list_jobs(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4Job>, P4Error>;
     /// Persists a new `commitGroup` display label for a commit server via
     /// `p4 property -a -n p4hub.commitGroup -v <new_commit_group>`.
     async fn set_commit_group(

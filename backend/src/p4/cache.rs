@@ -34,7 +34,7 @@ use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 use super::{
-    Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
+    Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group, P4Job,
     P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
     UpgradeStep,
 };
@@ -76,6 +76,7 @@ pub struct CacheTtls {
     pub clients: Duration,
     pub groups: Duration,
     pub upgrades: Duration,
+    pub jobs: Duration,
 }
 
 impl Default for CacheTtls {
@@ -95,6 +96,10 @@ impl Default for CacheTtls {
             // Server upgrade steps change only around server upgrades, so
             // they are slow-moving data like users/clients/groups.
             upgrades: Duration::from_secs(300),
+            // Tracked jobs are opened/updated/resolved by developers far more
+            // often than groups or clients, so they get a shorter TTL than
+            // the slow-moving views while still coalescing UI/MCP polls.
+            jobs: Duration::from_secs(60),
         }
     }
 }
@@ -113,6 +118,7 @@ impl CacheTtls {
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
             groups: env_duration("P4HUB_CACHE_TTL_GROUPS_SECS", 300),
             upgrades: env_duration("P4HUB_CACHE_TTL_UPGRADES_SECS", 300),
+            jobs: env_duration("P4HUB_CACHE_TTL_JOBS_SECS", 60),
         }
     }
 }
@@ -1241,6 +1247,24 @@ impl CachedP4Client {
         .await
     }
 
+    /// Cached strictly read-only `p4 -ztag jobs` fan-out across every
+    /// configured commit server. Jobs change as developers open, update, and
+    /// fix them, so they use a shorter TTL than the slow-moving views and are
+    /// keyed by the optional commit server filter.
+    pub async fn list_jobs_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<P4Job>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached("jobs", &params, self.ttls.jobs, refresh, move || {
+            let servers = servers.clone();
+            async move { self.inner.list_jobs(servers.as_deref()).await }
+        })
+        .await
+    }
+
     /// Cached `p4 -ztag upgrades` fan-out across every configured commit
     /// server. Upgrade steps change only around server upgrades, so this is
     /// slow-moving data keyed by the optional commit server filter.
@@ -1380,6 +1404,12 @@ impl P4Client for CachedP4Client {
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<P4Group>, P4Error> {
         self.list_groups_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_jobs(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4Job>, P4Error> {
+        self.list_jobs_cached(commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1547,6 +1577,15 @@ mod tests {
             &self,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<P4Group>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_jobs(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<P4Job>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
@@ -2633,5 +2672,6 @@ mod tests {
         assert_eq!(ttls.users, Duration::from_secs(300));
         assert_eq!(ttls.clients, Duration::from_secs(300));
         assert_eq!(ttls.groups, Duration::from_secs(300));
+        assert_eq!(ttls.jobs, Duration::from_secs(60));
     }
 }

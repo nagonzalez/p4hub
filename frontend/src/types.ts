@@ -436,3 +436,42 @@ export interface P4Group {
   user: string | null;
 }
 
+/**
+ * A Perforce tracked job as reported by the strictly read-only
+ * `p4 -ztag jobs` command, tagged with the commit server that reported it.
+ */
+export interface P4Job {
+  /** Identifier of the commit server that reported this job (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this job's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server that reported this job. */
+  serverId: string;
+  /** Job name reported by `p4 -ztag jobs` (kept verbatim as reported). */
+  job: string;
+  /** Job status (`Open`, `Closed`, or a site-configured state). */
+  status: string;
+  /** Job type (`Bug`, `Task`, `Defect`, ...); `null` when not reported. */
+  jobType: string | null;
+  /** Job priority (lower number = more urgent); `null` when not reported. */
+  priority: number | null;
+  /** Multiline-safe job description (`ModifyDescription`). */
+  description: string;
+  /** Last job spec update time (unix epoch seconds); `null` when not reported. */
+  modifyTime: number | null;
+  /** User who last updated the job spec; `null` when not reported. */
+  modifyUser: string | null;
+  /** Client host the job spec was last updated from; `null` when not reported. */
+  modifyHost: string | null;
+  /** Time the job was opened (unix epoch seconds); `null` for legacy jobs. */
+  opened: number | null;
+  /** User who opened the job; `null` when not reported. */
+  openedBy: string | null;
+  /** Client host the job was opened from; `null` when not reported. */
+  openedHost: string | null;
+  /** Platform (e.g. `all`, `Windows`); only some server versions/configurations report it. */
+  platform: string | null;
+  /** Changelist the job was fixed in; `null` for jobs that are not fixed yet. */
+  fixedInCL: number | null;
+}
+

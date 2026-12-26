@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
     normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, License, MonitorProcess,
-    P4Client, P4Error, P4Group, P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream,
-    TopologySnapshot, Trigger, UpgradeStep,
+    P4Client, P4Error, P4Group, P4Job, P4User, PathSize, ProtectTable, SetCommitGroupResult,
+    Stream, TopologySnapshot, Trigger, UpgradeStep,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -75,6 +75,7 @@ pub struct CacheTtlResponse {
     pub clients_secs: u64,
     pub groups_secs: u64,
     pub upgrades_secs: u64,
+    pub jobs_secs: u64,
 }
 
 #[derive(Serialize)]
@@ -101,6 +102,7 @@ fn cache_status(client: &CachedP4Client) -> CacheStatusResponse {
             clients_secs: ttls.clients.as_secs(),
             groups_secs: ttls.groups.as_secs(),
             upgrades_secs: ttls.upgrades.as_secs(),
+            jobs_secs: ttls.jobs.as_secs(),
         },
     }
 }
@@ -370,6 +372,39 @@ pub async fn groups(
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })?;
     Ok((cache_headers(outcome, backend), Json(groups)))
+}
+
+/// Lists Perforce tracked jobs across every configured commit server.
+///
+/// Backed by the strictly read-only `p4 -ztag jobs` command: it never
+/// invokes interactive or mutating flags (no `p4 job -i`, `-o`, or `-u`), it
+/// only reports tracked job state. Each job carries its originating
+/// `commitServer` / `commitGroup` / `serverId` identity.
+///
+/// Supports the shared `?commitServer=` / `?commitGroup=` filters and
+/// `?refresh=true` cache bypass like every other cached GET endpoint. A
+/// commit server that denies `p4 jobs` (insufficient permissions, e.g. a
+/// `super`/`admin`-only installation) is skipped by the provider instead of
+/// failing the whole request, and servers with no tracked jobs simply
+/// contribute no rows.
+pub async fn jobs(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<P4Job>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (jobs, outcome, backend) = state
+        .p4
+        .list_jobs_cached(commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(jobs)))
 }
 
 /// Lists Perforce server upgrade steps across every configured commit server.

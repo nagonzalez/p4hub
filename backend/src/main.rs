@@ -39,6 +39,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/clients", get(api::clients))
         .route("/api/v1/sizes", get(api::sizes))
         .route("/api/v1/groups", get(api::groups))
+        .route("/api/v1/jobs", get(api::jobs))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -161,6 +162,7 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["clientsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["groupsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["upgradesSecs"], 300);
+        assert_eq!(json["cache"]["ttls"]["jobsSecs"], 60);
     }
 
     #[tokio::test]
@@ -255,6 +257,17 @@ mod tests {
         assert_eq!(res.headers()["x-cache"], "BYPASS");
         // Filtered and unfiltered upgrade queries are distinct cache keys.
         let res = get(app.clone(), "/api/v1/upgrades?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+
+        // Jobs carry the same cache semantics, including ?refresh=true.
+        let res = get(app.clone(), "/api/v1/jobs").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/jobs").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/jobs?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        // Filtered and unfiltered job queries are distinct cache keys.
+        let res = get(app.clone(), "/api/v1/jobs?commitServer=commit-us-west").await;
         assert_eq!(res.headers()["x-cache"], "MISS");
     }
 
@@ -461,6 +474,137 @@ mod tests {
         assert!(groups
             .iter()
             .all(|group| group["commitGroup"] == "commit-us-west"));
+
+        let jobs = get_json("/api/v1/jobs?commitGroup=p4-commit-01").await;
+        let jobs = jobs.as_array().unwrap();
+        assert!(!jobs.is_empty());
+        assert!(jobs.iter().all(
+            |job| job["commitGroup"] == "commit-us-west" && job["serverId"] == "commit-us-west"
+        ));
+    }
+
+    /// `GET /api/v1/jobs` returns the strictly read-only mock tracked jobs
+    /// with the full camelCase `p4 -ztag jobs` field set, commit server
+    /// attribution, and `?commitServer=` filtering.
+    #[tokio::test]
+    async fn jobs_endpoint_returns_mock_jobs_and_filters() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/jobs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let jobs = json.as_array().unwrap();
+        // 3 jobs on commit-us-west and 2 on commit-eu-central.
+        assert_eq!(jobs.len(), 5);
+
+        let crash = jobs
+            .iter()
+            .find(|job| job["job"] == "4722")
+            .expect("job 4722");
+        assert_eq!(crash["status"], "Open");
+        assert_eq!(crash["jobType"], "Bug");
+        assert_eq!(crash["priority"], 2);
+        assert_eq!(crash["modifyTime"], 1_738_150_000);
+        assert_eq!(crash["modifyUser"], "alice");
+        assert_eq!(crash["opened"], 1_738_063_600);
+        assert_eq!(crash["openedBy"], "alice");
+        assert_eq!(crash["platform"], "all");
+        // Multiline descriptions survive the mock fixtures untouched.
+        assert!(crash["description"].as_str().unwrap().contains('\n'));
+        // Every job carries the composite commit server identity.
+        assert_eq!(crash["commitServer"], "commit-us-west");
+        assert_eq!(crash["commitGroup"], "commit-us-west");
+        assert_eq!(crash["serverId"], "commit-us-west");
+        // Open jobs report no FixedInCL; the fixed mock job does.
+        assert!(crash["fixedInCl"].is_null());
+        let fixed = jobs
+            .iter()
+            .find(|job| job["job"] == "4680")
+            .expect("job 4680");
+        assert_eq!(fixed["fixedInCl"], 48_123);
+
+        // `?commitServer=` narrows the list and accepts p4 server names.
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/jobs?commitServer=p4-commit-02")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let jobs = json.as_array().unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs
+            .iter()
+            .all(|job| job["commitServer"] == "commit-eu-central"));
+    }
+
+    /// `p4_list_jobs` returns the mock tracked jobs with commit server
+    /// attribution, its `commitServer` argument narrows the result, and a
+    /// non-string argument is rejected with -32602.
+    #[tokio::test]
+    async fn mcp_p4_list_jobs_tool_works() {
+        async fn call_jobs(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_list_jobs", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        let json = call_jobs(json!({})).await;
+        assert!(json["error"].is_null(), "unexpected error: {json}");
+        let text = json["result"]["content"][0]["text"].as_str().unwrap();
+        let jobs: Value = serde_json::from_str(text).unwrap();
+        let jobs = jobs.as_array().unwrap();
+        assert_eq!(jobs.len(), 5);
+        assert!(jobs.iter().all(|job| {
+            job["commitServer"]
+                .as_str()
+                .is_some_and(|server| server == "commit-us-west" || server == "commit-eu-central")
+        }));
+        assert!(text.contains("4722"));
+
+        // The commitServer argument narrows the list to one commit server.
+        let json = call_jobs(json!({ "commitServer": "p4-commit-02" })).await;
+        let text = json["result"]["content"][0]["text"].as_str().unwrap();
+        let jobs: Value = serde_json::from_str(text).unwrap();
+        let numbers: Vec<&str> = jobs
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|job| job["job"].as_str().unwrap())
+            .collect();
+        assert_eq!(numbers, vec!["915", "921"]);
+
+        // A non-string commitServer argument is rejected with -32602.
+        let json = call_jobs(json!({ "commitServer": 42 })).await;
+        assert_eq!(json["error"]["code"], -32602);
     }
 
     #[tokio::test]
@@ -584,10 +728,11 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(tool_names.len(), 15);
+        assert_eq!(tool_names.len(), 16);
         assert!(tool_names.contains(&"p4_get_sizes".to_string()));
         assert!(tool_names.contains(&"p4_get_triggers".to_string()));
         assert!(tool_names.contains(&"p4_list_upgrades".to_string()));
+        assert!(tool_names.contains(&"p4_list_jobs".to_string()));
 
         let call_req = Request::builder()
             .method("POST")
