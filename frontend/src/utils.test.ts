@@ -11,8 +11,9 @@ import {
   licenseMatchesQuery,
   streamKind,
   uniqueCommitServers,
+  userMatchesQuery,
 } from './utils';
-import type { Changelist, License, Stream } from './types';
+import type { Changelist, License, P4User, Stream } from './types';
 
 describe('formatters', () => {
   it('formats uptime across minutes, hours, and days', () => {
@@ -205,6 +206,47 @@ describe('licenseMatchesQuery', () => {
     expect(licenseMatchesQuery(unlicensed, 'osdc')).toBe(false);
     expect(licenseMatchesQuery(unlicensed, 'false')).toBe(true);
     expect(licenseMatchesQuery(unlicensed, '5')).toBe(true);
+  });
+});
+
+describe('userMatchesQuery', () => {
+  const user = (overrides: Partial<P4User> = {}): P4User => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    user: 'alice',
+    email: 'alice@example.com',
+    fullName: 'Alice Nguyen',
+    update: 1_738_150_000,
+    access: 1_740_086_400,
+    accessCount: 4_521,
+    userType: 'regular',
+    authMethod: 'ldap',
+    ...overrides,
+  });
+
+  it('matches every user when the query is empty or blank', () => {
+    expect(userMatchesQuery(user(), '')).toBe(true);
+    expect(userMatchesQuery(user(), '   ')).toBe(true);
+  });
+
+  it('matches user name, email, full name, type, and auth method case-insensitively', () => {
+    const entry = user();
+    expect(userMatchesQuery(entry, 'ALICE')).toBe(true);
+    expect(userMatchesQuery(entry, 'example.com')).toBe(true);
+    expect(userMatchesQuery(entry, 'alice nguyen')).toBe(true);
+    expect(userMatchesQuery(entry, 'REGULAR')).toBe(true);
+    expect(userMatchesQuery(entry, 'LDAP')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(userMatchesQuery(user(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates users with missing optional fields', () => {
+    const sparse = user({ email: null, fullName: null, userType: null, authMethod: null });
+    expect(userMatchesQuery(sparse, 'alice')).toBe(true);
+    expect(userMatchesQuery(sparse, 'example.com')).toBe(false);
   });
 });
 

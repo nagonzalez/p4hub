@@ -74,6 +74,13 @@ All Perforce data in p4hub originates from the official `p4` CLI's structured `-
 
 ---
 
+## Lessons Learned (Closed-Loop, Mandatory)
+
+- [docs/LESSONS_LEARNED.md](docs/LESSONS_LEARNED.md) captures the recurring, generalizable pitfalls of this repository. **Read it before starting work and apply every lesson in it** — `scripts/factory.py` injects its contents into every `pi` / `agy` worker prompt automatically.
+- The file has a strict budget of **<= 80 lines** (enforced by a hygiene test in `scripts/test_factory.py`). The factory Distiller folds `REQUEST_CHANGES -> APPROVED` review findings back into it on `factory/lessons-pr-<N>` branches; when adding lessons manually, dedupe and compact rather than appending unbounded prose.
+
+---
+
 ## Multi-Commit-Server-First Convention (Mandatory)
 
 p4hub is designed for **multiple commit servers** from day one. Every human contributor and AI factory worker must design all backend endpoints, MCP tools, and UI views so that multiple commit servers are a first-class requirement, never an afterthought:
@@ -100,3 +107,4 @@ Before opening or updating a PR, every change must pass the repository's verific
 - [.github/workflows/ci.yml](.github/workflows/ci.yml) — GitHub Actions CI verification gate
 - [factory/Dockerfile](factory/Dockerfile) & [factory/models.json](factory/models.json) — Containerized `pi` worker image
 - [scripts/factory.py](scripts/factory.py) — Lightweight issue-to-PR orchestrator
+- [docs/LESSONS_LEARNED.md](docs/LESSONS_LEARNED.md) — Budgeted (<= 80 lines) closed-loop lessons memory injected into every worker prompt
