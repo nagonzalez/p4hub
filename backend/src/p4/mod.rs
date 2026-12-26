@@ -250,6 +250,77 @@ pub struct Changelist {
     pub description: String,
 }
 
+/// One license entry for a commit server, merging the two strictly
+/// read-only probes `p4 -ztag license -o` (license spec detail) and
+/// `p4 -ztag license -u` (server usage / limit detail).
+///
+/// An unlicensed server fails `license -o` but still answers `license -u`,
+/// so the spec fields stay `None` / [`License::capabilities`] empty while the
+/// usage fields report the free-tier limits. When both probes fail the
+/// commit server contributes no entry at all.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct License {
+    /// Identifier of the commit server reporting this license entry
+    /// (`ServerID`).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this license entry's commit
+    /// server belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server reporting this license entry.
+    pub server_id: String,
+    // --- `p4 -ztag license -o` license spec fields ---
+    /// License name reported by `p4 -ztag license -o` (`License`), e.g.
+    /// `osdc`; `None` when the server is unlicensed or the probe failed.
+    pub license: Option<String>,
+    /// Raw license expiration string as reported by p4 (`License-Expires` /
+    /// `licenseExpires`), e.g. `2027/06/30`; `None` when permanent or omitted.
+    pub license_expires: Option<String>,
+    /// Raw support expiration string as reported by p4 (`Support-Expires` /
+    /// `supportExpires`); `None` when omitted.
+    pub support_expires: Option<String>,
+    /// Customer name reported by p4 (`Customer`).
+    pub customer: Option<String>,
+    /// Application name reported by p4 (`Application`).
+    pub application: Option<String>,
+    /// Licensed IP address reported by p4 (`IPaddress`), e.g. `any`.
+    pub ip_address: Option<String>,
+    /// Licensed platform reported by p4 (`Platform`), e.g. `linux-x64`.
+    pub platform: Option<String>,
+    /// Raw licensed user count reported by p4 (`Users`).
+    pub users: Option<String>,
+    /// Raw licensed client count reported by p4 (`Clients`).
+    pub clients: Option<String>,
+    /// Raw licensed file count reported by p4 (`Files`).
+    pub files: Option<String>,
+    /// Licensed capabilities reported by p4 (`Capabilities*`), ordered by
+    /// capability key; empty when unlicensed or not reported.
+    pub capabilities: Vec<String>,
+    // --- `p4 -ztag license -u` usage / limit fields ---
+    /// Whether the server is licensed, as reported by `p4 -ztag license -u`
+    /// (`isLicensed`); `None` when the probe failed or omitted the field.
+    pub is_licensed: Option<bool>,
+    /// Current user count reported by p4 (`userCount`).
+    pub user_count: Option<i64>,
+    /// User limit reported by p4 (`userLimit`).
+    pub user_limit: Option<i64>,
+    /// Current client workspace count reported by p4 (`clientCount`).
+    pub client_count: Option<i64>,
+    /// Client workspace limit reported by p4 (`clientLimit`).
+    pub client_limit: Option<i64>,
+    /// Current filed file count reported by p4 (`fileCount`).
+    pub file_count: Option<i64>,
+    /// File limit reported by p4 (`fileLimit`).
+    pub file_limit: Option<i64>,
+    /// Current repository count reported by p4 (`repoCount`).
+    pub repo_count: Option<i64>,
+    /// Repository limit reported by p4 (`repoLimit`).
+    pub repo_limit: Option<i64>,
+    /// Raw license time remaining string as reported by p4
+    /// (`licenseTimeRemaining`); `None` when omitted.
+    pub license_time_remaining: Option<String>,
+}
+
 /// One monitored Perforce server process, as reported by the read-only
 /// `p4 -ztag monitor show -a -l` command. The fields mirror the real Helix
 /// Core `p4 monitor show` ztag schema: `id` (PID), `status`, `user`, `time`
@@ -754,6 +825,22 @@ pub trait P4Client: Send + Sync {
         depot: Option<&str>,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<Changelist>, P4Error>;
+    /// Lists one merged license entry per commit server, combining the
+    /// license spec detail (`p4 -ztag license -o`) with the server usage /
+    /// limit detail (`p4 -ztag license -u`), each entry attributed to its
+    /// commit server.
+    ///
+    /// Both commands are strictly read-only. An unlicensed server fails
+    /// `license -o` but still reports its `license -u` usage, so only a
+    /// server where **both** probes fail (e.g. the connected user lacks
+    /// `super`/`admin` permission) contributes no entry, and it never
+    /// breaks the rest of the fan-out.
+    /// `commit_servers` optionally limits the fan-out to the given commit
+    /// server identifiers; `None` queries every configured server.
+    async fn list_licenses(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<License>, P4Error>;
     /// Lists monitored server processes (`p4 -ztag monitor show -a -l`,
     /// strictly read-only) across every configured commit server, merged
     /// newest-first, optionally filtered by commit server.

@@ -10,13 +10,23 @@ import {
   formatUptime,
   clientMatchesQuery,
   groupMatchesQuery,
+  licenseMatchesQuery,
   propertyMatchesQuery,
   monitorMatchesQuery,
   streamKind,
   uniqueCommitServers,
   userMatchesQuery,
 } from './utils';
-import type { Changelist, ClientWorkspace, MonitorProcess, P4Group, P4Property, P4User, Stream } from './types';
+import type {
+  Changelist,
+  ClientWorkspace,
+  License,
+  MonitorProcess,
+  P4Group,
+  P4Property,
+  P4User,
+  Stream,
+} from './types';
 
 describe('formatters', () => {
   it('formats uptime across minutes, hours, and days', () => {
@@ -136,6 +146,79 @@ describe('changeMatchesQuery', () => {
     const sparse = change({ path: null, changeType: null, description: '' });
     expect(changeMatchesQuery(sparse, '48231')).toBe(true);
     expect(changeMatchesQuery(sparse, '//game')).toBe(false);
+  });
+});
+
+describe('licenseMatchesQuery', () => {
+  const license = (overrides: Partial<License> = {}): License => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    license: 'osdc',
+    licenseExpires: '2027/06/30',
+    supportExpires: '2027/06/30',
+    customer: 'Acme Game Studios',
+    application: 'p4d',
+    ipAddress: 'any',
+    platform: 'linux-x64 2023/2',
+    users: '100',
+    clients: '200',
+    files: '500000',
+    capabilities: ['Perforce', 'PerforceApplication'],
+    isLicensed: true,
+    userCount: 4,
+    userLimit: 100,
+    clientCount: 12,
+    clientLimit: 200,
+    fileCount: 35000,
+    fileLimit: 500000,
+    repoCount: 2,
+    repoLimit: 10,
+    licenseTimeRemaining: '2027/06/30',
+    ...overrides,
+  });
+
+  it('matches every license when the query is empty or blank', () => {
+    expect(licenseMatchesQuery(license(), '')).toBe(true);
+    expect(licenseMatchesQuery(license(), '   ')).toBe(true);
+  });
+
+  it('matches spec, usage, and capability fields case-insensitively', () => {
+    const entry = license();
+    expect(licenseMatchesQuery(entry, 'osdc')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'ACME')).toBe(true);
+    expect(licenseMatchesQuery(entry, '2027')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'LINUX-X64')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'perforceapplication')).toBe(true);
+    expect(licenseMatchesQuery(entry, '500000')).toBe(true);
+    expect(licenseMatchesQuery(entry, 'true')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(licenseMatchesQuery(license(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates unlicensed entries whose spec fields are null', () => {
+    // An unlicensed server fails `p4 -ztag license -o`, so its spec fields
+    // are null and only the `license -u` usage fields are populated.
+    const unlicensed = license({
+      license: null,
+      licenseExpires: null,
+      supportExpires: null,
+      customer: null,
+      application: null,
+      ipAddress: null,
+      platform: null,
+      users: null,
+      clients: null,
+      files: null,
+      capabilities: [],
+      isLicensed: false,
+      licenseTimeRemaining: null,
+    });
+    expect(licenseMatchesQuery(unlicensed, 'osdc')).toBe(false);
+    expect(licenseMatchesQuery(unlicensed, 'false')).toBe(true);
+    expect(licenseMatchesQuery(unlicensed, '5')).toBe(true);
   });
 });
 
