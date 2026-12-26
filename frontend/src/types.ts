@@ -417,3 +417,20 @@ export interface P4Group {
   user: string | null;
 }
 
+/**
+ * A Perforce server key via `GET /api/v1/keys` (strictly read-only
+ * `p4 -ztag keys`), attributed to the commit server that reported it.
+ */
+export interface P4Key {
+  /** Identifier of the commit server that reported this key (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this key's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server that reported this key. */
+  serverId: string;
+  /** Key name reported by `p4 -ztag keys`; not unique across commit servers. */
+  key: string;
+  /** Key type (e.g. `gssapi`); `null` when the server omits it. */
+  keyType: string | null;
+}
+

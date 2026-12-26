@@ -7,7 +7,7 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
     validate_depot_name, Changelist, ClientWorkspace, Depot, HealthStatus, License, MonitorProcess,
-    P4Client, P4Error, P4Group, P4User, ProtectEntry, ProtectTable, ServerNode, ServerRole,
+    P4Client, P4Error, P4Group, P4Key, P4User, ProtectEntry, ProtectTable, ServerNode, ServerRole,
     SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 
@@ -996,6 +996,50 @@ fn mock_groups() -> Vec<P4Group> {
     ]
 }
 
+/// Realistic Perforce server keys spanning both mock commit servers, mirroring
+/// the `p4 -ztag keys` field set. Some servers/configurations omit the
+/// optional `Type` field the way real keys tables do, so one mock key leaves
+/// it unset.
+fn mock_keys() -> Vec<P4Key> {
+    vec![
+        P4Key {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            key: "commit-key".into(),
+            key_type: Some("gssapi".into()),
+        },
+        P4Key {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            key: "edge-key".into(),
+            key_type: Some("gssapi".into()),
+        },
+        P4Key {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            key: "legacy-key".into(),
+            key_type: None,
+        },
+        P4Key {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            key: "eu-commit-key".into(),
+            key_type: Some("gssapi".into()),
+        },
+        P4Key {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            key: "tools-key".into(),
+            key_type: None,
+        },
+    ]
+}
+
 /// Realistic Perforce users spanning both mock commit servers, mirroring the
 /// complete `p4 -ztag users` field set. Human users match the changelist
 /// authors above; service/monitor accounts omit the optional `email` and
@@ -1512,6 +1556,13 @@ impl P4Client for MockP4Client {
             .collect())
     }
 
+    async fn list_keys(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4Key>, P4Error> {
+        Ok(mock_keys()
+            .into_iter()
+            .filter(|key| mock_commit_server_matches(&key.commit_server, commit_servers))
+            .collect())
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -1966,6 +2017,81 @@ mod tests {
             .is_empty());
         // An empty filter list matches nothing.
         assert!(client.list_groups(Some(&[])).await.unwrap().is_empty());
+    }
+
+    /// Every mock key is attributed to one of the two mock commit servers,
+    /// carries the `p4 -ztag keys` field set (including the conditionally
+    /// reported `Type`), and answers to `commitServer` filters spelled either
+    /// as the `ServerID` or the `p4` server name.
+    #[tokio::test]
+    async fn mock_keys_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client::default();
+        let keys = client.list_keys(None).await.expect("keys");
+        assert_eq!(keys.len(), 5);
+        for key in &keys {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == key.commit_server),
+                "unattributed key {}",
+                key.key
+            );
+            assert_eq!(key.commit_group, key.commit_server);
+            assert_eq!(key.server_id, key.commit_server);
+        }
+
+        // Keys whose server reports the optional `Type` keep it.
+        let commit_key = keys
+            .iter()
+            .find(|key| key.key == "commit-key")
+            .expect("commit-key");
+        assert_eq!(commit_key.key_type.as_deref(), Some("gssapi"));
+
+        // Keys from servers that omit `Type` serialize it as null.
+        let legacy = keys
+            .iter()
+            .find(|key| key.key == "legacy-key")
+            .expect("legacy-key");
+        assert!(legacy.key_type.is_none());
+    }
+
+    /// `commitServer` filters narrow the mock keys to the matching commit
+    /// servers (filters arrive normalized upstream, like every other endpoint);
+    /// unknown or empty filters match nothing.
+    #[tokio::test]
+    async fn mock_keys_filter_by_commit_server() {
+        let client = MockP4Client::default();
+        let eu = client
+            .list_keys(filters(Some("commit-eu-central")).as_deref())
+            .await
+            .expect("filtered keys");
+        assert_eq!(eu.len(), 2);
+        assert!(eu
+            .iter()
+            .all(|key| key.commit_server == "commit-eu-central"));
+
+        // The p4 server-name spelling matches the same servers.
+        let by_name = client
+            .list_keys(filters(Some("p4-commit-01")).as_deref())
+            .await
+            .expect("filtered keys");
+        assert_eq!(by_name.len(), 3);
+
+        // Comma-joined filters are split into multiple servers.
+        let both = client
+            .list_keys(filters(Some("commit-us-west,commit-eu-central")).as_deref())
+            .await
+            .expect("filtered keys");
+        assert_eq!(both.len(), 5);
+
+        // Unknown identifiers match nothing.
+        assert!(client
+            .list_keys(filters(Some("nowhere")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+        // An empty filter list matches nothing.
+        assert!(client.list_keys(Some(&[])).await.unwrap().is_empty());
     }
 
     /// Every mock user is attributed to one of the two mock commit servers,

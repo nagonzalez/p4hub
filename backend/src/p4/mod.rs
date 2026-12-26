@@ -627,6 +627,34 @@ pub struct P4Group {
     pub user: Option<String>,
 }
 
+/// A server key as reported by the strictly read-only `p4 -ztag keys`
+/// command, tagged with the commit server that reported it.
+///
+/// p4hub only ever lists the server keys table: implementations must never
+/// invoke the interactive or mutating `p4 keys` flags. Mirrors the complete
+/// field set real `p4 -ztag keys` output can report: the `Key` name plus the
+/// conditionally reported `Type` (key type, e.g. `gssapi`) some servers omit.
+/// Key material itself is never reported by `p4 keys` and never fetched.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct P4Key {
+    /// Commit server that reported this key (`ServerID` / commit root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this key's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this key.
+    pub server_id: String,
+    /// Key name reported by `p4 -ztag keys` (`Key`). Key names are not
+    /// guaranteed unique across commit servers, so consumers must not key
+    /// rows by name alone — use the composite `(commitGroup, serverId)`
+    /// identity plus the key name.
+    pub key: String,
+    /// Key type reported by p4 (`Type`, e.g. `gssapi`); optional, only some
+    /// server versions/configurations report it.
+    pub key_type: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -988,6 +1016,15 @@ pub trait P4Client: Send + Sync {
     /// server identifiers; `None` queries every configured server.
     async fn list_groups(&self, commit_servers: Option<&[String]>)
         -> Result<Vec<P4Group>, P4Error>;
+    /// Lists server keys across every configured commit server
+    /// (`p4 -ztag keys`, strictly read-only), each attributed to the commit
+    /// server that reported it.
+    ///
+    /// Strictly read-only: implementations must never invoke the interactive
+    /// or mutating `p4 keys` flags. `commit_servers` optionally limits the
+    /// fan-out to the given commit server identifiers; `None` queries every
+    /// configured server.
+    async fn list_keys(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4Key>, P4Error>;
     /// Persists a new `commitGroup` display label for a commit server via
     /// `p4 property -a -n p4hub.commitGroup -v <new_commit_group>`.
     async fn set_commit_group(

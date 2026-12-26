@@ -4,6 +4,7 @@ import type {
   License,
   MonitorProcess,
   P4Group,
+  P4Key,
   P4User,
   ProtectEntry,
   ServerRole,
@@ -191,6 +192,17 @@ export function groupMatchesQuery(group: P4Group, query: string): boolean {
   return (
     group.group.toLowerCase().includes(needle) ||
     (group.user?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/** Case-insensitive key search across the key name and the optional key type. */
+export function keyMatchesQuery(key: P4Key, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    key.key.toLowerCase().includes(needle) ||
+    (key.keyType?.toLowerCase().includes(needle) ?? false)
   );
 }
 

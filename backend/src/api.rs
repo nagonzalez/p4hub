@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
     normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, License, MonitorProcess,
-    P4Client, P4Error, P4Group, P4User, ProtectTable, SetCommitGroupResult, Stream,
+    P4Client, P4Error, P4Group, P4Key, P4User, ProtectTable, SetCommitGroupResult, Stream,
     TopologySnapshot, Trigger, UpgradeStep,
 };
 
@@ -74,6 +74,7 @@ pub struct CacheTtlResponse {
     pub users_secs: u64,
     pub clients_secs: u64,
     pub groups_secs: u64,
+    pub keys_secs: u64,
     pub upgrades_secs: u64,
 }
 
@@ -100,6 +101,7 @@ fn cache_status(client: &CachedP4Client) -> CacheStatusResponse {
             users_secs: ttls.users.as_secs(),
             clients_secs: ttls.clients.as_secs(),
             groups_secs: ttls.groups.as_secs(),
+            keys_secs: ttls.keys.as_secs(),
             upgrades_secs: ttls.upgrades.as_secs(),
         },
     }
@@ -370,6 +372,38 @@ pub async fn groups(
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })?;
     Ok((cache_headers(outcome, backend), Json(groups)))
+}
+
+/// Lists Perforce server keys across every configured commit server.
+///
+/// Backed by the strictly read-only `p4 -ztag keys` command: it never
+/// invokes the interactive or mutating `p4 keys` flags, it only lists the
+/// server keys table. Each key carries its originating `commitServer` /
+/// `commitGroup` / `serverId` identity.
+///
+/// Supports the shared `?commitServer=` / `?commitGroup=` filters and
+/// `?refresh=true` cache bypass like every other cached GET endpoint. A
+/// commit server that denies `p4 keys` (insufficient permissions, e.g. a
+/// non-super/admin connection) is skipped by the provider instead of failing
+/// the whole request.
+pub async fn keys(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<P4Key>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (keys, outcome, backend) = state
+        .p4
+        .list_keys_cached(commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(keys)))
 }
 
 /// Lists Perforce server upgrade steps across every configured commit server.

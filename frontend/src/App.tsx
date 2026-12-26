@@ -32,6 +32,7 @@ import ClientsView from './ClientsView';
 import CommitServerFilter from './CommitServerFilter';
 import DepotsStreamsView from './DepotsStreamsView';
 import GroupsView from './GroupsView';
+import KeysView from './KeysView';
 import LicenseView from './LicenseView';
 import MonitorView from './MonitorView';
 import ProtectView from './ProtectView';
@@ -84,7 +85,8 @@ type Tab =
   | 'upgrades'
   | 'clients'
   | 'users'
-  | 'groups';
+  | 'groups'
+  | 'keys';
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'topology', label: 'Topology' },
@@ -98,6 +100,7 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'clients', label: 'Clients' },
   { id: 'users', label: 'Users' },
   { id: 'groups', label: 'Groups' },
+  { id: 'keys', label: 'Keys' },
 ];
 
 const ROLE_ICON: Record<ServerRole, typeof Server> = {
@@ -905,6 +908,7 @@ export default function App() {
         {tab === 'clients' && <ClientsView />}
         {tab === 'users' && <UsersView />}
         {tab === 'groups' && <GroupsView />}
+        {tab === 'keys' && <KeysView />}
       </main>
     </div>
   );

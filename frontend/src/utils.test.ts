@@ -10,6 +10,7 @@ import {
   formatTimestamp,
   formatUptime,
   groupMatchesQuery,
+  keyMatchesQuery,
   licenseMatchesQuery,
   monitorMatchesQuery,
   protectEntryMatchesQuery,
@@ -25,6 +26,7 @@ import type {
   License,
   MonitorProcess,
   P4Group,
+  P4Key,
   P4User,
   ProtectEntry,
   Stream,
@@ -465,6 +467,38 @@ describe('groupMatchesQuery', () => {
     const sparse = group({ user: null, maxMemory: null, isOwner: null });
     expect(groupMatchesQuery(sparse, 'gamedevs')).toBe(true);
     expect(groupMatchesQuery(sparse, 'gamedevs-owner')).toBe(false);
+  });
+});
+
+describe('keyMatchesQuery', () => {
+  const key = (overrides: Partial<P4Key> = {}): P4Key => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    key: 'commit-key',
+    keyType: 'gssapi',
+    ...overrides,
+  });
+
+  it('matches every key when the query is empty or blank', () => {
+    expect(keyMatchesQuery(key(), '')).toBe(true);
+    expect(keyMatchesQuery(key(), '   ')).toBe(true);
+  });
+
+  it('matches key name and key type case-insensitively', () => {
+    const entry = key();
+    expect(keyMatchesQuery(entry, 'COMMIT-KEY')).toBe(true);
+    expect(keyMatchesQuery(entry, 'GSSAPI')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(keyMatchesQuery(key(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates keys with missing optional fields', () => {
+    const sparse = key({ keyType: null });
+    expect(keyMatchesQuery(sparse, 'commit')).toBe(true);
+    expect(keyMatchesQuery(sparse, 'gssapi')).toBe(false);
   });
 });
 

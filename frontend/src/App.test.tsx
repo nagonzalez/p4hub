@@ -314,3 +314,43 @@ describe('TopologyView commitGroup relabeling', () => {
     await waitFor(() => expect(within(drawer).getByText(NEW_GROUP)).toBeInTheDocument());
   });
 });
+describe('Keys tab', () => {
+  it('renders the read-only Keys view from the Keys tab', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      void method;
+      if (url.startsWith('/api/v1/topology')) {
+        return jsonResponse(makeTopology(COMMIT_SERVER));
+      }
+      if (url.startsWith('/api/v1/keys')) {
+        return jsonResponse([
+          {
+            commitServer: COMMIT_SERVER,
+            commitGroup: COMMIT_SERVER,
+            serverId: COMMIT_SERVER,
+            key: 'commit-key',
+            keyType: 'gssapi',
+          },
+        ]);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }) as ReturnType<typeof vi.fn>;
+    vi.stubGlobal('fetch', fetchMock);
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Keys' })).toBeInTheDocument(),
+    );
+    await user.click(screen.getByRole('button', { name: 'Keys' }));
+
+    expect(await screen.findByText('Perforce Keys')).toBeInTheDocument();
+    expect(screen.getByText('commit-key')).toBeInTheDocument();
+    expect(screen.getByText('gssapi')).toBeInTheDocument();
+
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+});
