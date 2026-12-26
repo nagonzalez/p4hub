@@ -34,9 +34,9 @@ use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 use super::{
-    Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep,
+    ChangeDetail, Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error,
+    P4Group, P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot,
+    Trigger, UpgradeStep,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -71,6 +71,7 @@ pub struct CacheTtls {
     pub depots: Duration,
     pub streams: Duration,
     pub changes: Duration,
+    pub change_detail: Duration,
     pub triggers: Duration,
     pub users: Duration,
     pub clients: Duration,
@@ -85,6 +86,10 @@ impl Default for CacheTtls {
             depots: Duration::from_secs(60),
             streams: Duration::from_secs(30),
             changes: Duration::from_secs(10),
+            // Changelist details are read far less often than the changelist
+            // list and are immutable once submitted, so they get a generous
+            // default TTL.
+            change_detail: Duration::from_secs(30),
             triggers: Duration::from_secs(30),
             // User accounts change far less frequently than changelists or
             // streams, so they get the longest default TTL. Client workspaces
@@ -108,6 +113,7 @@ impl CacheTtls {
             depots: env_duration("P4HUB_CACHE_TTL_DEPOTS_SECS", 60),
             streams: env_duration("P4HUB_CACHE_TTL_STREAMS_SECS", 30),
             changes: env_duration("P4HUB_CACHE_TTL_CHANGES_SECS", 10),
+            change_detail: env_duration("P4HUB_CACHE_TTL_CHANGE_DETAIL_SECS", 30),
             triggers: env_duration("P4HUB_CACHE_TTL_TRIGGERS_SECS", 30),
             users: env_duration("P4HUB_CACHE_TTL_USERS_SECS", 300),
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
@@ -1179,6 +1185,29 @@ impl CachedP4Client {
         .await
     }
 
+    /// Cached `p4 -ztag describe -s <change>` fan-out, keyed by changelist
+    /// number and commit server filter.
+    pub async fn describe_change_cached(
+        &self,
+        change: u64,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<ChangeDetail>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&(change, servers.as_deref()));
+        self.cached(
+            "change-detail",
+            &params,
+            self.ttls.change_detail,
+            refresh,
+            move || {
+                let servers = servers.clone();
+                async move { self.inner.describe_change(change, servers.as_deref()).await }
+            },
+        )
+        .await
+    }
+
     pub async fn list_triggers_cached(
         &self,
         commit_servers: Option<&[String]>,
@@ -1323,6 +1352,16 @@ impl P4Client for CachedP4Client {
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<Changelist>, P4Error> {
         self.list_changes_cached(limit, depot, commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn describe_change(
+        &self,
+        change: u64,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ChangeDetail>, P4Error> {
+        self.describe_change_cached(change, commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1483,6 +1522,16 @@ mod tests {
             _depot: Option<&str>,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<Changelist>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn describe_change(
+            &self,
+            _change: u64,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<ChangeDetail>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
@@ -2434,6 +2483,67 @@ mod tests {
         assert_eq!(inner.calls(), 2);
     }
 
+    /// `describe_change_cached` keys by changelist number and commit server
+    /// filter, reports hit/miss/bypass outcomes, and `refresh=true` bypasses
+    /// the read while keeping the entry fresh for the next regular request.
+    #[tokio::test]
+    async fn describe_change_cached_reports_hit_miss_bypass_and_keys() {
+        let inner = Arc::new(CountingP4Client::new(Duration::ZERO));
+        let client = CachedP4Client::new(
+            inner.clone(),
+            Arc::new(MokaStore::new()),
+            CacheTtls::default(),
+        );
+
+        let (_, outcome, _) = client
+            .describe_change_cached(48_231, None, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 1);
+
+        // Same changelist and filter: cache hit without touching the inner
+        // client.
+        let (_, outcome, _) = client
+            .describe_change_cached(48_231, None, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 1);
+
+        // A different changelist number is a different cache key.
+        let (_, outcome, _) = client
+            .describe_change_cached(48_220, None, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 2);
+
+        // A different commit server filter is a different cache key too.
+        let servers = vec!["commit-us-west".to_string()];
+        let (_, outcome, _) = client
+            .describe_change_cached(48_231, Some(&servers), false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 3);
+
+        // `refresh=true` bypasses the read but refreshes the entry.
+        let (_, outcome, _) = client
+            .describe_change_cached(48_231, None, true)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Bypass);
+        assert_eq!(inner.calls(), 4);
+
+        let (_, outcome, _) = client
+            .describe_change_cached(48_231, None, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 4);
+    }
+
     #[tokio::test]
     async fn cached_client_keys_by_filters_and_endpoint() {
         let inner = Arc::new(CountingP4Client::new(Duration::ZERO));
@@ -2629,6 +2739,7 @@ mod tests {
         assert_eq!(ttls.depots, Duration::from_secs(60));
         assert_eq!(ttls.streams, Duration::from_secs(30));
         assert_eq!(ttls.changes, Duration::from_secs(10));
+        assert_eq!(ttls.change_detail, Duration::from_secs(30));
         assert_eq!(ttls.triggers, Duration::from_secs(30));
         assert_eq!(ttls.users, Duration::from_secs(300));
         assert_eq!(ttls.clients, Duration::from_secs(300));

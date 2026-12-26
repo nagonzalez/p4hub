@@ -1,5 +1,6 @@
 import { GitPullRequestArrow, RefreshCw, Search } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import ChangeDetailPanel, { type ChangeDetailSelection } from './ChangeDetailPanel';
 import CommitServerFilter, { CommitServerBadge } from './CommitServerFilter';
 import { useCommitServerScope } from './CommitServerScope';
 import type { Changelist, TopologySnapshot } from './types';
@@ -8,39 +9,47 @@ import {
   commitServerMatches,
   formatTimestamp,
   primaryCommitServerId,
+  statusBadge,
   uniqueCommitServers,
 } from './utils';
 
 const LIMIT_OPTIONS = [10, 25, 50, 100, 200];
 
-/** Badge tone for a changelist status (`submitted`, `pending`, ...). */
-const STATUS_BADGE: Record<string, string> = {
-  submitted:
-    'bg-emerald-500/10 text-emerald-700 ring-1 ring-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300',
-  new: 'bg-amber-500/10 text-amber-700 ring-1 ring-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300',
-  pending:
-    'bg-amber-500/10 text-amber-700 ring-1 ring-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300',
-  suspended:
-    'bg-rose-500/10 text-rose-700 ring-1 ring-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300',
-  deleted:
-    'bg-rose-500/10 text-rose-700 ring-1 ring-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300',
-};
-
-const STATUS_BADGE_FALLBACK =
-  'bg-slate-500/10 text-slate-600 ring-1 ring-slate-500/30 dark:bg-slate-500/15 dark:text-slate-300';
-
-function statusBadge(status: string): string {
-  return STATUS_BADGE[status.trim().toLowerCase()] ?? STATUS_BADGE_FALLBACK;
-}
-
-function ChangeRow({ change }: { change: Changelist }) {
+function ChangeRow({
+  change,
+  selected,
+  onSelect,
+}: {
+  change: Changelist;
+  /** Whether this row is the currently selected describe target. */
+  selected: boolean;
+  onSelect: (selection: ChangeDetailSelection) => void;
+}) {
   return (
-    <tr className="border-b border-slate-200 last:border-b-0 dark:border-slate-800/80">
+    <tr
+      onClick={() => onSelect({ change: change.change, commitServer: change.commitServer })}
+      title={`Describe changelist ${change.change} (p4 describe -s)`}
+      className={`cursor-pointer border-b border-slate-200 last:border-b-0 dark:border-slate-800/80 ${
+        selected
+          ? 'bg-indigo-500/10 hover:bg-indigo-500/15 dark:bg-indigo-500/10'
+          : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+      }`}
+    >
       <td className="whitespace-nowrap px-4 py-3">
-        <span className="inline-flex items-center gap-1.5 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
+        <button
+          type="button"
+          onClick={(event) => {
+            // The row already handles the click; stop the double toggle.
+            event.stopPropagation();
+            onSelect({ change: change.change, commitServer: change.commitServer });
+          }}
+          aria-pressed={selected}
+          aria-label={`Describe changelist ${change.change} on ${change.commitServer}`}
+          className="inline-flex items-center gap-1.5 font-mono text-sm font-semibold text-slate-900 hover:text-indigo-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/50 dark:text-slate-100 dark:hover:text-indigo-400"
+        >
           <GitPullRequestArrow className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
           {change.change}
-        </span>
+        </button>
       </td>
       <td className="whitespace-nowrap px-4 py-3">
         <CommitServerBadge commitServer={change.commitServer} />
@@ -104,6 +113,9 @@ export default function ChangesView() {
   // Commit server IDs reported by the topology so quieter servers with no
   // entries in the latest `limit` changelists are still selectable.
   const [topologyServers, setTopologyServers] = useState<string[]>([]);
+  // Selected changelist row for the read-only `p4 describe -s` panel
+  // (composite `(commitServer, change)` identity); `null` closes the panel.
+  const [selectedChange, setSelectedChange] = useState<ChangeDetailSelection | null>(null);
   // Commit server IDs discovered from unfiltered `/api/v1/changes` loads so
   // selecting a single pill never collapses the other options if `/api/v1/topology`
   // fails or resolves slowly.
@@ -313,6 +325,21 @@ export default function ChangesView() {
                     <ChangeRow
                       key={`${change.commitServer}:${change.change}`}
                       change={change}
+                      selected={
+                        selectedChange !== null &&
+                        selectedChange.change === change.change &&
+                        selectedChange.commitServer === change.commitServer
+                      }
+                      onSelect={(selection) => {
+                        // Clicking the selected row again closes the panel.
+                        setSelectedChange((current) =>
+                          current !== null &&
+                          current.change === selection.change &&
+                          current.commitServer === selection.commitServer
+                            ? null
+                            : selection,
+                        );
+                      }}
                     />
                   ))}
                 </tbody>
@@ -326,6 +353,14 @@ export default function ChangesView() {
             </p>
           )}
         </section>
+      )}
+
+      {selectedChange !== null && (
+        <ChangeDetailPanel
+          selection={selectedChange}
+          selectedServers={selectedServers}
+          onClose={() => setSelectedChange(null)}
+        />
       )}
     </div>
   );
