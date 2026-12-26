@@ -250,6 +250,32 @@ pub struct Changelist {
     pub description: String,
 }
 
+/// A read-only per-path summary reported by `p4 -ztag sizes -s`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PathSize {
+    /// Identifier of the commit server this size summary was queried from
+    /// (`ServerID`).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this commit server belongs to;
+    /// `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server this size summary was queried from.
+    pub server_id: String,
+    /// Depot/path spec reported by `p4 -ztag sizes -s` (`path`).
+    pub path: String,
+    /// Total number of files under `path` (`fileCount`).
+    pub file_count: u64,
+    /// Total size in bytes under `path` (`fileSize`).
+    pub file_size: u64,
+    /// Optional block count (`blockCount`), when reported by `p4 sizes`.
+    pub block_count: Option<u64>,
+    /// Optional error message when querying this commit server failed (for
+    /// example insufficient permissions or missing path). When `Some`, other
+    /// commit servers still return normally.
+    pub error: Option<String>,
+}
+
 /// A read-only entry of the Perforce triggers table, as reported by
 /// `p4 -ztag triggers -o`.
 ///
@@ -896,6 +922,48 @@ pub fn validate_depot_name(raw: &str) -> Result<String, P4Error> {
     }
 }
 
+/// Validates and normalizes a user-supplied depot/path spec for `p4 -ztag sizes -s`.
+///
+/// Empty or whitespace-only inputs default to `//...`. Bare depot names such as
+/// `game` normalize to `//game/...`. Flag-like inputs (leading `-`), revision/
+/// wildcard/control characters (`@`, `#`, `%`, whitespace, control chars), and
+/// relative traversal segments (`.` / `..`) are rejected with
+/// [`P4Error::InvalidInput`] so they never reach the `p4` CLI.
+pub fn validate_sizes_path(raw: &str) -> Result<String, P4Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok("//...".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err(P4Error::InvalidInput(format!(
+            "invalid sizes path {raw:?}: path must not start with '-'"
+        )));
+    }
+    let normalized = if trimmed.starts_with("//") {
+        trimmed.to_string()
+    } else {
+        let bare = normalize_depot_filter(trimmed);
+        if bare.is_empty() {
+            return Ok("//...".to_string());
+        }
+        format!("//{bare}/...")
+    };
+    let rest = normalized.strip_prefix("//").unwrap_or("");
+    let bad_segment = rest
+        .split('/')
+        .any(|seg| matches!(seg, "." | "..") || (seg.contains("..") && seg != "..."));
+    let safe_chars = rest
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'));
+    if safe_chars && !bad_segment {
+        Ok(normalized)
+    } else {
+        Err(P4Error::InvalidInput(format!(
+            "invalid sizes path {raw:?}: path must be a valid depot spec without revision or control characters"
+        )))
+    }
+}
+
 /// Validates a `commitGroup` display label before writing it via `p4 property`.
 ///
 /// Labels are trimmed, must be non-empty, at most [`MAX_COMMIT_GROUP_LEN`]
@@ -955,6 +1023,14 @@ pub trait P4Client: Send + Sync {
         depot: Option<&str>,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<Changelist>, P4Error>;
+    /// Queries read-only `p4 -ztag sizes -s <path>` across every configured
+    /// commit server, defaulting to `//...` when `path` is `None`.
+    async fn list_sizes(
+        &self,
+        path: Option<&str>,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<PathSize>, P4Error>;
+
     /// Lists the read-only triggers table (`p4 -ztag triggers -o`) across
     /// every configured commit server, optionally filtered to a set of
     /// commit servers.
@@ -1833,6 +1909,41 @@ mod tests {
         ] {
             assert!(
                 matches!(validate_depot_name(invalid), Err(P4Error::InvalidInput(_))),
+                "{invalid:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_sizes_paths() {
+        assert_eq!(validate_sizes_path("").unwrap(), "//...");
+        assert_eq!(validate_sizes_path("   ").unwrap(), "//...");
+        assert_eq!(validate_sizes_path("//...").unwrap(), "//...");
+        assert_eq!(validate_sizes_path("game").unwrap(), "//game/...");
+        assert_eq!(
+            validate_sizes_path("//game/main/...").unwrap(),
+            "//game/main/..."
+        );
+        assert_eq!(
+            validate_sizes_path("//depot_1/sub-dir/file.txt").unwrap(),
+            "//depot_1/sub-dir/file.txt"
+        );
+
+        for invalid in [
+            "-a",
+            "--all",
+            "//game@1",
+            "//game#have",
+            "//game*",
+            "//game%20/...",
+            "//game /...",
+            "//game/../secret",
+            "//./...",
+            "//..",
+            "//foo..bar/...",
+        ] {
+            assert!(
+                matches!(validate_sizes_path(invalid), Err(P4Error::InvalidInput(_))),
                 "{invalid:?} should be rejected"
             );
         }
