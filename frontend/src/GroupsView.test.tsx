@@ -197,6 +197,66 @@ describe('GroupsView', () => {
     expect(screen.getByText('1 of 2')).toBeInTheDocument();
   });
 
+  it('keeps the legacy group/user search semantics: numeric limits and role badges are not searched', async () => {
+    // The pre-InspectorTable matcher was group/user-oriented: searching a
+    // numeric limit (`100`) or a role badge (`sub-group`) must never match a
+    // row that only carries that value in a non-searchable column.
+    const user = userEvent.setup();
+    mockFetch();
+    render(<GroupsView />);
+
+    await waitFor(() => expect(screen.getByText('eu-devops')).toBeInTheDocument());
+
+    await user.type(screen.getByRole('searchbox', { name: /search perforce groups/i }), '100');
+    expect(
+      await screen.findByText('No groups match the current search or commit server filter.'),
+    ).toBeInTheDocument();
+
+    await user.clear(screen.getByRole('searchbox', { name: /search perforce groups/i }));
+    await user.type(screen.getByRole('searchbox', { name: /search perforce groups/i }), 'sub-group');
+    expect(
+      await screen.findByText('No groups match the current search or commit server filter.'),
+    ).toBeInTheDocument();
+  });
+
+  it('keeps the commit-server attribution column visible while a single-server pill narrows rows', async () => {
+    const user = userEvent.setup();
+    // The filtered request only returns single-server rows: attribution must
+    // not be derived from the (server-filtered) loaded rows.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.startsWith('/api/v1/topology')) {
+          return jsonResponse(makeTopology(['p4-commit-01', 'p4-commit-02']));
+        }
+        if (url.startsWith('/api/v1/groups')) {
+          return url.includes('commitGroup=p4-commit-02')
+            ? jsonResponse([
+                FIXTURE_GROUPS.find((group) => group.commitServer === 'p4-commit-02'),
+              ])
+            : jsonResponse(FIXTURE_GROUPS);
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }) as FetchMock,
+    );
+    render(<GroupsView />);
+
+    await waitFor(() => expect(screen.getByText('gamedevs')).toBeInTheDocument());
+    const table = screen.getByRole('table');
+    expect(within(table).getByText('Commit Server')).toBeInTheDocument();
+
+    // The topology exposes two servers; narrowing to one via the pill must
+    // not hide attribution just because the loaded rows are single-server.
+    await user.click(screen.getByRole('button', { name: 'p4-commit-02' }));
+
+    // The filtered request only carries one server, so the denominator is 1,
+    // yet attribution stays because the unfiltered/topology union spans two.
+    await waitFor(() => expect(screen.getByText('1 of 1')).toBeInTheDocument());
+    expect(screen.getByRole('table')).toBeInTheDocument();
+    expect(screen.getByText('Commit Server')).toBeInTheDocument();
+  });
+
   it('shows the empty state with the super/admin permission hint when no groups are returned', async () => {
     mockFetch(jsonResponse([]));
     render(<GroupsView />);
@@ -204,6 +264,31 @@ describe('GroupsView', () => {
     expect(await screen.findByText('No Perforce groups found.')).toBeInTheDocument();
     expect(screen.getByText(/p4 groups/)).toBeInTheDocument();
     expect(screen.getByText(/super\/admin/)).toBeInTheDocument();
+  });
+
+  it('shows the filtered empty state when a commit server pill excludes every row', async () => {
+    // The loaded dataset has a row (totalRows > 0), but the selected pill
+    // matches none of them client-side: the filtered message must render
+    // instead of the super/admin empty state, and the `0 of 1` denominator
+    // must stay intact.
+    mockFetch(
+      jsonResponse([makeGroup({ commitServer: 'p4-commit-01', group: 'gamedevs' })]),
+    );
+    const user = userEvent.setup();
+    render(<GroupsView />);
+
+    await waitFor(() => expect(screen.getByText('gamedevs')).toBeInTheDocument());
+    expect(screen.getByText('1 of 1')).toBeInTheDocument();
+
+    // The topology exposes p4-commit-02 as a selectable pill even though no
+    // loaded group belongs to it; selecting it excludes every visible row.
+    await user.click(screen.getByRole('button', { name: 'p4-commit-02' }));
+
+    expect(
+      await screen.findByText('No groups match the current search or commit server filter.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('No Perforce groups found.')).not.toBeInTheDocument();
+    expect(screen.getByText('0 of 1')).toBeInTheDocument();
   });
 
   it('shows an error banner when the groups endpoint fails', async () => {
