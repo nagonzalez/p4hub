@@ -35,6 +35,7 @@ import SizesView from './SizesView';
 import GroupsView from './GroupsView';
 import LicenseView from './LicenseView';
 import MonitorView from './MonitorView';
+import OpenedView from './OpenedView';
 import ProtectView from './ProtectView';
 import TriggersView from './TriggersView';
 import UpgradesView from './UpgradesView';
@@ -86,7 +87,8 @@ type Tab =
   | 'clients'
   | 'users'
   | 'sizes'
-  | 'groups';
+  | 'groups'
+  | 'opened';
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'topology', label: 'Topology' },
@@ -101,6 +103,7 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'users', label: 'Users' },
   { id: 'sizes', label: 'Sizes' },
   { id: 'groups', label: 'Groups' },
+  { id: 'opened', label: 'Opened Files' },
 ];
 
 const ROLE_ICON: Record<ServerRole, typeof Server> = {
@@ -909,6 +912,7 @@ export default function App() {
         {tab === 'users' && <UsersView />}
         {tab === 'sizes' && <SizesView />}
         {tab === 'groups' && <GroupsView />}
+        {tab === 'opened' && <OpenedView />}
       </main>
     </div>
   );

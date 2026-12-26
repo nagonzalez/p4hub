@@ -3,6 +3,7 @@ import type {
   ClientWorkspace,
   License,
   MonitorProcess,
+  OpenedFile,
   P4Group,
   P4User,
   PathSize,
@@ -218,6 +219,26 @@ export function groupMatchesQuery(group: P4Group, query: string): boolean {
   return (
     group.group.toLowerCase().includes(needle) ||
     (group.user?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/**
+ * Case-insensitive opened-file search across the depot path, changelist,
+ * client, user, host, action, changelist description, and head action.
+ */
+export function openedMatchesQuery(opened: OpenedFile, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    opened.depotFile.toLowerCase().includes(needle) ||
+    opened.change.toLowerCase().includes(needle) ||
+    opened.client.toLowerCase().includes(needle) ||
+    opened.user.toLowerCase().includes(needle) ||
+    (opened.host?.toLowerCase().includes(needle) ?? false) ||
+    opened.action.toLowerCase().includes(needle) ||
+    (opened.description?.toLowerCase().includes(needle) ?? false) ||
+    (opened.headAction?.toLowerCase().includes(needle) ?? false)
   );
 }
 

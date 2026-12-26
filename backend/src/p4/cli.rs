@@ -2,12 +2,13 @@ use std::collections::{HashMap, HashSet};
 use tokio::process::Command;
 
 use super::{
-    commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
-    sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
-    validate_commit_group_label, validate_depot_name, validate_sizes_path, Changelist,
-    ClientWorkspace, Depot, HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult,
-    Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
+    commit_server_matches, normalize_depot_filter, opened_file_matches_filter,
+    sort_changelists_newest_first, sort_monitors_newest_first, stamp_commit_groups,
+    summarize_servers, validate_commit_group_label, validate_depot_name, validate_sizes_path,
+    Changelist, ClientWorkspace, Depot, HealthStatus, License, MonitorProcess, OpenedFile,
+    P4Client, P4Error, P4Group, P4User, PathSize, ProtectEntry, ProtectTable, ServerNode,
+    ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep,
+    COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -1469,6 +1470,46 @@ pub fn group_from_record(record: &HashMap<String, String>) -> Option<P4Group> {
     })
 }
 
+/// Maps one `p4 -ztag opened -a` record onto a typed [`OpenedFile`],
+/// preserving every field reported by real `p4 -ztag opened -a` output:
+/// `change`, `client`, `user`, `host`, `description`, `depotFile`, `headRev`,
+/// `headAction`, `headTime`, and `action`. Real servers omit some fields
+/// under some conditions (the default changelist has no `description`; a file
+/// without a head revision omits `headRev`/`headAction`/`headTime`), so those
+/// stay optional. Records without a `depotFile` path are skipped.
+/// [`OpenedFile::commit_server`] is stamped by the multi-commit fan-out in
+/// [`P4Client::list_opened`](super::P4Client::list_opened).
+pub fn opened_file_from_record(record: &HashMap<String, String>) -> Option<OpenedFile> {
+    let depot_file = ztag_field(record, &["depotFile", "DepotFile", "depot_file"])?.to_string();
+    Some(OpenedFile {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        change: ztag_field(record, &["change", "Change"])
+            .unwrap_or("default")
+            .to_string(),
+        client: ztag_field(record, &["client", "Client"])
+            .unwrap_or_default()
+            .to_string(),
+        user: ztag_field(record, &["user", "User"])
+            .unwrap_or_default()
+            .to_string(),
+        host: ztag_field(record, &["host", "Host"]).map(str::to_string),
+        depot_file,
+        action: ztag_field(record, &["action", "Action"])
+            .unwrap_or_default()
+            .to_string(),
+        description: ztag_field(record, &["description", "Description", "desc"])
+            .map(str::to_string),
+        head_rev: ztag_field(record, &["headRev", "HeadRev", "headrev"])
+            .and_then(|rev| rev.parse::<i64>().ok()),
+        head_action: ztag_field(record, &["headAction", "HeadAction", "headaction"])
+            .map(str::to_string),
+        head_time: ztag_field(record, &["headTime", "HeadTime", "headtime"])
+            .and_then(|time| time.parse::<i64>().ok()),
+    })
+}
+
 /// True when `version` carries a real server version rather than the
 /// `"unknown"` placeholder (or an empty value) reported before a
 /// `p4 -ztag info` enrichment ran.
@@ -2379,6 +2420,105 @@ impl P4Client for CliP4Client {
         Ok(groups)
     }
 
+    /// Runs the strictly read-only `p4 -ztag opened -a` concurrently across
+    /// every configured commit server (Parallelize-First) and merges the
+    /// results, tagging each open file with the `ServerID` of the connection
+    /// it came from.
+    ///
+    /// The invocation is plain `p4 -ztag opened -a` with no interactive or
+    /// mutating flags; the optional `path` / `user` filters are applied
+    /// through the shared [`opened_file_matches_filter`] helper so every
+    /// provider matches identically, and `limit` caps the merged list. A
+    /// server that fails (including permission denials on installations that
+    /// restrict `p4 opened -a`) is logged and skipped rather than failing the
+    /// whole request, so one server never hides the other commit servers'
+    /// opens.
+    async fn list_opened(
+        &self,
+        path: Option<&str>,
+        user: Option<&str>,
+        limit: Option<usize>,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<OpenedFile>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            queries.spawn(async move {
+                let outcome = client
+                    .run_ztag(target.port.as_deref(), &["opened", "-a"])
+                    .await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(
+                joined.map_err(|err| {
+                    P4Error::CommandFailed(format!("p4 opened probe failed: {err}"))
+                })?,
+            );
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut opened = Vec::new();
+        let mut seen = HashSet::new();
+        for (_, target, outcome) in ordered {
+            let records = match outcome {
+                Ok(records) => records,
+                Err(err) => {
+                    // Per-server failures (including permission denials on
+                    // locked-down installations) must not break the other
+                    // commit servers: log and skip.
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag opened -a failed; skipping this commit server"
+                    );
+                    continue;
+                }
+            };
+            for record in &records {
+                let Some(mut file) = opened_file_from_record(record) else {
+                    continue;
+                };
+                file.commit_server.clone_from(&target.id);
+                file.commit_group.clone_from(&target.commit_group);
+                file.server_id.clone_from(&target.id);
+                if !opened_file_matches_filter(&file, path, user) {
+                    continue;
+                }
+                // One server reports each (client, file, action, changelist)
+                // open exactly once; other commit servers legitimately report
+                // the same paths.
+                if seen.insert((
+                    target.id.clone(),
+                    file.client.clone(),
+                    file.depot_file.clone(),
+                    file.action.clone(),
+                    file.change.clone(),
+                )) {
+                    opened.push(file);
+                }
+            }
+        }
+        if let Some(limit) = limit {
+            opened.truncate(limit);
+        }
+        Ok(opened)
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -2484,11 +2624,11 @@ mod tests {
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
         depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
         license_from_record, merge_licenses, monitor_from_record, node_from_info,
-        parse_protect_entry, parse_ztag, path_size_from_record, protect_table_from_record,
-        resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
-        server_role_from_services, server_role_from_type, stream_from_record, trigger_from_entry,
-        triggers_from_record, upgrade_from_record, user_from_record, CommitServerTarget,
-        HealthStatus, ServerRole,
+        opened_file_from_record, parse_protect_entry, parse_ztag, path_size_from_record,
+        protect_table_from_record, resolve_commit_group_target, server_node_from_record,
+        server_role_from_service_token, server_role_from_services, server_role_from_type,
+        stream_from_record, trigger_from_entry, triggers_from_record, upgrade_from_record,
+        user_from_record, CommitServerTarget, HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -3750,6 +3890,73 @@ Reviewed-by: QA. Fixes #4812.
     fn group_from_record_skips_records_without_a_group_name() {
         let record = HashMap::from([("maxResults".to_string(), "50000".to_string())]);
         assert!(group_from_record(&record).is_none());
+    }
+
+    /// Realistic `p4 -ztag opened -a` fixture shaped like verbatim server
+    /// output: one fully populated open (numbered changelist with a multiline
+    /// `description` and head-revision fields) and one default-changelist open
+    /// omitting the optional `description` and head fields the way real
+    /// servers do.
+    const OPENED_FIXTURE: &str = "\
+... change 48233
+... client alice_game_ws
+... user alice
+... host alice-workstation
+... description Add player tuning values.
+\tTuned jump height and friction.
+... depotFile //game/main/Config/Player.ini
+... headRev 4
+... headAction edit
+... headTime 1740000000
+... action add
+
+... change default
+... client bob_tools_ws
+... user bob
+... host bob-laptop
+... depotFile //tools/build/Makefile
+... action edit
+";
+
+    #[test]
+    fn parses_ztag_opened_file_records() {
+        let records = parse_ztag(OPENED_FIXTURE);
+        assert_eq!(records.len(), 2);
+
+        let alice = opened_file_from_record(&records[0]).expect("alice open");
+        assert_eq!(alice.change, "48233");
+        assert_eq!(alice.client, "alice_game_ws");
+        assert_eq!(alice.user, "alice");
+        assert_eq!(alice.host.as_deref(), Some("alice-workstation"));
+        assert_eq!(alice.depot_file, "//game/main/Config/Player.ini");
+        assert_eq!(alice.action, "add");
+        assert_eq!(
+            alice.description.as_deref(),
+            Some("Add player tuning values.\nTuned jump height and friction.")
+        );
+        assert_eq!(alice.head_rev, Some(4));
+        assert_eq!(alice.head_action.as_deref(), Some("edit"));
+        assert_eq!(alice.head_time, Some(1_740_000_000));
+
+        // Optional fields real servers omit (default changelist, no head
+        // revision) stay `None` instead of failing the record.
+        let bob = opened_file_from_record(&records[1]).expect("bob open");
+        assert_eq!(bob.change, "default");
+        assert_eq!(bob.client, "bob_tools_ws");
+        assert_eq!(bob.user, "bob");
+        assert_eq!(bob.host.as_deref(), Some("bob-laptop"));
+        assert_eq!(bob.depot_file, "//tools/build/Makefile");
+        assert_eq!(bob.action, "edit");
+        assert_eq!(bob.description, None);
+        assert_eq!(bob.head_rev, None);
+        assert_eq!(bob.head_action, None);
+        assert_eq!(bob.head_time, None);
+    }
+
+    #[test]
+    fn opened_file_from_record_skips_records_without_a_depot_file() {
+        let record = HashMap::from([("client".to_string(), "alice_ws".to_string())]);
+        assert!(opened_file_from_record(&record).is_none());
     }
 
     /// Realistic `p4 -ztag servers` fixture: one commit server, one edge, one
@@ -5179,6 +5386,172 @@ esac"#,
             let users = client.list_users(None).await.expect("users");
             let users: Vec<&str> = users.iter().map(|user| user.user.as_str()).collect();
             assert_eq!(users, vec!["alice"]);
+        }
+
+        /// `list_opened` shells out to the strictly read-only
+        /// `p4 -ztag opened -a` on every configured commit server, tagging
+        /// each open with the `ServerID` of the connection it came from,
+        /// preserving the full field set, and honoring the `path` / `user`
+        /// filters and `commitServer` narrowing. The fake script only answers
+        /// the exact `-ztag opened -a` invocation, so any interactive or
+        /// mutating flag would make the command fail the test.
+        #[tokio::test]
+        async fn list_opened_fans_out_read_only_and_applies_filters() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "opened-fanout",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*"-ztag opened -a"*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... change default' '... client alice_game_ws' '... user alice' \
+    '... Host alice-workstation' '... depotFile //game/main/Source/Player.cpp' \
+    '... headRev 12' '... headAction edit' '... headTime 1740000000' \
+    '... action edit' \
+    '... change 48233' '... client alice_game_ws' '... user alice' \
+    '... Host alice-workstation' '... Description Add player tuning.' \
+    '... depotFile //game/main/Config/Player.ini' '... action add' ;;
+  *) printf '%s\n' \
+    '... change default' '... client franz_tools_ws' '... user franz' \
+    '... Host franz-mbp' '... depotFile //tools/build/Makefile' \
+    '... headRev 7' '... headAction edit' '... headTime 1739900000' \
+    '... action edit' ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let opened = client
+                .list_opened(None, None, None, None)
+                .await
+                .expect("opened");
+            let opened_view: Vec<(&str, &str)> = opened
+                .iter()
+                .map(|file| (file.depot_file.as_str(), file.commit_server.as_str()))
+                .collect();
+            // Results are re-ordered by configured port index, so commit-a's
+            // opens always precede commit-b's regardless of completion order.
+            assert_eq!(
+                opened_view,
+                vec![
+                    ("//game/main/Source/Player.cpp", "commit-a"),
+                    ("//game/main/Config/Player.ini", "commit-a"),
+                    ("//tools/build/Makefile", "commit-b"),
+                ]
+            );
+
+            // The complete `p4 -ztag opened -a` field set survives parsing.
+            let edit = opened
+                .iter()
+                .find(|file| file.depot_file == "//game/main/Source/Player.cpp")
+                .cloned()
+                .expect("alice edit");
+            assert_eq!(edit.change, "default");
+            assert_eq!(edit.client, "alice_game_ws");
+            assert_eq!(edit.user, "alice");
+            assert_eq!(edit.host.as_deref(), Some("alice-workstation"));
+            assert_eq!(edit.action, "edit");
+            assert_eq!(edit.description, None);
+            assert_eq!(edit.head_rev, Some(12));
+            assert_eq!(edit.head_action.as_deref(), Some("edit"));
+            assert_eq!(edit.head_time, Some(1_740_000_000));
+            // Composite commit-server identity is stamped per connection.
+            assert_eq!(edit.commit_group, "commit-a");
+            assert_eq!(edit.server_id, "commit-a");
+
+            // Optional fields a never-submitted add omits stay `None`.
+            let add = opened
+                .iter()
+                .find(|file| file.depot_file == "//game/main/Config/Player.ini")
+                .cloned()
+                .expect("alice add");
+            assert_eq!(add.change, "48233");
+            assert_eq!(add.description.as_deref(), Some("Add player tuning."));
+            assert_eq!(add.head_rev, None);
+            assert_eq!(add.head_action, None);
+            assert_eq!(add.head_time, None);
+
+            // `path` and `user` filters narrow the merged list; `limit` caps it.
+            let game = client
+                .list_opened(Some("//game/main/..."), None, None, None)
+                .await
+                .expect("path-filtered opened");
+            assert_eq!(game.len(), 2);
+            let franz = client
+                .list_opened(None, Some("FRANZ"), None, None)
+                .await
+                .expect("user-filtered opened");
+            assert_eq!(franz.len(), 1);
+            assert_eq!(franz[0].depot_file, "//tools/build/Makefile");
+            let limited = client
+                .list_opened(None, None, Some(2), None)
+                .await
+                .expect("limited opened");
+            assert_eq!(limited.len(), 2);
+
+            // `commitServer` filters narrow the fan-out; an empty filter list
+            // and unknown identifiers match nothing.
+            let filtered = client
+                .list_opened(None, None, None, Some(&filters("commit-b")))
+                .await
+                .expect("filtered opened");
+            let files: Vec<&str> = filtered
+                .iter()
+                .map(|file| file.depot_file.as_str())
+                .collect();
+            assert_eq!(files, vec!["//tools/build/Makefile"]);
+            assert!(client
+                .list_opened(None, None, None, Some(&[]))
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(client
+                .list_opened(None, None, None, Some(&filters("commit-zzz")))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        /// A commit server that denies `p4 opened -a` (protected installation
+        /// restricted to `super`/`admin` users) must not fail the whole
+        /// request: the other commit servers' opens are still returned.
+        #[tokio::test]
+        async fn list_opened_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "opened-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*opened*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... change default' '... client alice_game_ws' '... user alice' \
+    '... depotFile //game/main/Source/Player.cpp' '... action edit' ;;
+  *) echo 'User not authorized to run this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let opened = client
+                .list_opened(None, None, None, None)
+                .await
+                .expect("opened");
+            let files: Vec<&str> = opened.iter().map(|file| file.depot_file.as_str()).collect();
+            assert_eq!(files, vec!["//game/main/Source/Player.cpp"]);
         }
 
         /// `list_clients` shells out to `p4 -ztag clients` on every configured

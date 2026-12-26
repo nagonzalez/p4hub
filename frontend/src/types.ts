@@ -436,3 +436,41 @@ export interface P4Group {
   user: string | null;
 }
 
+/**
+ * A Perforce file currently opened in a client workspace, as reported by the
+ * strictly read-only `p4 -ztag opened -a` command.
+ *
+ * Mirrors the complete field set real `p4 -ztag opened -a` output reports;
+ * `null` fields are those real servers omit under some conditions (the
+ * default changelist has no description; a file without a head revision
+ * omits `headRev`/`headAction`/`headTime`).
+ */
+export interface OpenedFile {
+  /** Identifier of the commit server that reported this open (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this open's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server that reported this open. */
+  serverId: string;
+  /** Changelist holding this open: `default` for the default changelist, otherwise the numbered changelist. */
+  change: string;
+  /** Client workspace holding the open. */
+  client: string;
+  /** User who opened the file. */
+  user: string;
+  /** Client workspace host; `null` when the server omits it. */
+  host: string | null;
+  /** Depot file path, e.g. `//game/main/Source/Player.cpp`. */
+  depotFile: string;
+  /** Raw file action as reported by p4: `add`, `edit`, `delete`, `branch`, `move/add`, `integrate`, ... */
+  action: string;
+  /** Description of the changelist holding this open (multiline-safe); `null` for the default changelist. */
+  description: string | null;
+  /** Latest revision in the depot; `null` when the file has no head revision. */
+  headRev: number | null;
+  /** Latest action taken on the file in the depot; `null` when not reported. */
+  headAction: string | null;
+  /** Unix epoch seconds of the latest depot revision; `null` when not reported. */
+  headTime: number | null;
+}
+

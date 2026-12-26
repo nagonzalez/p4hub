@@ -738,6 +738,93 @@ curl "http://localhost:8080/api/v1/upgrades?refresh=true"
 
 ---
 
+## `GET /api/v1/opened`
+
+Lists files currently opened in client workspaces (backed by the strictly
+read-only `p4 -ztag opened -a`, never invoking interactive or mutating flags)
+across every configured commit server, optionally filtered by file spec,
+user, commit server, and a maximum result count. A commit server that denies
+`p4 opened -a` (protected installations restrict it to `super`/`admin` users)
+is skipped without failing the request, so one server never hides the other
+commit servers' opens.
+
+**Query parameters**
+
+| Parameter      | Type   | Required | Description                                                              |
+|----------------|--------|----------|--------------------------------------------------------------------------|
+| `path`         | string | no       | Perforce file spec filter, e.g. `//game/main/...`. Matched as a case-insensitive depot-path prefix; must start with `//` and contain only path characters. Omit to list opens across every depot. |
+| `user`         | string | no       | User filter (case-insensitive exact match), e.g. `alice`. Omit to list opens by every user. |
+| `max`          | int    | no       | Maximum opened files after the cross-server merge, capped at `1000`. `max=0` returns `400 Bad Request`. Omit for the full merged list. |
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
+| `refresh`      | bool   | no       | `true` bypasses the cache read and refreshes the entry (also accepts `1`/`yes`). |
+
+Invalid input returns `400 Bad Request`: `max=0`, and a `path` filter that does not start with `//` or contains disallowed characters (whitespace, `@`/`#`/`%` specifiers, quotes, relative `.`/`..` segments).
+
+**Example request**
+
+```bash
+curl "http://localhost:8080/api/v1/opened"
+curl "http://localhost:8080/api/v1/opened?path=//game/main/...&user=alice"
+curl "http://localhost:8080/api/v1/opened?commitServer=commit-eu-central&max=50"
+```
+
+**Example response** — `200 OK`
+
+```json
+[
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "change": "default",
+    "client": "alice_game_ws",
+    "user": "alice",
+    "host": "alice-workstation",
+    "depotFile": "//game/main/Source/Player.cpp",
+    "action": "edit",
+    "description": null,
+    "headRev": 12,
+    "headAction": "edit",
+    "headTime": 1740000000
+  },
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "change": "48233",
+    "client": "alice_game_ws",
+    "user": "alice",
+    "host": "alice-workstation",
+    "depotFile": "//game/main/Config/Player.ini",
+    "action": "add",
+    "description": "Add player tuning values.",
+    "headRev": null,
+    "headAction": null,
+    "headTime": null
+  }
+]
+```
+
+`OpenedFile` fields (mirroring the real `p4 -ztag opened -a` field set):
+
+| Field          | Type            | Description                                                        |
+|----------------|-----------------|--------------------------------------------------------------------|
+| `commitServer` | string          | Identifier of the commit server reporting this open (`ServerID`).    |
+| `commitGroup`  | string          | Commit group (commit root `ServerID`) the commit server belongs to. |
+| `serverId`     | string          | `ServerID` of the reporting commit server.                          |
+| `change`       | string          | Changelist holding the open: `default` for the default changelist, otherwise the numbered changelist. |
+| `client`       | string          | Client workspace holding the open.                                  |
+| `user`         | string          | User who opened the file.                                           |
+| `host`         | string \| null  | Client workspace host; `null` when the server omits it.             |
+| `depotFile`    | string          | Depot file path, e.g. `//game/main/Source/Player.cpp`.              |
+| `action`       | string          | Raw p4 action: `add`, `edit`, `delete`, `branch`, `move/add`, `integrate`, ... |
+| `description`  | string \| null  | Changelist description (multiline-safe); `null` for the default changelist. |
+| `headRev`      | integer \| null | Latest revision in the depot; `null` when the file has no head revision. |
+| `headAction`   | string \| null  | Latest depot action; `null` when not reported.                      |
+| `headTime`     | integer \| null | Unix epoch seconds of the latest depot revision; `null` when not reported. |
+
+---
+
 ## Endpoint summary
 
 | Method | Path                 | Description                                  |
@@ -747,6 +834,7 @@ curl "http://localhost:8080/api/v1/upgrades?refresh=true"
 | GET    | `/api/v1/depots`     | Depots across all commit servers, with `?commitServer=` filter. |
 | GET    | `/api/v1/streams`    | Streams, with `?depot=` and `?commitServer=` filters. |
 | GET    | `/api/v1/changes`    | Recent changelists, with `?limit=`, `?depot=`, and `?commitServer=` filters. |
+| GET    | `/api/v1/opened`     | Files opened in client workspaces (read-only `p4 opened -a`), with `?path=`, `?user=`, `?max=`, and `?commitServer=` filters. |
 | GET    | `/api/v1/triggers`   | Read-only triggers table, with `?commitServer=`, `?commitGroup=`, and `?refresh=` filters. |
 | GET    | `/api/v1/license`    | Read-only merged license spec and usage per commit server, with `?commitServer=` filter. |
 | GET    | `/api/v1/monitor`    | Monitored server processes (read-only `p4 monitor show`), with `?commitServer=` filter. |

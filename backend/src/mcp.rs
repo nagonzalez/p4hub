@@ -2,8 +2,8 @@ use axum::{extract::State, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::api::{AppState, DEFAULT_CHANGES_LIMIT, MAX_CHANGES_LIMIT};
-use crate::p4::{normalize_commit_server_filters, P4Client, P4Error};
+use crate::api::{AppState, DEFAULT_CHANGES_LIMIT, MAX_CHANGES_LIMIT, MAX_OPENED_LIMIT};
+use crate::p4::{normalize_commit_server_filters, validate_opened_file_filter, P4Client, P4Error};
 
 /// Reads an optional string tool argument.
 ///
@@ -277,6 +277,31 @@ pub async fn handle_mcp(
                         "inputSchema": {
                             "type": "object",
                             "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "name": "p4_list_opened",
+                        "description": "List files currently opened in client workspaces across every configured commit server (strictly read-only p4 opened -a query), each attributed to the commit server that reported it, with the changelist (default or numbered), client, user, optional host, depot file, raw action, multiline-safe changelist description, and optional head revision/action/time fields.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": {
+                                    "type": "string",
+                                    "description": "Optional Perforce file spec filter matched as a case-insensitive depot-path prefix, e.g. \"//game/main/...\" or \"//game/main/Source/Player.cpp\". Must start with // and contain only path characters. Omit to list opens across every depot."
+                                },
+                                "user": {
+                                    "type": "string",
+                                    "description": "Optional user filter (case-insensitive exact match), e.g. \"alice\". Omit to list opens by every user."
+                                },
+                                "max": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "description": "Maximum number of opened files to return after the cross-server merge (capped at 1000). Omit for the full merged list."
+                                },
                                 "commitServer": commit_server_schema(),
                                 "commitGroup": commit_group_schema()
                             },
@@ -692,6 +717,97 @@ pub async fn handle_mcp(
                             ))
                         }
                         Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
+                "p4_list_opened" => {
+                    let args = req.params.get("arguments");
+                    // Enforce the advertised schema: a non-string `path`,
+                    // `user`, `commitServer`, or `commitGroup` must be
+                    // rejected instead of silently coerced to `None` (which
+                    // would skip the filter).
+                    let path = match string_argument(args, "path") {
+                        Ok(path) => path,
+                        Err(()) => {
+                            return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'path' must be a string",
+                            ))
+                        }
+                    };
+                    let user = match string_argument(args, "user") {
+                        Ok(user) => user,
+                        Err(()) => {
+                            return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'user' must be a string",
+                            ))
+                        }
+                    };
+                    let commit_servers =
+                        match commit_server_argument(args) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    // Validate the file spec like the REST handler so a
+                    // malformed filter is a client error (-32602), never a
+                    // p4 fault.
+                    let path = match path.map(str::trim).filter(|path| !path.is_empty()) {
+                        Some(raw) => match validate_opened_file_filter(raw) {
+                            Ok(valid) => Some(valid),
+                            Err(err) => {
+                                return Json(JsonRpcResponse::err(id, -32602, err.to_string()))
+                            }
+                        },
+                        None => None,
+                    };
+                    // Enforce the advertised `minimum: 1` schema and reject
+                    // non-integer values instead of silently defaulting.
+                    // Clamp on `u64` first so oversized values are capped
+                    // identically on 32- and 64-bit targets.
+                    let max = match args.and_then(|args| args.get("max")) {
+                        None => None,
+                        Some(value) => match value.as_u64() {
+                            Some(max) if max >= 1 => {
+                                Some(max.min(MAX_OPENED_LIMIT as u64) as usize)
+                            }
+                            _ => {
+                                return Json(JsonRpcResponse::err(
+                                    id,
+                                    -32602,
+                                    "Invalid params: 'max' must be an integer >= 1",
+                                ))
+                            }
+                        },
+                    };
+                    match state
+                        .p4
+                        .list_opened(path.as_deref(), user, max, commit_servers.as_deref())
+                        .await
+                    {
+                        Ok(opened) => {
+                            let text = serde_json::to_string_pretty(&opened).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(
+                            id,
+                            match err {
+                                // Invalid arguments are client errors, not p4 faults.
+                                P4Error::InvalidInput(_) => -32602,
+                                _ => -32000,
+                            },
+                            err.to_string(),
+                        )),
                     }
                 }
                 "p4_set_commit_group" => {

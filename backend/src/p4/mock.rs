@@ -4,12 +4,12 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 
 use super::{
-    commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
-    sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
-    validate_depot_name, validate_sizes_path, Changelist, ClientWorkspace, Depot, HealthStatus,
-    License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectEntry,
-    ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep, COMMIT_GROUP_PROPERTY,
+    commit_server_matches, normalize_depot_filter, opened_file_matches_filter,
+    sort_changelists_newest_first, sort_monitors_newest_first, summarize_servers,
+    validate_commit_group_label, validate_depot_name, validate_sizes_path, Changelist,
+    ClientWorkspace, Depot, HealthStatus, License, MonitorProcess, OpenedFile, P4Client, P4Error,
+    P4Group, P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole,
+    SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -1042,6 +1042,121 @@ fn mock_groups() -> Vec<P4Group> {
     ]
 }
 
+/// Realistic Perforce opens spanning both mock commit servers, mirroring the
+/// complete `p4 -ztag opened -a` field set: default- and numbered-changelist
+/// opens across `edit`, `add`, `delete`, and `integrate` actions. A never-
+/// submitted `add` omits the head-revision fields and the default
+/// changelist omits the `description`, the way real servers do.
+fn mock_opened() -> Vec<OpenedFile> {
+    vec![
+        OpenedFile {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            change: "default".into(),
+            client: "alice_game_ws".into(),
+            user: "alice".into(),
+            host: Some("alice-workstation".into()),
+            depot_file: "//game/main/Source/Player.cpp".into(),
+            action: "edit".into(),
+            description: None,
+            head_rev: Some(12),
+            head_action: Some("edit".into()),
+            head_time: Some(1_740_000_000),
+        },
+        OpenedFile {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            change: "48233".into(),
+            client: "alice_game_ws".into(),
+            user: "alice".into(),
+            host: Some("alice-workstation".into()),
+            depot_file: "//game/main/Config/Player.ini".into(),
+            action: "add".into(),
+            description: Some("Add player tuning values.".into()),
+            head_rev: None,
+            head_action: None,
+            head_time: None,
+        },
+        OpenedFile {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            change: "48233".into(),
+            client: "bob_tools_ws".into(),
+            user: "bob".into(),
+            host: Some("bob-laptop".into()),
+            depot_file: "//tools/build/Makefile".into(),
+            action: "edit".into(),
+            description: Some("Retune the build for player config.".into()),
+            head_rev: Some(7),
+            head_action: Some("edit".into()),
+            head_time: Some(1_739_900_000),
+        },
+        OpenedFile {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            change: "48231".into(),
+            client: "bob_tools_ws".into(),
+            user: "bob".into(),
+            host: Some("bob-laptop".into()),
+            depot_file: "//game/main/Source/Shared.h".into(),
+            action: "integrate".into(),
+            description: None,
+            head_rev: Some(3),
+            head_action: Some("edit".into()),
+            head_time: Some(1_739_800_000),
+        },
+        OpenedFile {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            change: "default".into(),
+            client: "franz_spec_ws".into(),
+            user: "franz".into(),
+            host: Some("franz-workstation".into()),
+            depot_file: "//spec/main/Jenkinsfile".into(),
+            action: "edit".into(),
+            description: None,
+            head_rev: Some(3),
+            head_action: Some("edit".into()),
+            head_time: Some(1_739_700_000),
+        },
+        OpenedFile {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            change: "48229".into(),
+            client: "franz_spec_ws".into(),
+            user: "franz".into(),
+            host: Some("franz-workstation".into()),
+            depot_file: "//spec/main/docs/release-notes.md".into(),
+            action: "add".into(),
+            description: Some("Document the 2025.2 release.".into()),
+            head_rev: None,
+            head_action: None,
+            head_time: None,
+        },
+        OpenedFile {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            change: "default".into(),
+            client: "dan_partner_ws".into(),
+            user: "dan".into(),
+            host: Some("dan-workstation".into()),
+            depot_file: "//partner/main/README.md".into(),
+            action: "delete".into(),
+            description: None,
+            head_rev: Some(9),
+            head_action: Some("edit".into()),
+            head_time: Some(1_739_600_000),
+        },
+    ]
+}
+
 /// Realistic Perforce users spanning both mock commit servers, mirroring the
 /// complete `p4 -ztag users` field set. Human users match the changelist
 /// authors above; service/monitor accounts omit the optional `email` and
@@ -1572,6 +1687,31 @@ impl P4Client for MockP4Client {
             .collect())
     }
 
+    async fn list_opened(
+        &self,
+        path: Option<&str>,
+        user: Option<&str>,
+        limit: Option<usize>,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<OpenedFile>, P4Error> {
+        // Mirror the CLI provider: strictly read-only across every commit
+        // server, the path/user filters go through the shared matcher, and
+        // limit caps the merged cross-server list.
+        let mut opened: Vec<OpenedFile> = mock_opened()
+            .into_iter()
+            .filter(|file| self.matches_filter(&file.commit_server, commit_servers))
+            .filter(|file| opened_file_matches_filter(file, path, user))
+            .map(|mut file| {
+                file.commit_group = self.commit_group_for(&file.commit_server);
+                file
+            })
+            .collect();
+        if let Some(limit) = limit {
+            opened.truncate(limit);
+        }
+        Ok(opened)
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -2026,6 +2166,117 @@ mod tests {
             .is_empty());
         // An empty filter list matches nothing.
         assert!(client.list_groups(Some(&[])).await.unwrap().is_empty());
+    }
+
+    /// Every mock opened file is attributed to one of the two mock commit
+    /// servers, carries the full `p4 -ztag opened -a` field set (including
+    /// the optional fields the default changelist and never-submitted adds
+    /// omit), and answers to `commitServer` filters spelled either as the
+    /// `ServerID` or the `p4` server name.
+    #[tokio::test]
+    async fn mock_opened_files_are_attributed_and_filtered() {
+        let client = MockP4Client::default();
+        let opened = client
+            .list_opened(None, None, None, None)
+            .await
+            .expect("opened files");
+        assert_eq!(opened.len(), 7);
+        for file in &opened {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == file.commit_server),
+                "unattributed open {}",
+                file.depot_file
+            );
+            assert_eq!(file.commit_group, file.commit_server);
+            assert_eq!(file.server_id, file.commit_server);
+        }
+
+        // A fully populated open keeps every reported field; a never-submitted
+        // add omits the head-revision fields and the default changelist
+        // omits the description.
+        let edit = opened
+            .iter()
+            .find(|file| file.depot_file == "//game/main/Source/Player.cpp")
+            .expect("alice edit");
+        assert_eq!(edit.change, "default");
+        assert_eq!(edit.user, "alice");
+        assert_eq!(edit.action, "edit");
+        assert_eq!(edit.description, None);
+        assert_eq!(edit.head_rev, Some(12));
+        assert_eq!(edit.head_action.as_deref(), Some("edit"));
+        assert_eq!(edit.head_time, Some(1_740_000_000));
+
+        let add = opened
+            .iter()
+            .find(|file| file.depot_file == "//spec/main/docs/release-notes.md")
+            .expect("franz add");
+        assert_eq!(add.change, "48229");
+        assert_eq!(
+            add.description.as_deref(),
+            Some("Document the 2025.2 release.")
+        );
+        assert_eq!(add.head_rev, None);
+        assert_eq!(add.head_action, None);
+        assert_eq!(add.head_time, None);
+
+        // `commitServer` filters narrow to the matching commit servers.
+        let us_west = client
+            .list_opened(None, None, None, filters(Some("commit-us-west")).as_deref())
+            .await
+            .expect("filtered opened");
+        assert_eq!(us_west.len(), 4);
+        assert!(us_west
+            .iter()
+            .all(|file| file.commit_server == COMMIT_US_WEST));
+
+        let by_p4_name = client
+            .list_opened(None, None, None, filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("filtered opened");
+        assert_eq!(by_p4_name.len(), 3);
+        assert!(by_p4_name
+            .iter()
+            .all(|file| file.commit_server == COMMIT_EU_CENTRAL));
+
+        // The path filter matches depot-path prefixes (with or without the
+        // trailing `/...` wildcard); the user filter is case-insensitive.
+        let game = client
+            .list_opened(Some("//game/main/..."), None, None, None)
+            .await
+            .expect("path-filtered opened");
+        assert_eq!(game.len(), 3);
+        assert!(game
+            .iter()
+            .all(|file| file.depot_file.starts_with("//game/main/")));
+
+        let alice = client
+            .list_opened(None, Some("ALICE"), None, None)
+            .await
+            .expect("user-filtered opened");
+        assert_eq!(alice.len(), 2);
+        assert!(alice.iter().all(|file| file.user == "alice"));
+
+        // `limit` caps the merged cross-server list.
+        let limited = client
+            .list_opened(None, None, Some(2), None)
+            .await
+            .expect("limited opened");
+        assert_eq!(limited.len(), 2);
+
+        // Unknown identifiers match nothing; an empty filter list matches
+        // nothing either.
+        assert!(client
+            .list_opened(None, None, None, filters(Some("nowhere")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(client
+            .list_opened(None, None, None, Some(&[]))
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     /// Every mock user is attributed to one of the two mock commit servers,

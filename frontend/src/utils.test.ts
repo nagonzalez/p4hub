@@ -13,6 +13,7 @@ import {
   groupMatchesQuery,
   licenseMatchesQuery,
   monitorMatchesQuery,
+  openedMatchesQuery,
   protectEntryMatchesQuery,
   sizeMatchesQuery,
   streamKind,
@@ -26,6 +27,7 @@ import type {
   ClientWorkspace,
   License,
   MonitorProcess,
+  OpenedFile,
   P4Group,
   P4User,
   PathSize,
@@ -468,6 +470,52 @@ describe('groupMatchesQuery', () => {
     const sparse = group({ user: null, maxMemory: null, isOwner: null });
     expect(groupMatchesQuery(sparse, 'gamedevs')).toBe(true);
     expect(groupMatchesQuery(sparse, 'gamedevs-owner')).toBe(false);
+  });
+});
+
+describe('openedMatchesQuery', () => {
+  const opened = (overrides: Partial<OpenedFile> = {}): OpenedFile => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    change: '48233',
+    client: 'alice_game_ws',
+    user: 'alice',
+    host: 'alice-workstation',
+    depotFile: '//game/main/Source/Player.cpp',
+    action: 'edit',
+    description: 'Add player tuning values.',
+    headRev: 12,
+    headAction: 'edit',
+    headTime: 1_740_000_000,
+    ...overrides,
+  });
+
+  it('matches every opened file when the query is empty or blank', () => {
+    expect(openedMatchesQuery(opened(), '')).toBe(true);
+    expect(openedMatchesQuery(opened(), '   ')).toBe(true);
+  });
+
+  it('matches depot path, changelist, client, user, host, action, description, and head action case-insensitively', () => {
+    const entry = opened();
+    expect(openedMatchesQuery(entry, 'PLAYER.CPP')).toBe(true);
+    expect(openedMatchesQuery(entry, '48233')).toBe(true);
+    expect(openedMatchesQuery(entry, 'ALICE_GAME_WS')).toBe(true);
+    expect(openedMatchesQuery(entry, 'Alice')).toBe(true);
+    expect(openedMatchesQuery(entry, 'workstation')).toBe(true);
+    expect(openedMatchesQuery(entry, 'EDIT')).toBe(true);
+    expect(openedMatchesQuery(entry, 'tuning')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(openedMatchesQuery(opened(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates opens with missing optional fields', () => {
+    const sparse = opened({ host: null, description: null, headAction: null });
+    expect(openedMatchesQuery(sparse, 'Player.cpp')).toBe(true);
+    expect(openedMatchesQuery(sparse, 'workstation')).toBe(false);
+    expect(openedMatchesQuery(sparse, 'tuning')).toBe(false);
   });
 });
 
