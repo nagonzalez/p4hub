@@ -653,6 +653,50 @@ pub struct P4Group {
     pub user: Option<String>,
 }
 
+/// A Perforce review subscription as reported by `p4 -ztag reviews`, tagged
+/// with the commit server that reported it.
+///
+/// `p4 reviews` lists the users subscribed to review files: each record is
+/// one user whose user-spec `Reviews` writable-list field names depot paths
+/// they want reviewed. Mirrors the complete field set real `p4 -ztag
+/// reviews` output reports: `user`, `email`, `FullName`, `Update`,
+/// `Access`, and the `Reviews` path list. The optional fields are those
+/// some servers omit or mask: with `dm.user.hideinfo=1` the server reports
+/// `*hidden*` for `email`/`FullName` unless the querying user has `review`,
+/// `admin`, or `super` access, and `Update`/`Access` only appear when the
+/// server version reports them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewSubscription {
+    /// Commit server that reported this subscription (`ServerID` / commit root name).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this subscription's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this subscription.
+    pub server_id: String,
+    /// Subscribed user name reported by `p4 -ztag reviews` (`user`).
+    pub user: String,
+    /// Email address reported by `p4 -ztag reviews` (`email`); `*hidden*`
+    /// under `dm.user.hideinfo=1` when the viewer lacks review/admin/super
+    /// access, or absent on some server versions.
+    pub email: Option<String>,
+    /// Full name reported by `p4 -ztag reviews` (`FullName`); `*hidden*`
+    /// under `dm.user.hideinfo=1`, or absent on some server versions.
+    pub full_name: Option<String>,
+    /// Epoch seconds when the user object was last updated (`Update`);
+    /// optional, only some server versions report it.
+    pub update: Option<i64>,
+    /// Epoch seconds of the user's last server access (`Access`); optional,
+    /// only some server versions report it.
+    pub access: Option<i64>,
+    /// Depot paths the user subscribes to review, from the user-spec
+    /// `Reviews` writable list (`reviews`); may include exclusionary
+    /// mappings (e.g. `-//depot/private/...`). Empty when the server
+    /// reports no paths for the subscription.
+    pub review_paths: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -1064,6 +1108,17 @@ pub trait P4Client: Send + Sync {
     /// server identifiers; `None` queries every configured server.
     async fn list_groups(&self, commit_servers: Option<&[String]>)
         -> Result<Vec<P4Group>, P4Error>;
+    /// Lists review subscriptions (users subscribed to review files via their
+    /// user-spec `Reviews` list) across every configured commit server, each
+    /// attributed to the commit server that reported it.
+    ///
+    /// Strictly read-only (`p4 -ztag reviews`): never invokes interactive or
+    /// mutating flags. `commit_servers` optionally limits the fan-out to the
+    /// given commit server identifiers; `None` queries every configured server.
+    async fn list_reviews(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ReviewSubscription>, P4Error>;
     /// Persists a new `commitGroup` display label for a commit server via
     /// `p4 property -a -n p4hub.commitGroup -v <new_commit_group>`.
     async fn set_commit_group(

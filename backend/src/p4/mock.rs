@@ -8,8 +8,8 @@ use super::{
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
     validate_depot_name, validate_sizes_path, Changelist, ClientWorkspace, Depot, HealthStatus,
     License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectEntry,
-    ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep, COMMIT_GROUP_PROPERTY,
+    ProtectTable, ReviewSubscription, ServerNode, ServerRole, SetCommitGroupResult, Stream,
+    TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -1042,6 +1042,70 @@ fn mock_groups() -> Vec<P4Group> {
     ]
 }
 
+/// Realistic Perforce review subscriptions spanning both mock commit servers,
+/// mirroring the complete `p4 -ztag reviews` field set. Subscribers match the
+/// mock user dataset above; one record exercises the `*hidden*` email/full
+/// name masking real servers apply under `dm.user.hideinfo=1` to viewers
+/// without review/admin/super access, and one omits the optional timestamps
+/// the way older server versions do.
+fn mock_reviews() -> Vec<ReviewSubscription> {
+    vec![
+        ReviewSubscription {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            user: "alice".into(),
+            email: Some("alice@example.com".into()),
+            full_name: Some("Alice Anderson".into()),
+            update: Some(1_738_150_000),
+            access: Some(1_740_086_400),
+            review_paths: vec![
+                "//game/main/...".to_string(),
+                "-//game/main/private/...".to_string(),
+            ],
+        },
+        ReviewSubscription {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            user: "bob".into(),
+            email: Some("bob@example.com".into()),
+            full_name: Some("Bob Martinez".into()),
+            update: Some(1_737_200_000),
+            access: Some(1_740_000_000),
+            review_paths: vec!["//game/dev/...".to_string()],
+        },
+        ReviewSubscription {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            user: "franz".into(),
+            email: Some("franz@example.com".into()),
+            full_name: Some("Franz Huber".into()),
+            update: Some(1_739_500_000),
+            access: Some(1_740_000_000),
+            review_paths: vec![
+                "//tools/main/...".to_string(),
+                "//tools/spec/...".to_string(),
+            ],
+        },
+        ReviewSubscription {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            user: "lena".into(),
+            // `dm.user.hideinfo=1` masking: the server reports `*hidden*`
+            // instead of the real contact details for viewers without
+            // review/admin/super access.
+            email: Some("*hidden*".into()),
+            full_name: Some("*hidden*".into()),
+            update: None,
+            access: None,
+            review_paths: vec!["//tools/experimental/...".to_string()],
+        },
+    ]
+}
+
 /// Realistic Perforce users spanning both mock commit servers, mirroring the
 /// complete `p4 -ztag users` field set. Human users match the changelist
 /// authors above; service/monitor accounts omit the optional `email` and
@@ -1572,6 +1636,16 @@ impl P4Client for MockP4Client {
             .collect())
     }
 
+    async fn list_reviews(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ReviewSubscription>, P4Error> {
+        Ok(mock_reviews()
+            .into_iter()
+            .filter(|review| mock_commit_server_matches(&review.commit_server, commit_servers))
+            .collect())
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -2026,6 +2100,91 @@ mod tests {
             .is_empty());
         // An empty filter list matches nothing.
         assert!(client.list_groups(Some(&[])).await.unwrap().is_empty());
+    }
+
+    /// Every mock review subscription is attributed to one of the two mock
+    /// commit servers, carries the full `p4 -ztag reviews` field set
+    /// (including `*hidden*` masking and omitted optional timestamps), and
+    /// answers to `commitServer` filters spelled either as the `ServerID` or
+    /// the `p4` server name.
+    #[tokio::test]
+    async fn mock_reviews_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client::default();
+        let reviews = client.list_reviews(None).await.expect("reviews");
+        assert_eq!(reviews.len(), 4);
+        for review in &reviews {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == review.commit_server),
+                "unattributed review subscription for {}",
+                review.user
+            );
+            assert_eq!(review.commit_group, review.commit_server);
+            assert_eq!(review.server_id, review.commit_server);
+            assert!(!review.review_paths.is_empty());
+        }
+
+        // Fully populated subscriptions keep every reported field, including
+        // the exclusionary mapping in the path list.
+        let alice = reviews
+            .iter()
+            .find(|review| review.user == "alice")
+            .expect("alice subscription");
+        assert_eq!(alice.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(alice.full_name.as_deref(), Some("Alice Anderson"));
+        assert_eq!(alice.update, Some(1_738_150_000));
+        assert_eq!(alice.access, Some(1_740_086_400));
+        assert_eq!(alice.review_paths[1], "-//game/main/private/...");
+
+        // Hideinfo masking and omitted timestamps stay valid records.
+        let lena = reviews
+            .iter()
+            .find(|review| review.user == "lena")
+            .expect("lena subscription");
+        assert_eq!(lena.email.as_deref(), Some("*hidden*"));
+        assert_eq!(lena.full_name.as_deref(), Some("*hidden*"));
+        assert!(lena.update.is_none());
+        assert!(lena.access.is_none());
+    }
+
+    /// `commitServer` filters narrow the mock review subscriptions to the
+    /// matching commit servers (filters arrive normalized upstream, like every
+    /// other endpoint); unknown or empty filters match nothing.
+    #[tokio::test]
+    async fn mock_reviews_filter_by_commit_server() {
+        let client = MockP4Client::default();
+        let eu = client
+            .list_reviews(filters(Some("commit-eu-central")).as_deref())
+            .await
+            .expect("filtered reviews");
+        assert_eq!(eu.len(), 2);
+        assert!(eu
+            .iter()
+            .all(|review| review.commit_server == "commit-eu-central"));
+
+        // The p4 server-name spelling matches the same servers.
+        let by_name = client
+            .list_reviews(filters(Some("p4-commit-01")).as_deref())
+            .await
+            .expect("filtered reviews");
+        assert_eq!(by_name.len(), 2);
+
+        // Comma-joined filters are split into multiple servers.
+        let both = client
+            .list_reviews(filters(Some("commit-us-west,commit-eu-central")).as_deref())
+            .await
+            .expect("filtered reviews");
+        assert_eq!(both.len(), 4);
+
+        // Unknown identifiers match nothing.
+        assert!(client
+            .list_reviews(filters(Some("nowhere")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+        // An empty filter list matches nothing.
+        assert!(client.list_reviews(Some(&[])).await.unwrap().is_empty());
     }
 
     /// Every mock user is attributed to one of the two mock commit servers,

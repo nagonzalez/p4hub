@@ -14,6 +14,7 @@ import {
   licenseMatchesQuery,
   monitorMatchesQuery,
   protectEntryMatchesQuery,
+  reviewMatchesQuery,
   sizeMatchesQuery,
   streamKind,
   triggerMatchesQuery,
@@ -30,6 +31,7 @@ import type {
   P4User,
   PathSize,
   ProtectEntry,
+  ReviewSubscription,
   Stream,
   Trigger,
   UpgradeStep,
@@ -468,6 +470,51 @@ describe('groupMatchesQuery', () => {
     const sparse = group({ user: null, maxMemory: null, isOwner: null });
     expect(groupMatchesQuery(sparse, 'gamedevs')).toBe(true);
     expect(groupMatchesQuery(sparse, 'gamedevs-owner')).toBe(false);
+  });
+});
+
+describe('reviewMatchesQuery', () => {
+  const review = (overrides: Partial<ReviewSubscription> = {}): ReviewSubscription => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    user: 'alice',
+    email: 'alice@example.com',
+    fullName: 'Alice Anderson',
+    update: 1_738_150_000,
+    access: 1_740_086_400,
+    reviewPaths: ['//game/main/...', '-//game/main/private/...'],
+    ...overrides,
+  });
+
+  it('matches every review when the query is empty or blank', () => {
+    expect(reviewMatchesQuery(review(), '')).toBe(true);
+    expect(reviewMatchesQuery(review(), '   ')).toBe(true);
+  });
+
+  it('matches user, email, full name, and review paths case-insensitively', () => {
+    const entry = review();
+    expect(reviewMatchesQuery(entry, 'ALICE')).toBe(true);
+    expect(reviewMatchesQuery(entry, 'alice@example.com')).toBe(true);
+    expect(reviewMatchesQuery(entry, 'Anderson')).toBe(true);
+    expect(reviewMatchesQuery(entry, '//game/main')).toBe(true);
+    expect(reviewMatchesQuery(entry, '-//game/main/private')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(reviewMatchesQuery(review(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates reviews with missing optional fields', () => {
+    const sparse = review({
+      email: null,
+      fullName: null,
+      update: null,
+      access: null,
+      reviewPaths: [],
+    });
+    expect(reviewMatchesQuery(sparse, 'alice')).toBe(true);
+    expect(reviewMatchesQuery(sparse, 'alice@example.com')).toBe(false);
   });
 });
 
