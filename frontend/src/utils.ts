@@ -9,6 +9,7 @@ import type {
   ReviewSubscription,
   ServerRole,
   Stream,
+  Trigger,
   UpgradeStep,
 } from './types';
 
@@ -59,6 +60,20 @@ export function changeMatchesQuery(change: Changelist, query: string): boolean {
     change.client.toLowerCase().includes(needle) ||
     (change.path?.toLowerCase().includes(needle) ?? false) ||
     change.description.toLowerCase().includes(needle)
+  );
+}
+
+/** Case-insensitive trigger search across name, type, path, command, and the raw spec line. */
+export function triggerMatchesQuery(trigger: Trigger, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    trigger.name.toLowerCase().includes(needle) ||
+    trigger.triggerType.toLowerCase().includes(needle) ||
+    trigger.path.toLowerCase().includes(needle) ||
+    trigger.command.toLowerCase().includes(needle) ||
+    trigger.raw.toLowerCase().includes(needle)
   );
 }
 
