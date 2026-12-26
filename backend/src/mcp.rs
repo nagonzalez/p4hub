@@ -188,6 +188,18 @@ pub async fn handle_mcp(
                         }
                     },
                     {
+                        "name": "p4_get_protect",
+                        "description": "Return the read-only Perforce protections table (p4 -ztag protect -o) across every configured commit server, with commit server attribution and parsed protection entries.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    {
                         "name": "p4_get_license",
                         "description": "Read Perforce license details across every configured commit server as one merged entry per server, combining the license spec (p4 -ztag license -o: license, licenseExpires, supportExpires, customer, application, ipAddress, platform, users, clients, files, capabilities) with server usage/limit detail (p4 -ztag license -u: isLicensed, userCount/userLimit, clientCount/clientLimit, fileCount/fileLimit, repoCount/repoLimit, licenseTimeRemaining). Each entry is attributed to its commit server via commitServer, commitGroup, and serverId. Strictly read-only. An unlicensed server still reports its license -u usage; only a server where both probes fail (e.g. the user lacks super/admin permission) is skipped instead of failing the whole fan-out.",
                         "inputSchema": {
@@ -466,11 +478,35 @@ pub async fn handle_mcp(
                         Err(err) => Json(JsonRpcResponse::err(
                             id,
                             match err {
+                                // Invalid arguments are client errors, not p4 faults.
                                 P4Error::InvalidInput(_) => -32602,
                                 _ => -32000,
                             },
                             err.to_string(),
                         )),
+                    }
+                }
+                "p4_get_protect" => {
+                    let commit_servers =
+                        match commit_server_argument(req.params.get("arguments")) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state.p4.get_protect(commit_servers.as_deref()).await {
+                        Ok(tables) => {
+                            let text = serde_json::to_string_pretty(&tables).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
                     }
                 }
                 "p4_get_license" => {

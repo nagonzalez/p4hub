@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
     normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, License, MonitorProcess,
-    P4Client, P4Error, P4Group, P4User, PathSize, SetCommitGroupResult, Stream, TopologySnapshot,
+    P4Client, P4Error, P4Group, P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream,
+    TopologySnapshot,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -175,6 +176,22 @@ pub async fn depots(
         .await
         .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))?;
     Ok((cache_headers(outcome, backend), Json(depots)))
+}
+
+pub async fn protect(
+    State(state): State<AppState>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<Json<Vec<ProtectTable>>, (StatusCode, String)> {
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    state
+        .p4
+        .get_protect(commit_servers.as_deref())
+        .await
+        .map(Json)
+        .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))
 }
 
 pub async fn streams(

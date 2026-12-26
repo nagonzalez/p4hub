@@ -176,6 +176,42 @@ export interface PathSize {
   error: string | null;
 }
 
+export interface ProtectEntry {
+  /** Zero-based entry index from the `p4 -ztag` key (e.g. `Protections0` -> `0`). */
+  index: number;
+  /** Access level / permission token (e.g. `list`, `read`, `write`, `admin`, `super`, `=open`). */
+  access: string;
+  /** Entity kind (`user` or `group`). */
+  kind: string;
+  /** User name, group name, or `*`. */
+  name: string;
+  /** Host / IP / CIDR specification (e.g. `*`, `10.0.0.0/8`). */
+  host: string;
+  /** Depot path pattern (including leading `-` exclusion or quotes). */
+  path: string;
+  /** Verbatim raw value reported by `p4 -ztag protect -o`. */
+  raw: string;
+}
+
+export interface ProtectTable {
+  /** Identifier of the commit server this protections table belongs to (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server this protections table belongs to. */
+  serverId: string;
+  /** Optional `Update` field reported by `p4 -ztag protect -o`. */
+  update: string | null;
+  /** Optional `Description` field reported by `p4 -ztag protect -o`. */
+  description: string | null;
+  /** Optional `SubProtections` field reported by `p4 -ztag protect -o`. */
+  subProtections: string | null;
+  /** Parsed `Protections0..N` entries in table order. */
+  protections: ProtectEntry[];
+  /** Optional per-server error (e.g. insufficient `super`/`admin` permissions). */
+  error: string | null;
+}
+
 /**
  * One license entry for a commit server via `GET /api/v1/license`, merging
  * the license spec reported by `p4 -ztag license -o` with the server

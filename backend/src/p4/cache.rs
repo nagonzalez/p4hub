@@ -35,7 +35,7 @@ use tracing::warn;
 
 use super::{
     Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, SetCommitGroupResult, Stream, TopologySnapshot,
+    P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -1291,6 +1291,13 @@ impl P4Client for CachedP4Client {
         self.inner.list_sizes(path, commit_servers).await
     }
 
+    async fn get_protect(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ProtectTable>, P4Error> {
+        self.inner.get_protect(commit_servers).await
+    }
+
     async fn list_licenses(
         &self,
         commit_servers: Option<&[String]>,
@@ -1425,6 +1432,15 @@ mod tests {
             _path: Option<&str>,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<PathSize>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn get_protect(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<ProtectTable>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])

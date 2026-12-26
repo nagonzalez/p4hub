@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   changeMatchesQuery,
+  clientMatchesQuery,
   commitServerIdentities,
   commitServerMatches,
   formatBytes,
@@ -9,11 +10,11 @@ import {
   formatRole,
   formatTimestamp,
   formatUptime,
-  clientMatchesQuery,
-  sizeMatchesQuery,
   groupMatchesQuery,
   licenseMatchesQuery,
   monitorMatchesQuery,
+  protectEntryMatchesQuery,
+  sizeMatchesQuery,
   streamKind,
   uniqueCommitServers,
   userMatchesQuery,
@@ -26,6 +27,7 @@ import type {
   P4Group,
   P4User,
   PathSize,
+  ProtectEntry,
   Stream,
 } from './types';
 
@@ -545,5 +547,36 @@ describe('sizes helpers', () => {
       error: "You don't have permission for this operation.",
     };
     expect(sizeMatchesQuery(errored, 'permission')).toBe(true);
+  });
+});
+
+describe('protectEntryMatchesQuery', () => {
+  const entry: ProtectEntry = {
+    index: 3,
+    access: 'read',
+    kind: 'group',
+    name: 'contractors',
+    host: '10.0.0.0/8',
+    path: '-//engine/security/...',
+    raw: 'read group contractors 10.0.0.0/8 -//engine/security/...',
+  };
+
+  it('matches empty queries', () => {
+    expect(protectEntryMatchesQuery(entry, '')).toBe(true);
+    expect(protectEntryMatchesQuery(entry, '   ')).toBe(true);
+  });
+
+  it('matches index, access, kind, name, host, and path case-insensitively', () => {
+    expect(protectEntryMatchesQuery(entry, '3')).toBe(true);
+    expect(protectEntryMatchesQuery(entry, 'READ')).toBe(true);
+    expect(protectEntryMatchesQuery(entry, 'group')).toBe(true);
+    expect(protectEntryMatchesQuery(entry, 'CONTRACT')).toBe(true);
+    expect(protectEntryMatchesQuery(entry, '10.0.0')).toBe(true);
+    expect(protectEntryMatchesQuery(entry, 'security')).toBe(true);
+  });
+
+  it('rejects non-matching queries', () => {
+    expect(protectEntryMatchesQuery(entry, 'super')).toBe(false);
+    expect(protectEntryMatchesQuery(entry, '//tools')).toBe(false);
   });
 });
