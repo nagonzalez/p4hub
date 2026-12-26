@@ -1,4 +1,4 @@
-import type { Changelist, PathSize, ServerRole, Stream } from './types';
+import type { Changelist, P4User, PathSize, ServerRole, Stream } from './types';
 
 export function formatUptime(seconds: number): string {
   if (seconds <= 0) return '0m';
@@ -73,6 +73,20 @@ export function changeMatchesQuery(change: Changelist, query: string): boolean {
     change.client.toLowerCase().includes(needle) ||
     (change.path?.toLowerCase().includes(needle) ?? false) ||
     change.description.toLowerCase().includes(needle)
+  );
+}
+
+/** Case-insensitive user search across name, email, full name, type, and auth method. */
+export function userMatchesQuery(user: P4User, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    user.user.toLowerCase().includes(needle) ||
+    (user.email?.toLowerCase().includes(needle) ?? false) ||
+    (user.fullName?.toLowerCase().includes(needle) ?? false) ||
+    (user.userType?.toLowerCase().includes(needle) ?? false) ||
+    (user.authMethod?.toLowerCase().includes(needle) ?? false)
   );
 }
 
