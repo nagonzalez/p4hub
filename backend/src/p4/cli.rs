@@ -5,8 +5,8 @@ use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, stamp_commit_groups, summarize_servers,
     validate_commit_group_label, validate_depot_name, Changelist, ClientWorkspace, Depot,
-    HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group, P4User, ServerNode,
-    ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
+    HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group, P4User, ReviewSubscription,
+    ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, COMMIT_GROUP_PROPERTY,
 };
 use async_trait::async_trait;
 
@@ -1246,6 +1246,38 @@ pub fn group_from_record(record: &HashMap<String, String>) -> Option<P4Group> {
     })
 }
 
+/// Maps one `p4 -ztag reviews` record onto a typed [`ReviewSubscription`],
+/// preserving every field reported by real `p4 -ztag reviews` output.
+///
+/// `p4 reviews` lists the users subscribed to review files (their user-spec
+/// `Reviews` writable list). Some tags (`email`, `FullName`, `Update`,
+/// `Access`, ...) are only reported by certain server versions or masked as
+/// `*hidden*` under `dm.user.hideinfo=1`, so those stay optional. The
+/// `reviews` path list is reported as whitespace-separated depot paths on one
+/// tag line (multiline-safe via [`parse_ztag`]); exclusionary mappings keep
+/// their leading `-`. Records without a `user` name are skipped.
+/// [`ReviewSubscription::commit_server`] is stamped by the multi-commit
+/// fan-out in [`P4Client::list_reviews`](super::P4Client::list_reviews).
+pub fn review_from_record(record: &HashMap<String, String>) -> Option<ReviewSubscription> {
+    let user = ztag_field(record, &["user", "User"])?.to_string();
+    Some(ReviewSubscription {
+        commit_server: String::new(),
+        commit_group: String::new(),
+        server_id: String::new(),
+        user,
+        email: ztag_field(record, &["email", "Email"]).map(str::to_string),
+        full_name: ztag_field(record, &["fullName", "FullName", "name", "Name"])
+            .map(str::to_string),
+        update: ztag_field(record, &["update", "Update"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        access: ztag_field(record, &["access", "Access"])
+            .and_then(|value| value.parse::<i64>().ok()),
+        review_paths: ztag_field(record, &["reviews", "Reviews"])
+            .map(|value| value.split_whitespace().map(str::to_string).collect())
+            .unwrap_or_default(),
+    })
+}
+
 /// True when `version` carries a real server version rather than the
 /// `"unknown"` placeholder (or an empty value) reported before a
 /// `p4 -ztag info` enrichment ran.
@@ -1819,6 +1851,83 @@ impl P4Client for CliP4Client {
         Ok(groups)
     }
 
+    /// Runs `p4 -ztag reviews` concurrently across every configured commit
+    /// server (Parallelize-First) and merges the results, tagging each review
+    /// subscription with the `ServerID` of the connection it came from.
+    ///
+    /// A server that connects successfully but denies `p4 reviews` (protected
+    /// installations, non-review/admin/super connections) is logged and
+    /// skipped rather than failing the whole request, so one server's
+    /// permission gap never hides the other servers' subscriptions. An empty
+    /// result is legitimate everywhere: `p4 reviews` reports nothing until
+    /// users populate their user-spec `Reviews` field. `info` probe failures
+    /// still propagate (see [`CliP4Client::commit_server_targets`]) so
+    /// `?commitServer=` filters never silently degrade into empty results.
+    async fn list_reviews(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ReviewSubscription>, P4Error> {
+        let targets = self.commit_server_targets().await?;
+        let selected: Vec<CommitServerTarget> = Self::selected_targets(&targets, commit_servers)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        // Parallelize-First: query every selected commit server concurrently
+        // instead of awaiting each sequentially. Completion order is
+        // arbitrary, so results are re-ordered by configured port index to
+        // keep merged output deterministic.
+        let selected_count = selected.len();
+        let mut queries = tokio::task::JoinSet::new();
+        for (index, target) in selected.into_iter().enumerate() {
+            let client = self.clone();
+            queries.spawn(async move {
+                let outcome = client.run_ztag(target.port.as_deref(), &["reviews"]).await;
+                (index, target, outcome)
+            });
+        }
+
+        let mut ordered = Vec::with_capacity(selected_count);
+        while let Some(joined) = queries.join_next().await {
+            ordered.push(joined.map_err(|err| {
+                P4Error::CommandFailed(format!("p4 reviews probe failed: {err}"))
+            })?);
+        }
+        ordered.sort_by_key(|(index, _, _)| *index);
+
+        let mut reviews = Vec::new();
+        let mut seen = HashSet::new();
+        for (_, target, outcome) in ordered {
+            let records = match outcome {
+                Ok(records) => records,
+                Err(err) => {
+                    // Insufficient permissions (or any per-server failure)
+                    // must not break the other commit servers: log and skip.
+                    tracing::warn!(
+                        commit_server = target.id,
+                        %err,
+                        "p4 -ztag reviews failed; skipping this commit server"
+                    );
+                    continue;
+                }
+            };
+            for record in &records {
+                let Some(mut review) = review_from_record(record) else {
+                    continue;
+                };
+                review.commit_server.clone_from(&target.id);
+                review.commit_group.clone_from(&target.commit_group);
+                review.server_id.clone_from(&target.id);
+                // One server can report a subscribing user only once; other
+                // commit servers legitimately report the same user.
+                if seen.insert((target.id.clone(), review.user.clone())) {
+                    reviews.push(review);
+                }
+            }
+        }
+        Ok(reviews)
+    }
+
     async fn set_commit_group(
         &self,
         server_id: &str,
@@ -1924,9 +2033,9 @@ mod tests {
         changelist_from_record, client_workspace_from_record, commit_group_from_property_records,
         depot_from_record, group_from_record, is_permission_error, is_property_permission_error,
         license_from_record, merge_licenses, monitor_from_record, node_from_info, parse_ztag,
-        resolve_commit_group_target, server_node_from_record, server_role_from_service_token,
-        server_role_from_services, server_role_from_type, stream_from_record, user_from_record,
-        CommitServerTarget, HealthStatus, ServerRole,
+        resolve_commit_group_target, review_from_record, server_node_from_record,
+        server_role_from_service_token, server_role_from_services, server_role_from_type,
+        stream_from_record, user_from_record, CommitServerTarget, HealthStatus, ServerRole,
     };
     use crate::p4::{
         group_by_commit_server, summarize_servers, validate_commit_group_label, P4Error,
@@ -2955,6 +3064,59 @@ Reviewed-by: QA. Fixes #4812.
     fn group_from_record_skips_records_without_a_group_name() {
         let record = HashMap::from([("maxResults".to_string(), "50000".to_string())]);
         assert!(group_from_record(&record).is_none());
+    }
+
+    /// Realistic `p4 -ztag reviews` fixture: one fully populated subscription
+    /// (email, full name, timestamps, and a multi-path `Reviews` list with an
+    /// exclusionary mapping) and one record where the server omits the
+    /// optional tags the way hideinfo-restricted or older servers do.
+    const REVIEWS_FIXTURE: &str = "\
+... user alice
+... email alice@example.com
+... FullName Alice Anderson
+... Update 1740000000
+... Access 1740086400
+... reviews //depot/game/... -//depot/game/private/...
+
+... user build-service
+... reviews //depot/tools/...
+";
+
+    #[test]
+    fn parses_ztag_review_records() {
+        let records = parse_ztag(REVIEWS_FIXTURE);
+        assert_eq!(records.len(), 2);
+
+        let alice = review_from_record(&records[0]).expect("alice");
+        assert_eq!(alice.user, "alice");
+        assert_eq!(alice.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(alice.full_name.as_deref(), Some("Alice Anderson"));
+        assert_eq!(alice.update, Some(1_740_000_000));
+        assert_eq!(alice.access, Some(1_740_086_400));
+        // Exclusionary mappings keep their leading `-`.
+        assert_eq!(
+            alice.review_paths,
+            vec![
+                "//depot/game/...".to_string(),
+                "-//depot/game/private/...".to_string()
+            ]
+        );
+
+        // Optional tags some servers omit stay `None` / empty instead of
+        // failing the record.
+        let service = review_from_record(&records[1]).expect("build-service");
+        assert_eq!(service.user, "build-service");
+        assert_eq!(service.email, None);
+        assert_eq!(service.full_name, None);
+        assert_eq!(service.update, None);
+        assert_eq!(service.access, None);
+        assert_eq!(service.review_paths, vec!["//depot/tools/...".to_string()]);
+    }
+
+    #[test]
+    fn review_from_record_skips_records_without_a_user_name() {
+        let record = HashMap::from([("email".to_string(), "alice@example.com".to_string())]);
+        assert!(review_from_record(&record).is_none());
     }
 
     /// Realistic `p4 -ztag servers` fixture: one commit server, one edge, one
@@ -4182,6 +4344,19 @@ esac"#
     '... isUser false' '... user franz' ;;
   esac
   ;;
+*reviews*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... user alice' '... email alice@example.com' '... FullName Alice Anderson' \
+    '... Update 1740000000' '... Access 1740086400' \
+    '... reviews //depot/game/...' ;;
+  *) printf '%s\n' \
+    '... user franz' '... email franz@example.com' '... FullName Franz Huber' \
+    '... Update 1739500000' '... Access 1740000000' \
+    '... reviews //depot/tools/main/...' '... user build-service' \
+    '... reviews //depot/tools/...' ;;
+  esac
+  ;;
 esac"#,
             )
         }
@@ -4665,6 +4840,103 @@ esac"#,
             let groups = client.list_groups(None).await.expect("groups");
             let names: Vec<&str> = groups.iter().map(|group| group.group.as_str()).collect();
             assert_eq!(names, vec!["gamedevs"]);
+        }
+
+        /// `list_reviews` shells out to `p4 -ztag reviews` on every configured
+        /// commit server, tagging each subscription with the `ServerID` of the
+        /// connection it came from, preserving the full field set, and
+        /// honoring `commitServer` filters.
+        #[tokio::test]
+        async fn list_reviews_fans_out_across_configured_commit_servers() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let client = multi_commit_client(write_multi_commit_p4("multi-commit-reviews"));
+
+            let reviews = client.list_reviews(None).await.expect("reviews");
+            let attributed: Vec<(&str, &str)> = reviews
+                .iter()
+                .map(|review| (review.user.as_str(), review.commit_server.as_str()))
+                .collect();
+            // Results are re-ordered by configured port index, so commit-a's
+            // subscriptions always precede commit-b's regardless of completion
+            // order.
+            assert_eq!(
+                attributed,
+                vec![
+                    ("alice", "commit-a"),
+                    ("franz", "commit-b"),
+                    ("build-service", "commit-b")
+                ]
+            );
+
+            // The complete `p4 -ztag reviews` field set survives parsing.
+            let alice = &reviews[0];
+            assert_eq!(alice.email.as_deref(), Some("alice@example.com"));
+            assert_eq!(alice.full_name.as_deref(), Some("Alice Anderson"));
+            assert_eq!(alice.update, Some(1_740_000_000));
+            assert_eq!(alice.access, Some(1_740_086_400));
+            assert_eq!(alice.review_paths, vec!["//depot/game/...".to_string()]);
+            // Composite commit-server identity is stamped per connection.
+            assert_eq!(alice.commit_group, "commit-a");
+            assert_eq!(alice.server_id, "commit-a");
+
+            // A subscribing record with no optional tags keeps a valid record.
+            let build = reviews
+                .iter()
+                .find(|review| review.user == "build-service")
+                .expect("build-service");
+            assert_eq!(build.email, None);
+            assert_eq!(build.full_name, None);
+            assert_eq!(build.update, None);
+            assert_eq!(build.access, None);
+
+            // `commitServer` filters narrow the fan-out; an empty filter list
+            // and unknown identifiers match nothing.
+            let filtered = client
+                .list_reviews(Some(&filters("commit-b")))
+                .await
+                .expect("filtered reviews");
+            let users: Vec<&str> = filtered.iter().map(|review| review.user.as_str()).collect();
+            assert_eq!(users, vec!["franz", "build-service"]);
+            assert!(client.list_reviews(Some(&[])).await.unwrap().is_empty());
+            assert!(client
+                .list_reviews(Some(&filters("commit-zzz")))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        /// A commit server that denies `p4 reviews` (protected installation,
+        /// connection without review/admin/super access) must not fail the
+        /// whole request: the other commit servers' subscriptions are still
+        /// returned. An empty result from a server that *does* answer (no
+        /// users populated their `Reviews` field) is likewise legitimate.
+        #[tokio::test]
+        async fn list_reviews_skips_servers_that_deny_the_command() {
+            let _guard = fake_p4_script_lock().lock().await;
+            let binary = write_fake_p4(
+                "reviews-denied",
+                r#"case "$*" in
+*"-ztag info"*)
+  case "$*" in
+  *p4a*) printf '%s\n' '... serverID commit-a' ;;
+  *) printf '%s\n' '... serverID commit-b' ;;
+  esac
+  ;;
+*reviews*)
+  case "$*" in
+  *p4a*) printf '%s\n' \
+    '... user alice' '... email alice@example.com' \
+    '... reviews //depot/game/...' ;;
+  *) echo 'User not authorized to run this command.' >&2; exit 1 ;;
+  esac
+  ;;
+esac"#,
+            );
+            let client = multi_commit_client(binary);
+
+            let reviews = client.list_reviews(None).await.expect("reviews");
+            let users: Vec<&str> = reviews.iter().map(|review| review.user.as_str()).collect();
+            assert_eq!(users, vec!["alice"]);
         }
 
         /// Changelists from independent commit servers are merged newest-first

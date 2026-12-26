@@ -35,7 +35,7 @@ use tracing::warn;
 
 use super::{
     Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, SetCommitGroupResult, Stream, TopologySnapshot,
+    P4User, ReviewSubscription, SetCommitGroupResult, Stream, TopologySnapshot,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -73,6 +73,7 @@ pub struct CacheTtls {
     pub users: Duration,
     pub clients: Duration,
     pub groups: Duration,
+    pub reviews: Duration,
 }
 
 impl Default for CacheTtls {
@@ -85,9 +86,12 @@ impl Default for CacheTtls {
             // User accounts change far less frequently than changelists or
             // streams, so they get the longest default TTL. Client workspaces
             // and groups are similarly slow-moving data and share the TTL.
+            // Review subscriptions only change when a user edits their
+            // `Reviews` field, so they share it too.
             users: Duration::from_secs(300),
             clients: Duration::from_secs(300),
             groups: Duration::from_secs(300),
+            reviews: Duration::from_secs(300),
         }
     }
 }
@@ -104,6 +108,7 @@ impl CacheTtls {
             users: env_duration("P4HUB_CACHE_TTL_USERS_SECS", 300),
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
             groups: env_duration("P4HUB_CACHE_TTL_GROUPS_SECS", 300),
+            reviews: env_duration("P4HUB_CACHE_TTL_REVIEWS_SECS", 300),
         }
     }
 }
@@ -1212,6 +1217,20 @@ impl CachedP4Client {
         .await
     }
 
+    pub async fn list_reviews_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<ReviewSubscription>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached("reviews", &params, self.ttls.reviews, refresh, move || {
+            let servers = servers.clone();
+            async move { self.inner.list_reviews(servers.as_deref()).await }
+        })
+        .await
+    }
+
     /// Invalidates every cached entry belonging to this provider (topology,
     /// depots, streams, changes, and users).
     pub async fn invalidate_all(&self) {
@@ -1302,6 +1321,15 @@ impl P4Client for CachedP4Client {
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<P4Group>, P4Error> {
         self.list_groups_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_reviews(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ReviewSubscription>, P4Error> {
+        self.list_reviews_cached(commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1432,6 +1460,15 @@ mod tests {
             &self,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<P4Group>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_reviews(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<ReviewSubscription>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
@@ -2483,5 +2520,6 @@ mod tests {
         assert_eq!(ttls.users, Duration::from_secs(300));
         assert_eq!(ttls.clients, Duration::from_secs(300));
         assert_eq!(ttls.groups, Duration::from_secs(300));
+        assert_eq!(ttls.reviews, Duration::from_secs(300));
     }
 }

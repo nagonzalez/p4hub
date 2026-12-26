@@ -5,6 +5,7 @@ import type {
   MonitorProcess,
   P4Group,
   P4User,
+  ReviewSubscription,
   ServerRole,
   Stream,
 } from './types';
@@ -147,6 +148,23 @@ export function groupMatchesQuery(group: P4Group, query: string): boolean {
   return (
     group.group.toLowerCase().includes(needle) ||
     (group.user?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/**
+ * True when a review subscription matches the (already lowercased) search
+ * query: the subscribed user, email, full name, or any subscribed depot path
+ * contains the needle.
+ */
+export function reviewMatchesQuery(review: ReviewSubscription, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    review.user.toLowerCase().includes(needle) ||
+    (review.email?.toLowerCase().includes(needle) ?? false) ||
+    (review.fullName?.toLowerCase().includes(needle) ?? false) ||
+    review.reviewPaths.some((path) => path.toLowerCase().includes(needle))
   );
 }
 

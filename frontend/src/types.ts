@@ -337,3 +337,24 @@ export interface P4Group {
   user: string | null;
 }
 
+export interface ReviewSubscription {
+  /** Identifier of the commit server that reported this subscription (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this subscription's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server that reported this subscription. */
+  serverId: string;
+  /** Subscribed user name reported by `p4 -ztag reviews`. */
+  user: string;
+  /** Email address; `*hidden*` under `dm.user.hideinfo=1` or `null` when not reported. */
+  email: string | null;
+  /** Full name; `*hidden*` under `dm.user.hideinfo=1` or `null` when not reported. */
+  fullName: string | null;
+  /** Last update time (unix epoch seconds); `null` when the server omits it. */
+  update: number | null;
+  /** Last access time (unix epoch seconds); `null` when the server omits it. */
+  access: number | null;
+  /** Depot paths the user subscribes to review (user-spec `Reviews` list), including exclusionary mappings (leading `-`). */
+  reviewPaths: string[];
+}
+

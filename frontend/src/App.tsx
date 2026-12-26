@@ -34,6 +34,7 @@ import DepotsStreamsView from './DepotsStreamsView';
 import GroupsView from './GroupsView';
 import LicenseView from './LicenseView';
 import MonitorView from './MonitorView';
+import ReviewsView from './ReviewsView';
 import UsersView from './UsersView';
 import { useTheme, type ThemeMode } from './theme';
 import type {
@@ -78,7 +79,8 @@ type Tab =
   | 'monitor'
   | 'clients'
   | 'users'
-  | 'groups';
+  | 'groups'
+  | 'reviews';
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'topology', label: 'Topology' },
@@ -89,6 +91,7 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'clients', label: 'Clients' },
   { id: 'users', label: 'Users' },
   { id: 'groups', label: 'Groups' },
+  { id: 'reviews', label: 'Reviews' },
 ];
 
 const ROLE_ICON: Record<ServerRole, typeof Server> = {
@@ -893,6 +896,7 @@ export default function App() {
         {tab === 'clients' && <ClientsView />}
         {tab === 'users' && <UsersView />}
         {tab === 'groups' && <GroupsView />}
+        {tab === 'reviews' && <ReviewsView />}
       </main>
     </div>
   );

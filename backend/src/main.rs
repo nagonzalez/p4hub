@@ -35,6 +35,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/users", get(api::users))
         .route("/api/v1/clients", get(api::clients))
         .route("/api/v1/groups", get(api::groups))
+        .route("/api/v1/reviews", get(api::reviews))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -155,6 +156,7 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["usersSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["clientsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["groupsSecs"], 300);
+        assert_eq!(json["cache"]["ttls"]["reviewsSecs"], 300);
     }
 
     #[tokio::test]
@@ -445,7 +447,7 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 12);
 
         let call_req = Request::builder()
             .method("POST")
@@ -1093,6 +1095,9 @@ mod tests {
             ("p4_list_groups", json!({ "commitServer": 123 })),
             ("p4_list_groups", json!({ "commitGroup": ["commit-a"] })),
             ("p4_list_groups", json!({ "commitServer": null })),
+            ("p4_list_reviews", json!({ "commitServer": 123 })),
+            ("p4_list_reviews", json!({ "commitGroup": ["commit-a"] })),
+            ("p4_list_reviews", json!({ "commitServer": null })),
         ] {
             let req = Request::builder()
                 .method("POST")
@@ -1197,6 +1202,7 @@ mod tests {
             "p4_list_users",
             "p4_list_clients",
             "p4_list_groups",
+            "p4_list_reviews",
         ] {
             let tool = tools
                 .iter()
@@ -2080,6 +2086,143 @@ mod tests {
             .map(|group| group["group"].as_str().unwrap())
             .collect();
         assert_eq!(names, vec!["gamedevs", "release-managers", "ci-runners"]);
+
+        let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
+        let text = unknown["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    /// `GET /api/v1/reviews` exposes every mock review subscription with the
+    /// complete `p4 -ztag reviews` field set and commit server attribution.
+    #[tokio::test]
+    async fn reviews_endpoint_returns_mock_reviews_with_full_field_set() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/reviews")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let reviews = json.as_array().unwrap();
+        // The mock dataset has 4 subscriptions across both commit servers.
+        assert_eq!(reviews.len(), 4);
+
+        let alice = reviews
+            .iter()
+            .find(|review| review["user"] == "alice")
+            .expect("alice");
+        assert_eq!(alice["email"], "alice@example.com");
+        assert_eq!(alice["fullName"], "Alice Anderson");
+        assert_eq!(alice["update"], 1_738_150_000);
+        assert_eq!(alice["access"], 1_740_086_400);
+        assert_eq!(alice["reviewPaths"][0], "//game/main/...");
+        assert_eq!(alice["reviewPaths"][1], "-//game/main/private/...");
+        assert_eq!(alice["commitServer"], "commit-us-west");
+        assert_eq!(alice["commitGroup"], "commit-us-west");
+        assert_eq!(alice["serverId"], "commit-us-west");
+
+        // Hideinfo masking and omitted timestamps serialize without breaking
+        // the record.
+        let lena = reviews
+            .iter()
+            .find(|review| review["user"] == "lena")
+            .expect("lena");
+        assert_eq!(lena["email"], "*hidden*");
+        assert!(lena["update"].is_null());
+        assert!(lena["access"].is_null());
+    }
+
+    /// `?commitServer=` / `?commitGroup=` narrow the review subscription list
+    /// to the requested commit servers; unknown identifiers match nothing.
+    #[tokio::test]
+    async fn reviews_endpoint_supports_commit_server_filter() {
+        async fn get_json(uri: &str) -> Value {
+            let res = test_app()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        // Either spelling of the commit server identifier is accepted.
+        let by_id = get_json("/api/v1/reviews?commitServer=commit-eu-central").await;
+        let by_name = get_json("/api/v1/reviews?commitServer=p4-commit-02").await;
+        assert_eq!(by_id, by_name);
+        let users: Vec<&str> = by_id
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|review| review["user"].as_str().unwrap())
+            .collect();
+        assert_eq!(users, vec!["franz", "lena"]);
+
+        // Comma-separated filters aggregate both commit servers.
+        let combined =
+            get_json("/api/v1/reviews?commitServer=commit-us-west,commit-eu-central").await;
+        assert_eq!(combined.as_array().unwrap().len(), 4);
+
+        let unknown = get_json("/api/v1/reviews?commitServer=commit-nowhere").await;
+        assert_eq!(unknown.as_array().unwrap().len(), 0);
+    }
+
+    /// The `p4_list_reviews` MCP tool returns the full subscription field set
+    /// and honors the shared `commitServer` / `commitGroup` filters.
+    #[tokio::test]
+    async fn mcp_p4_list_reviews_tool_works() {
+        async fn call(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_list_reviews", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let all = call(json!({})).await;
+        assert!(all["error"].is_null(), "{all:?}");
+        let text = all["result"]["content"][0]["text"].as_str().unwrap();
+        let reviews: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(reviews.as_array().unwrap().len(), 4);
+        assert!(text.contains("alice"));
+        assert!(text.contains("franz"));
+
+        let filtered = call(json!({ "commitServer": "commit-us-west" })).await;
+        assert!(filtered["error"].is_null(), "{filtered:?}");
+        let text = filtered["result"]["content"][0]["text"].as_str().unwrap();
+        let reviews: Value = serde_json::from_str(text).unwrap();
+        let users: Vec<&str> = reviews
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|review| review["user"].as_str().unwrap())
+            .collect();
+        assert_eq!(users, vec!["alice", "bob"]);
 
         let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
         let text = unknown["result"]["content"][0]["text"].as_str().unwrap();
