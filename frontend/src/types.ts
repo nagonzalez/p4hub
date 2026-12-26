@@ -157,6 +157,27 @@ export interface Changelist {
   description: string;
 }
 
+export interface Trigger {
+  /** Identifier of the commit server this trigger lives on (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this trigger's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server this trigger lives on. */
+  serverId: string;
+  /** Position of this entry in the commit server's triggers table (from its `TriggersN` `-ztag` field). */
+  index: number;
+  /** Trigger name (first token of the `TriggersN` entry). May repeat when one trigger maps multiple paths. */
+  name: string;
+  /** Trigger type (e.g. `change-commit`, `change-content`, `form-in`, `spec-init`). */
+  triggerType: string;
+  /** Depot/file path the trigger applies to. */
+  path: string;
+  /** Command invoked by the trigger (may be empty). */
+  command: string;
+  /** Raw `TriggersN` spec line this entry was parsed from. */
+  raw: string;
+}
+
 export interface ProtectEntry {
   /** Zero-based entry index from the `p4 -ztag` key (e.g. `Protections0` -> `0`). */
   index: number;

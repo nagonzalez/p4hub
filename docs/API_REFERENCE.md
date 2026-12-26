@@ -538,6 +538,65 @@ curl "http://localhost:8080/api/v1/streamlog?stream=//game/main&refresh=true"
 
 ---
 
+## `GET /api/v1/triggers`
+
+Lists the read-only Perforce triggers table (backed by `p4 -ztag triggers -o`,
+never mutating or interactive) across every configured commit server,
+optionally filtered by commit server. Each trigger is attributed to the commit
+server it lives on. Because `triggers` requires super/admin privileges on some
+deployments, a commit server that rejects the command is skipped gracefully:
+the remaining commit servers still report their triggers instead of failing
+the whole request.
+
+**Query parameters**
+
+| Parameter      | Type   | Required | Description                                                              |
+|----------------|--------|----------|--------------------------------------------------------------------------|
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
+| `commitGroup`  | string | no       | Commit group filter (commit root `ServerID`, e.g. `p4-commit-01`). Matches an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+| `refresh`      | string | no       | `refresh=true` bypasses the cache TTL and forces a fresh `p4 -ztag triggers -o` query. |
+
+**Example request**
+
+```bash
+curl http://localhost:8080/api/v1/triggers
+curl "http://localhost:8080/api/v1/triggers?commitServer=commit-eu-central"
+curl "http://localhost:8080/api/v1/triggers?refresh=true"
+```
+
+**Example response** — `200 OK`
+
+```json
+[
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "index": 0,
+    "name": "change-submit-notify",
+    "triggerType": "change-submit",
+    "path": "//game/...",
+    "command": "/usr/local/bin/notify-submit %a %g %p",
+    "raw": "change-submit-notify change-submit //game/... /usr/local/bin/notify-submit %a %g %p"
+  }
+]
+```
+
+`Trigger` fields (one entry per `TriggersN` line of the `p4 -ztag triggers -o` spec; entries are preserved in table order, so a trigger name may repeat across multiple path mappings):
+
+| Field         | Type   | Description                                                        |
+|---------------|--------|--------------------------------------------------------------------|
+| `commitServer`| string | Identifier of the commit server the trigger lives on.               |
+| `commitGroup` | string | Commit group (commit root `ServerID`) the trigger's commit server belongs to. |
+| `serverId`    | string | `ServerID` of the commit server the trigger lives on.               |
+| `index`       | number | Position of the entry in the commit server's triggers table (numeric suffix of its `TriggersN` field). |
+| `name`        | string | Trigger name (first token of the `TriggersN` entry). May repeat across path mappings. |
+| `triggerType` | string | Trigger type (`change-commit`, `change-content`, `change-submit`, `change-spec`, `form-in`, `form-out`, `spec-init`, `spec-sync`, ...). |
+| `path`        | string | Depot/file path the trigger applies to (third token of the entry).  |
+| `command`     | string | Command invoked by the trigger (everything after the path token); empty when the entry carries no command. |
+| `raw`         | string | Raw `TriggersN` spec line the entry was parsed from.                |
+---
+
 ## `GET /api/v1/license`
 
 Lists Perforce license details across every configured commit server as one
@@ -806,6 +865,7 @@ curl "http://localhost:8080/api/v1/upgrades?refresh=true"
 | GET    | `/api/v1/streams`    | Streams, with `?depot=` and `?commitServer=` filters. |
 | GET    | `/api/v1/streamlog`  | Stream spec histories, with `?stream=` and `?commitServer=` filters. |
 | GET    | `/api/v1/changes`    | Recent changelists, with `?limit=`, `?depot=`, and `?commitServer=` filters. |
+| GET    | `/api/v1/triggers`   | Read-only triggers table, with `?commitServer=`, `?commitGroup=`, and `?refresh=` filters. |
 | GET    | `/api/v1/license`    | Read-only merged license spec and usage per commit server, with `?commitServer=` filter. |
 | GET    | `/api/v1/monitor`    | Monitored server processes (read-only `p4 monitor show`), with `?commitServer=` filter. |
 | GET    | `/api/v1/upgrades`   | Server upgrade steps (read-only `p4 upgrades`), with `?commitServer=` and `?refresh=` support. |

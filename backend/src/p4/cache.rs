@@ -35,7 +35,7 @@ use tracing::warn;
 
 use super::{
     Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, ProtectTable, SetCommitGroupResult, Stream, StreamLogEntry, TopologySnapshot,
+    P4User, ProtectTable, SetCommitGroupResult, Stream, StreamLogEntry, TopologySnapshot, Trigger,
     UpgradeStep,
 };
 
@@ -71,6 +71,7 @@ pub struct CacheTtls {
     pub depots: Duration,
     pub streams: Duration,
     pub changes: Duration,
+    pub triggers: Duration,
     pub users: Duration,
     pub clients: Duration,
     pub streamlog: Duration,
@@ -85,6 +86,7 @@ impl Default for CacheTtls {
             depots: Duration::from_secs(60),
             streams: Duration::from_secs(30),
             changes: Duration::from_secs(10),
+            triggers: Duration::from_secs(30),
             // User accounts change far less frequently than changelists or
             // streams, so they get the longest default TTL. Client workspaces
             // and groups are similarly slow-moving data and share the TTL.
@@ -111,6 +113,7 @@ impl CacheTtls {
             depots: env_duration("P4HUB_CACHE_TTL_DEPOTS_SECS", 60),
             streams: env_duration("P4HUB_CACHE_TTL_STREAMS_SECS", 30),
             changes: env_duration("P4HUB_CACHE_TTL_CHANGES_SECS", 10),
+            triggers: env_duration("P4HUB_CACHE_TTL_TRIGGERS_SECS", 30),
             users: env_duration("P4HUB_CACHE_TTL_USERS_SECS", 300),
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
             streamlog: env_duration("P4HUB_CACHE_TTL_STREAMLOG_SECS", 30),
@@ -1182,6 +1185,26 @@ impl CachedP4Client {
         .await
     }
 
+    pub async fn list_triggers_cached(
+        &self,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<Trigger>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&servers);
+        self.cached(
+            "triggers",
+            &params,
+            self.ttls.triggers,
+            refresh,
+            move || {
+                let servers = servers.clone();
+                async move { self.inner.list_triggers(servers.as_deref()).await }
+            },
+        )
+        .await
+    }
+
     pub async fn list_users_cached(
         &self,
         commit_servers: Option<&[String]>,
@@ -1337,6 +1360,15 @@ impl P4Client for CachedP4Client {
             .map(|(value, ..)| value)
     }
 
+    async fn list_triggers(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Trigger>, P4Error> {
+        self.list_triggers_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
     async fn list_users(&self, commit_servers: Option<&[String]>) -> Result<Vec<P4User>, P4Error> {
         self.list_users_cached(commit_servers, false)
             .await
@@ -1484,6 +1516,15 @@ mod tests {
             _depot: Option<&str>,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<Changelist>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_triggers(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<Trigger>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
@@ -2649,6 +2690,7 @@ mod tests {
         assert_eq!(ttls.depots, Duration::from_secs(60));
         assert_eq!(ttls.streams, Duration::from_secs(30));
         assert_eq!(ttls.changes, Duration::from_secs(10));
+        assert_eq!(ttls.triggers, Duration::from_secs(30));
         assert_eq!(ttls.users, Duration::from_secs(300));
         assert_eq!(ttls.clients, Duration::from_secs(300));
         assert_eq!(ttls.streamlog, Duration::from_secs(30));
