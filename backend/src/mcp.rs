@@ -172,6 +172,18 @@ pub async fn handle_mcp(
                         }
                     },
                     {
+                        "name": "p4_get_triggers",
+                        "description": "List the read-only Perforce triggers table across every configured commit server (via `p4 -ztag triggers -o`, never mutating), each trigger attributed to the commit server it lives on, with its name, type, path, command, and table index. Entries are preserved in table order; a trigger name may repeat across multiple path mappings.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    {
                         "name": "p4_get_protect",
                         "description": "Return the read-only Perforce protections table (p4 -ztag protect -o) across every configured commit server, with commit server attribution and parsed protection entries.",
                         "inputSchema": {
@@ -438,6 +450,29 @@ pub async fn handle_mcp(
                             },
                             err.to_string(),
                         )),
+                    }
+                }
+                "p4_get_triggers" => {
+                    let commit_servers =
+                        match commit_server_argument(req.params.get("arguments")) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state.p4.list_triggers(commit_servers.as_deref()).await {
+                        Ok(triggers) => {
+                            let text = serde_json::to_string_pretty(&triggers).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
                     }
                 }
                 "p4_get_protect" => {
