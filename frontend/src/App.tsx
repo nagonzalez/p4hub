@@ -33,6 +33,7 @@ import CommitServerFilter from './CommitServerFilter';
 import DepotsStreamsView from './DepotsStreamsView';
 import SizesView from './SizesView';
 import GroupsView from './GroupsView';
+import LicenseView from './LicenseView';
 import MonitorView from './MonitorView';
 import UsersView from './UsersView';
 import { useTheme, type ThemeMode } from './theme';
@@ -74,6 +75,7 @@ type Tab =
   | 'topology'
   | 'depots'
   | 'changes'
+  | 'license'
   | 'monitor'
   | 'clients'
   | 'users'
@@ -84,6 +86,7 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'topology', label: 'Topology' },
   { id: 'depots', label: 'Depots & Streams' },
   { id: 'changes', label: 'Changelists' },
+  { id: 'license', label: 'License' },
   { id: 'monitor', label: 'Monitor' },
   { id: 'clients', label: 'Clients' },
   { id: 'users', label: 'Users' },
@@ -888,6 +891,7 @@ export default function App() {
         {tab === 'topology' && <TopologyView />}
         {tab === 'depots' && <DepotsStreamsView />}
         {tab === 'changes' && <ChangesView />}
+        {tab === 'license' && <LicenseView />}
         {tab === 'monitor' && <MonitorView />}
         {tab === 'clients' && <ClientsView />}
         {tab === 'users' && <UsersView />}

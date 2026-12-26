@@ -34,8 +34,8 @@ use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 use super::{
-    Changelist, ClientWorkspace, Depot, MonitorProcess, P4Client, P4Error, P4Group, P4User,
-    PathSize, SetCommitGroupResult, Stream, TopologySnapshot,
+    Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
+    P4User, PathSize, SetCommitGroupResult, Stream, TopologySnapshot,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -1291,6 +1291,13 @@ impl P4Client for CachedP4Client {
         self.inner.list_sizes(path, commit_servers).await
     }
 
+    async fn list_licenses(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<License>, P4Error> {
+        self.inner.list_licenses(commit_servers).await
+    }
+
     async fn list_clients(
         &self,
         commit_servers: Option<&[String]>,
@@ -1418,6 +1425,15 @@ mod tests {
             _path: Option<&str>,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<PathSize>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_licenses(
+            &self,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<License>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
