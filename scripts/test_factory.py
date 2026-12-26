@@ -1838,5 +1838,32 @@ class ConflictRecoveryTests(_StateDirTestCase):
         self.assertEqual(entry["attempts"], factory.MAX_CONFLICT_ATTEMPTS)
 
 
+class DraftPrFilterTests(unittest.TestCase):
+    def test_fetch_open_factory_prs_skips_drafts(self) -> None:
+        payload = [
+            {
+                "number": 10,
+                "headRefName": "factory/issue-10",
+                "author": {"login": "nagonzalez"},
+                "isDraft": True,
+            },
+            {
+                "number": 11,
+                "headRefName": "factory/issue-11",
+                "author": {"login": "nagonzalez"},
+                "isDraft": False,
+            },
+        ]
+        fake_cp = subprocess.CompletedProcess(
+            args=["gh"], returncode=0, stdout=json.dumps(payload), stderr=""
+        )
+        with (
+            mock.patch.object(factory, "ALLOWED_AUTHORS", {"nagonzalez"}),
+            mock.patch.object(factory, "run", return_value=fake_cp),
+        ):
+            prs = factory.fetch_open_factory_prs()
+        self.assertEqual([p["number"] for p in prs], [11])
+
+
 if __name__ == "__main__":
     unittest.main()

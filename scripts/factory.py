@@ -1888,13 +1888,15 @@ def fetch_open_factory_prs() -> list[dict]:
             "--state",
             "open",
             "--json",
-            "number,title,url,body,headRefName,headRefOid,author,statusCheckRollup,mergeStateStatus,mergeable",
+            "number,title,url,body,headRefName,headRefOid,author,statusCheckRollup,mergeStateStatus,mergeable,isDraft",
             "--limit",
             "100",
         ]
     )
     prs: list[dict] = []
     for pr in json.loads(res.stdout):
+        if pr.get("isDraft"):
+            continue
         author = (pr.get("author") or {}).get("login", "")
         branch = pr.get("headRefName", "")
         if author not in ALLOWED_AUTHORS:
