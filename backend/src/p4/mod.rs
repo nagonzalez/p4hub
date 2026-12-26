@@ -589,6 +589,60 @@ pub struct P4Group {
     pub user: Option<String>,
 }
 
+/// A Perforce file currently opened in a client workspace, as reported by
+/// the strictly read-only `p4 -ztag opened -a` command.
+///
+/// Mirrors the complete field set real `p4 -ztag opened -a` output reports:
+/// `change`, `client`, `user`, `host`, `description`, `depotFile`, `headRev`,
+/// `headAction`, `headTime`, and `action`. `Option` fields are those real
+/// servers omit under some conditions (the default changelist has no
+/// description; a file without a head revision omits `headRev`/`headAction`/
+/// `headTime`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenedFile {
+    /// Identifier of the commit server reporting this open (`ServerID`).
+    ///
+    /// p4hub is multi-commit-server first: every Perforce entity carries the
+    /// originating commit server so list views can show and filter by it.
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this open's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server reporting this open.
+    pub server_id: String,
+    /// Changelist holding this open, as reported by `p4 opened` (`change`):
+    /// the literal string `default` for the default changelist, otherwise the
+    /// numbered changelist.
+    pub change: String,
+    /// Client workspace holding the open (`client`).
+    pub client: String,
+    /// User who opened the file (`user`).
+    pub user: String,
+    /// Client workspace host (`host`); optional when the server omits it.
+    pub host: Option<String>,
+    /// Depot file path reported by `p4 opened` (`depotFile`), e.g.
+    /// `//game/main/Source/Player.cpp`.
+    pub depot_file: String,
+    /// Raw file action as reported by p4 (`action`): `add`, `edit`, `delete`,
+    /// `branch`, `move/add`, `integrate`, ... Keep the raw value; UI layers
+    /// may map known actions to badges.
+    pub action: String,
+    /// Description of the changelist holding this open, mapped from the
+    /// multiline `description` field and made multiline-safe by
+    /// [`parse_ztag`](crate::p4::cli::parse_ztag); optional because the
+    /// default changelist has no description.
+    pub description: Option<String>,
+    /// Latest revision in the depot (`headRev`); optional when the file has
+    /// no head revision (e.g. a pure `add` that was never submitted).
+    pub head_rev: Option<i64>,
+    /// Latest action taken on the file in the depot (`headAction`); optional.
+    pub head_action: Option<String>,
+    /// Unix epoch seconds of the latest depot revision (`headTime`);
+    /// optional when no head revision exists or the server omits it.
+    pub head_time: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TopologySnapshot {
@@ -814,6 +868,74 @@ pub fn validate_depot_name(raw: &str) -> Result<String, P4Error> {
     }
 }
 
+/// Validates a user-supplied `p4 opened` file-spec filter before it is used
+/// to match opened files.
+///
+/// Returns the trimmed spec. An empty filter is rejected; the spec must start
+/// with `//` and contain only Perforce path characters (ASCII letters,
+/// digits, `_`, `-`, `.`, `/`, or `*` wildcards). Whitespace, revision and
+/// specifier syntax (`@`, `#`, `%`), quotes, and relative `.`/`..` segments
+/// are rejected with [`P4Error::InvalidInput`] so a malformed filter never
+/// reaches a `p4` invocation or silently matches nothing.
+pub fn validate_opened_file_filter(raw: &str) -> Result<String, P4Error> {
+    let trimmed = raw.trim();
+    let invalid = || {
+        P4Error::InvalidInput(format!(
+            "invalid opened file filter {raw:?}: expected a Perforce file spec such as //depot/... or //depot/file"
+        ))
+    };
+    if trimmed.is_empty() || !trimmed.starts_with("//") {
+        return Err(invalid());
+    }
+    let body = &trimmed[2..];
+    if body.is_empty()
+        || !body
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '*'))
+    {
+        return Err(invalid());
+    }
+    if body
+        .split('/')
+        .any(|segment| matches!(segment, "" | "." | ".."))
+    {
+        return Err(invalid());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// True when one opened file passes the optional `path` and `user` filters.
+///
+/// The `path` filter is a Perforce file spec matched as a case-insensitive
+/// depot-path prefix (depot paths are hierarchical, and Perforce paths are
+/// case-insensitive on most platforms): `//game/main/...`, `//game/main`, and
+/// `//game/main/Source` all match every file under their prefix. The `user`
+/// filter is a case-insensitive exact match on the opening user. `None`
+/// filters match everything.
+pub fn opened_file_matches_filter(
+    file: &OpenedFile,
+    path: Option<&str>,
+    user: Option<&str>,
+) -> bool {
+    if let Some(path) = path.map(str::trim).filter(|path| !path.is_empty()) {
+        let prefix = path.trim_end_matches('/');
+        let prefix = prefix.strip_suffix("/...").unwrap_or(prefix);
+        if !file
+            .depot_file
+            .to_ascii_lowercase()
+            .starts_with(&prefix.to_ascii_lowercase())
+        {
+            return false;
+        }
+    }
+    if let Some(user) = user.map(str::trim).filter(|user| !user.is_empty()) {
+        if !file.user.eq_ignore_ascii_case(user) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Validates a `commitGroup` display label before writing it via `p4 property`.
 ///
 /// Labels are trimmed, must be non-empty, at most [`MAX_COMMIT_GROUP_LEN`]
@@ -940,6 +1062,24 @@ pub trait P4Client: Send + Sync {
     /// server identifiers; `None` queries every configured server.
     async fn list_groups(&self, commit_servers: Option<&[String]>)
         -> Result<Vec<P4Group>, P4Error>;
+    /// Lists files currently opened in client workspaces across every
+    /// configured commit server (`p4 -ztag opened -a`, strictly read-only:
+    /// never invokes interactive or mutating flags), each attributed to the
+    /// commit server that reported it.
+    ///
+    /// `path` optionally narrows results to one Perforce file spec (already
+    /// validated with [`validate_opened_file_filter`]); `user` optionally
+    /// narrows results to one user (case-insensitive); `limit` optionally
+    /// caps the merged cross-server list. `commit_servers` optionally limits
+    /// the fan-out to the given commit server identifiers; `None` queries
+    /// every configured server.
+    async fn list_opened(
+        &self,
+        path: Option<&str>,
+        user: Option<&str>,
+        limit: Option<usize>,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<OpenedFile>, P4Error>;
     /// Persists a new `commitGroup` display label for a commit server via
     /// `p4 property -a -n p4hub.commitGroup -v <new_commit_group>`.
     async fn set_commit_group(

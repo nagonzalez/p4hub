@@ -9,15 +9,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
-    normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, License, MonitorProcess,
-    P4Client, P4Error, P4Group, P4User, ProtectTable, SetCommitGroupResult, Stream,
-    TopologySnapshot, UpgradeStep,
+    normalize_commit_server_filters, validate_opened_file_filter, Changelist, ClientWorkspace,
+    Depot, License, MonitorProcess, OpenedFile, P4Client, P4Error, P4Group, P4User, ProtectTable,
+    SetCommitGroupResult, Stream, TopologySnapshot, UpgradeStep,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
 pub const DEFAULT_CHANGES_LIMIT: usize = 25;
 /// Maximum number of changelists accepted by `GET /api/v1/changes`.
 pub const MAX_CHANGES_LIMIT: usize = 200;
+/// Maximum number of opened files accepted by `GET /api/v1/opened`.
+pub const MAX_OPENED_LIMIT: usize = 1000;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -73,6 +75,7 @@ pub struct CacheTtlResponse {
     pub users_secs: u64,
     pub clients_secs: u64,
     pub groups_secs: u64,
+    pub opened_secs: u64,
     pub upgrades_secs: u64,
 }
 
@@ -98,6 +101,7 @@ fn cache_status(client: &CachedP4Client) -> CacheStatusResponse {
             users_secs: ttls.users.as_secs(),
             clients_secs: ttls.clients.as_secs(),
             groups_secs: ttls.groups.as_secs(),
+            opened_secs: ttls.opened.as_secs(),
             upgrades_secs: ttls.upgrades.as_secs(),
         },
     }
@@ -351,6 +355,90 @@ pub async fn groups(
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })?;
     Ok((cache_headers(outcome, backend), Json(groups)))
+}
+
+/// Lists files currently opened in client workspaces across every configured
+/// commit server.
+///
+/// Backed by the strictly read-only `p4 -ztag opened -a` command: it never
+/// invokes interactive or mutating flags. Supports the optional `?path=` file
+/// spec and `?user=` filters plus the shared `?commitServer=` / `?commitGroup=`
+/// filters and `?refresh=true` cache bypass like every other cached GET
+/// endpoint. A commit server that fails (e.g. one that restricts
+/// `p4 opened -a` to `super`/`admin` users) is skipped by the provider instead
+/// of failing the whole request, so one server never hides the other commit
+/// servers' opens.
+#[derive(Debug, Deserialize)]
+pub struct OpenedQuery {
+    /// Optional Perforce file spec filter, e.g. `?path=//game/main/...`.
+    pub path: Option<String>,
+    /// Optional user filter (case-insensitive), e.g. `?user=alice`.
+    pub user: Option<String>,
+    /// Maximum number of opened files to return after the cross-server merge
+    /// (capped at [`MAX_OPENED_LIMIT`]); unbounded when omitted.
+    pub max: Option<usize>,
+    /// Optional commit server filter, e.g. `?commitServer=commit-a` or the
+    /// comma-separated `?commitServer=commit-a,commit-b`.
+    #[serde(rename = "commitServer")]
+    pub commit_server: Option<String>,
+    /// Optional commit group filter, e.g. `?commitGroup=p4-commit-01`. Both
+    /// parameters match an entity's `commitGroup`, `serverId`, or
+    /// `commitServer`, and may be combined.
+    #[serde(rename = "commitGroup")]
+    pub commit_group: Option<String>,
+    /// Bypasses the cache read and refreshes the entry (`?refresh=true`).
+    pub refresh: Option<String>,
+}
+
+pub async fn opened(
+    State(state): State<AppState>,
+    Query(query): Query<OpenedQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<OpenedFile>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    // `p4 opened` file specs must be safe and valid; reject 0 instead of
+    // letting it surface as a 502, and clamp oversized maxima.
+    let path = match query.path.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            validate_opened_file_filter(raw)
+                .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?,
+        ),
+        _ => None,
+    };
+    let user = query
+        .user
+        .as_deref()
+        .map(str::trim)
+        .filter(|user| !user.is_empty());
+    let max = match query.max {
+        Some(0) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "max must be a positive integer (>= 1)".to_string(),
+            ))
+        }
+        Some(max) => Some(max.min(MAX_OPENED_LIMIT)),
+        None => None,
+    };
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (opened_files, outcome, backend) = state
+        .p4
+        .list_opened_cached(
+            path.as_deref(),
+            user,
+            max,
+            commit_servers.as_deref(),
+            refresh,
+        )
+        .await
+        .map_err(|err| match err {
+            // Invalid path/user filters are client errors, not p4 faults.
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(opened_files)))
 }
 
 /// Lists Perforce server upgrade steps across every configured commit server.

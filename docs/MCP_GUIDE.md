@@ -149,6 +149,35 @@ server reporting zero processes returns an empty list).
 Non-string `depot` or `commitServer` arguments are rejected with JSON-RPC error
 `-32602` (invalid params).
 
+### `p4_list_opened`
+
+List files currently opened in client workspaces (strictly read-only
+`p4 -ztag opened -a`; the tool never invokes interactive or mutating flags)
+across every configured commit server with commit server attribution, the
+changelist holding the open (`default` or numbered), client, user, optional
+host, depot file, raw action, multiline-safe changelist description, and the
+optional head revision/action/time fields. A commit server that denies
+`p4 opened -a` (protected installations restrict it to `super`/`admin` users)
+is skipped individually so the other servers' opens survive; the tool only
+fails when every configured commit server failed (a healthy server reporting
+zero opens returns an empty list).
+
+- **Input schema:**
+
+  | Argument | Type | Required | Description |
+  | --- | --- | --- | --- |
+  | `path` | string | no | Optional Perforce file spec filter (e.g. `"//game/main/..."`), matched as a case-insensitive depot-path prefix. Must start with `//` and contain only path characters. |
+  | `user` | string | no | Optional user filter (case-insensitive exact match), e.g. `"alice"`. |
+  | `max` | integer | no | Optional maximum number of opened files after the cross-server merge (minimum `1`, capped at `1000`). Omit for the full merged list. |
+  | `commitServer` | string | no | Optional commit server identifier(s) (comma-separated for several) to limit opens to those commit servers. |
+  | `commitGroup` | string | no | Optional commit group identifier(s) (comma-separated for several) matching an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+
+- **Output:** JSON array of opened files, each with `commitServer`, `commitGroup` (commit root `ServerID`), `serverId` (the reporting commit server's `ServerID`), `change` (`default` or the numbered changelist), `client`, `user`, `host` (`null` when not reported), `depotFile`, `action` (raw p4 action: `add`, `edit`, `delete`, `branch`, `move/add`, `integrate`, ...), `description` (multiline-safe; `null` for the default changelist), `headRev` (`null` when the file has no head revision), `headAction` (`null` when not reported), and `headTime` (unix epoch seconds; `null` when not reported).
+
+Non-string `path`, `user`, `commitServer`, or `commitGroup` arguments, an
+invalid `path` file spec, or a `max` below `1` are rejected with JSON-RPC
+error `-32602` (invalid params).
+
 ### `p4_list_upgrades`
 
 List Perforce server upgrade steps (strictly read-only
@@ -336,6 +365,22 @@ curl -s http://localhost:3001/mcp \
     "id": 8,
     "method": "tools/call",
     "params": { "name": "p4_list_changes", "arguments": { "limit": 10, "depot": "game" } }
+  }'
+```
+
+### Call `p4_list_opened` (filtered by file spec and user)
+
+```bash
+curl -s http://localhost:3001/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 9,
+    "method": "tools/call",
+    "params": {
+      "name": "p4_list_opened",
+      "arguments": { "path": "//game/main/...", "user": "alice" }
+    }
   }'
 ```
 

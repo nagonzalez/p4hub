@@ -37,6 +37,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/users", get(api::users))
         .route("/api/v1/clients", get(api::clients))
         .route("/api/v1/groups", get(api::groups))
+        .route("/api/v1/opened", get(api::opened))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -157,6 +158,7 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["usersSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["clientsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["groupsSecs"], 300);
+        assert_eq!(json["cache"]["ttls"]["openedSecs"], 30);
         assert_eq!(json["cache"]["ttls"]["upgradesSecs"], 300);
     }
 
@@ -234,6 +236,23 @@ mod tests {
         assert_eq!(res.headers()["x-cache"], "BYPASS");
         // Filtered and unfiltered group queries are distinct cache keys.
         let res = get(app.clone(), "/api/v1/groups?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+
+        // Opened files carry the same cache semantics, including
+        // ?refresh=true.
+        let res = get(app.clone(), "/api/v1/opened").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/opened").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/opened?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        // Filtered and unfiltered opened queries are distinct cache keys.
+        let res = get(app.clone(), "/api/v1/opened?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        // Path/user/limit parameters are distinct cache keys too.
+        let res = get(app.clone(), "/api/v1/opened?path=//game/main/...").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/opened?max=5").await;
         assert_eq!(res.headers()["x-cache"], "MISS");
 
         // Upgrade steps carry the same cache semantics, including
@@ -460,7 +479,7 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 14);
 
         let call_req = Request::builder()
             .method("POST")
@@ -1110,6 +1129,15 @@ mod tests {
             ("p4_list_groups", json!({ "commitServer": 123 })),
             ("p4_list_groups", json!({ "commitGroup": ["commit-a"] })),
             ("p4_list_groups", json!({ "commitServer": null })),
+            ("p4_list_opened", json!({ "commitServer": 123 })),
+            (
+                "p4_list_opened",
+                json!({ "path": "//depot/x", "commitGroup": ["commit-a"] }),
+            ),
+            (
+                "p4_list_opened",
+                json!({ "user": "alice", "commitServer": null }),
+            ),
         ] {
             let req = Request::builder()
                 .method("POST")
@@ -1216,6 +1244,7 @@ mod tests {
             "p4_list_users",
             "p4_list_clients",
             "p4_list_groups",
+            "p4_list_opened",
         ] {
             let tool = tools
                 .iter()
@@ -2334,5 +2363,193 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    /// `GET /api/v1/opened` returns the mock opened-file field set with full
+    /// multi-commit-server attribution, honors `?path=` / `?user=` / `?max=`
+    /// filters, and rejects invalid file specs and zero maxima.
+    #[tokio::test]
+    async fn opened_endpoint_returns_mock_opened_files_with_full_field_set() {
+        async fn get_json(uri: &str) -> Value {
+            let res = test_app()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = res.status();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            let json: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(status, StatusCode::OK, "{json}");
+            json
+        }
+
+        let opened = get_json("/api/v1/opened").await;
+        let opened = opened.as_array().unwrap();
+        assert_eq!(opened.len(), 7);
+        for file in opened {
+            // Every open carries its originating commit server identity.
+            let server = file["commitServer"].as_str().unwrap();
+            assert!(
+                server == "commit-us-west" || server == "commit-eu-central",
+                "unattributed open {file}"
+            );
+            assert_eq!(file["serverId"], file["commitServer"]);
+            assert_eq!(file["commitGroup"], file["commitServer"]);
+            // The full `p4 -ztag opened -a` field set is present; optional
+            // fields serialize as null when servers omit them.
+            for field in ["change", "client", "user", "depotFile", "action"] {
+                assert!(file[field].is_string(), "{file} missing {field}");
+            }
+            assert!(file["host"].is_string() || file["host"].is_null());
+            assert!(file["description"].is_string() || file["description"].is_null());
+            assert!(file["headRev"].is_number() || file["headRev"].is_null());
+            assert!(file["headAction"].is_string() || file["headAction"].is_null());
+            assert!(file["headTime"].is_number() || file["headTime"].is_null());
+        }
+
+        // The path filter matches depot-path prefixes (wildcard or not).
+        let game = get_json("/api/v1/opened?path=//game/main/...").await;
+        assert_eq!(game.as_array().unwrap().len(), 3);
+        let game_exact = get_json("/api/v1/opened?path=//game/main/Source/Player.cpp").await;
+        assert_eq!(game_exact.as_array().unwrap().len(), 1);
+
+        // The user filter is case-insensitive.
+        let alice = get_json("/api/v1/opened?user=ALICE").await;
+        assert_eq!(alice.as_array().unwrap().len(), 2);
+
+        // `max` caps the merged cross-server list.
+        let limited = get_json("/api/v1/opened?max=2").await;
+        assert_eq!(limited.as_array().unwrap().len(), 2);
+
+        // Invalid file specs are client errors, not p4 faults.
+        for bad_path in ["game/main", "//depot/@all", "//depot/..", "//depot/a%20b"] {
+            let res = test_app()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/opened?path={bad_path}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad_path}");
+        }
+        // A zero maximum is rejected like the changes endpoint rejects 0.
+        let res = get(test_app(), "/api/v1/opened?max=0").await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// `GET /api/v1/opened` supports the `?commitServer=` / `?commitGroup=`
+    /// filters like every other list endpoint.
+    #[tokio::test]
+    async fn opened_endpoint_supports_commit_server_filter() {
+        async fn get_json(uri: &str) -> Value {
+            let res = test_app()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        // Either spelling of the commit server identifier is accepted.
+        let by_id = get_json("/api/v1/opened?commitServer=commit-eu-central").await;
+        let by_name = get_json("/api/v1/opened?commitServer=p4-commit-02").await;
+        assert_eq!(by_id, by_name);
+        assert_eq!(by_id.as_array().unwrap().len(), 3);
+        assert!(by_id
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|file| file["commitServer"] == "commit-eu-central"));
+
+        // Comma-separated filters aggregate both commit servers.
+        let combined =
+            get_json("/api/v1/opened?commitServer=commit-us-west,commit-eu-central").await;
+        assert_eq!(combined.as_array().unwrap().len(), 7);
+
+        let unknown = get_json("/api/v1/opened?commitServer=commit-nowhere").await;
+        assert_eq!(unknown.as_array().unwrap().len(), 0);
+    }
+
+    /// The `p4_list_opened` MCP tool returns the full opened-file field set,
+    /// honors the `path` / `user` / `max` filters and the shared
+    /// `commitServer` / `commitGroup` filters, and rejects invalid arguments
+    /// with JSON-RPC -32602.
+    #[tokio::test]
+    async fn mcp_p4_list_opened_tool_works() {
+        async fn call(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_list_opened", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let all = call(json!({})).await;
+        assert!(all["error"].is_null(), "{all:?}");
+        let text = all["result"]["content"][0]["text"].as_str().unwrap();
+        let opened: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(opened.as_array().unwrap().len(), 7);
+        assert!(text.contains("//game/main/Source/Player.cpp"));
+        assert!(text.contains("franz_spec_ws"));
+
+        let filtered = call(json!({ "commitServer": "commit-us-west" })).await;
+        assert!(filtered["error"].is_null(), "{filtered:?}");
+        let text = filtered["result"]["content"][0]["text"].as_str().unwrap();
+        let opened: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(opened.as_array().unwrap().len(), 4);
+
+        // path/user/max filters behave like the REST query parameters.
+        let game = call(json!({ "path": "//game/main/..." })).await;
+        let text = game["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        let alice = call(json!({ "user": "alice" })).await;
+        let text = alice["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let limited = call(json!({ "max": 2 })).await;
+        let text = limited["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Invalid arguments are JSON-RPC client errors.
+        let bad_path = call(json!({ "path": "game/main" })).await;
+        assert_eq!(bad_path["error"]["code"], -32602, "{bad_path:?}");
+        let bad_max = call(json!({ "max": 0 })).await;
+        assert_eq!(bad_max["error"]["code"], -32602, "{bad_max:?}");
+        let bad_server = call(json!({ "commitServer": 123 })).await;
+        assert_eq!(bad_server["error"]["code"], -32602, "{bad_server:?}");
     }
 }

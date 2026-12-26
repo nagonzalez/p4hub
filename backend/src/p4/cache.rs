@@ -34,8 +34,8 @@ use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
 use super::{
-    Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot, UpgradeStep,
+    Changelist, ClientWorkspace, Depot, License, MonitorProcess, OpenedFile, P4Client, P4Error,
+    P4Group, P4User, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot, UpgradeStep,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -73,6 +73,7 @@ pub struct CacheTtls {
     pub users: Duration,
     pub clients: Duration,
     pub groups: Duration,
+    pub opened: Duration,
     pub upgrades: Duration,
 }
 
@@ -89,6 +90,9 @@ impl Default for CacheTtls {
             users: Duration::from_secs(300),
             clients: Duration::from_secs(300),
             groups: Duration::from_secs(300),
+            // Opened files change as users open, edit, and submit files, so
+            // they get a short TTL like streams and changelists.
+            opened: Duration::from_secs(30),
             // Server upgrade steps change only around server upgrades, so
             // they are slow-moving data like users/clients/groups.
             upgrades: Duration::from_secs(300),
@@ -108,6 +112,7 @@ impl CacheTtls {
             users: env_duration("P4HUB_CACHE_TTL_USERS_SECS", 300),
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
             groups: env_duration("P4HUB_CACHE_TTL_GROUPS_SECS", 300),
+            opened: env_duration("P4HUB_CACHE_TTL_OPENED_SECS", 30),
             upgrades: env_duration("P4HUB_CACHE_TTL_UPGRADES_SECS", 300),
         }
     }
@@ -1217,6 +1222,35 @@ impl CachedP4Client {
         .await
     }
 
+    /// Cached strictly read-only `p4 -ztag opened -a` fan-out across every
+    /// configured commit server. Opened files change as users open and
+    /// submit files, so this is fast-moving data keyed by the optional
+    /// path/user/limit filters and commit server filter.
+    pub async fn list_opened_cached(
+        &self,
+        path: Option<&str>,
+        user: Option<&str>,
+        limit: Option<usize>,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<OpenedFile>, CacheOutcome, &'static str), P4Error> {
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&(path, user, limit, servers.as_deref()));
+        let path_owned = path.map(str::to_owned);
+        let user_owned = user.map(str::to_owned);
+        self.cached("opened", &params, self.ttls.opened, refresh, move || {
+            let path = path_owned.clone();
+            let user = user_owned.clone();
+            let servers = servers.clone();
+            async move {
+                self.inner
+                    .list_opened(path.as_deref(), user.as_deref(), limit, servers.as_deref())
+                    .await
+            }
+        })
+        .await
+    }
+
     /// Cached `p4 -ztag upgrades` fan-out across every configured commit
     /// server. Upgrade steps change only around server upgrades, so this is
     /// slow-moving data keyed by the optional commit server filter.
@@ -1337,6 +1371,18 @@ impl P4Client for CachedP4Client {
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<P4Group>, P4Error> {
         self.list_groups_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_opened(
+        &self,
+        path: Option<&str>,
+        user: Option<&str>,
+        limit: Option<usize>,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<OpenedFile>, P4Error> {
+        self.list_opened_cached(path, user, limit, commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1485,6 +1531,18 @@ mod tests {
             &self,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<P4Group>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_opened(
+            &self,
+            _path: Option<&str>,
+            _user: Option<&str>,
+            _limit: Option<usize>,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<OpenedFile>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
