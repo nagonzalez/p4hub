@@ -5,7 +5,7 @@ use async_trait::async_trait;
 
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
-    summarize_servers, validate_commit_group_label, validate_depot_name, Changelist, Depot,
+    summarize_servers, validate_commit_group_label, validate_depot_name, Branch, Changelist, Depot,
     HealthStatus, P4Client, P4Error, P4User, ServerNode, ServerRole, SetCommitGroupResult, Stream,
     TopologySnapshot, COMMIT_GROUP_PROPERTY,
 };
@@ -618,6 +618,65 @@ fn mock_users() -> Vec<P4User> {
     ]
 }
 
+/// Realistic `p4 -ztag branches` mock dataset: fully populated release
+/// branches on both commit servers plus one branch whose optional
+/// `Owner`/`Description` fields the server omits, mirroring real `p4
+/// branches` output shapes.
+fn mock_branches() -> Vec<Branch> {
+    vec![
+        Branch {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            branch: "game/rel/r2025.2".into(),
+            update: Some(1_740_000_000),
+            access: Some(1_740_086_400),
+            owner: "alice".into(),
+            description: "Release branch 2025.2".into(),
+        },
+        Branch {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            branch: "game/rel/r2025.1".into(),
+            update: Some(1_736_480_000),
+            access: Some(1_740_000_000),
+            owner: "bob".into(),
+            description: "Release branch 2025.1".into(),
+        },
+        Branch {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            branch: "tools/hotfix/auth-fix".into(),
+            update: Some(1_739_800_000),
+            access: Some(1_740_172_800),
+            owner: "".into(),
+            description: String::new(),
+        },
+        Branch {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            branch: "spec/hotfix/typo-fixes".into(),
+            update: Some(1_739_500_000),
+            access: Some(1_740_172_800),
+            owner: "franz".into(),
+            description: "Spec hotfix branch".into(),
+        },
+        Branch {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            branch: "partner/rel/ext-2025.1".into(),
+            update: Some(1_738_600_000),
+            access: Some(1_739_913_600),
+            owner: "carol".into(),
+            description: "External partner integration branch".into(),
+        },
+    ]
+}
+
 #[async_trait]
 impl P4Client for MockP4Client {
     fn provider_name(&self) -> &'static str {
@@ -701,6 +760,20 @@ impl P4Client for MockP4Client {
             .map(|mut user| {
                 user.commit_group = self.commit_group_for(&user.commit_server);
                 user
+            })
+            .collect())
+    }
+
+    async fn list_branches(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Branch>, P4Error> {
+        Ok(mock_branches()
+            .into_iter()
+            .filter(|branch| self.matches_filter(&branch.commit_server, commit_servers))
+            .map(|mut branch| {
+                branch.commit_group = self.commit_group_for(&branch.commit_server);
+                branch
             })
             .collect())
     }
@@ -1046,6 +1119,70 @@ mod tests {
         assert!(client.list_users(Some(&[])).await.unwrap().is_empty());
         assert!(client
             .list_users(filters(Some("commit-ap-south")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// The mock branches dataset is attributed to both commit servers, keeps
+    /// the complete `p4 -ztag branches` field set, and honors `commitServer`
+    /// filters (ServerID or p4 server name spelling).
+    #[tokio::test]
+    async fn mock_branches_are_attributed_to_both_commit_servers() {
+        let client = MockP4Client::default();
+
+        let branches = client.list_branches(None).await.expect("branches");
+        assert_eq!(branches.len(), 5);
+        for branch in &branches {
+            assert_eq!(branch.commit_group, branch.commit_server);
+            assert_eq!(branch.server_id, branch.commit_server);
+        }
+        let us_west: Vec<&str> = branches
+            .iter()
+            .filter(|branch| branch.commit_server == COMMIT_US_WEST)
+            .map(|branch| branch.branch.as_str())
+            .collect();
+        assert_eq!(
+            us_west,
+            vec![
+                "game/rel/r2025.2",
+                "game/rel/r2025.1",
+                "tools/hotfix/auth-fix"
+            ]
+        );
+
+        // Fully populated branches mirror the real field set.
+        let release = branches
+            .iter()
+            .find(|branch| branch.branch == "game/rel/r2025.2")
+            .expect("release branch");
+        assert_eq!(release.update, Some(1_740_000_000));
+        assert_eq!(release.access, Some(1_740_086_400));
+        assert_eq!(release.owner, "alice");
+        assert_eq!(release.description, "Release branch 2025.2");
+
+        // Some real servers omit optional Owner/Description fields.
+        let hotfix = branches
+            .iter()
+            .find(|branch| branch.branch == "tools/hotfix/auth-fix")
+            .expect("hotfix branch");
+        assert_eq!(hotfix.owner, "");
+        assert_eq!(hotfix.description, "");
+
+        // `commitServer` filters accept the ServerID or the p4 server name.
+        let eu = client
+            .list_branches(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("filtered branches");
+        let names: Vec<&str> = eu.iter().map(|b| b.branch.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["spec/hotfix/typo-fixes", "partner/rel/ext-2025.1"]
+        );
+
+        assert!(client.list_branches(Some(&[])).await.unwrap().is_empty());
+        assert!(client
+            .list_branches(filters(Some("commit-ap-south")).as_deref())
             .await
             .unwrap()
             .is_empty());

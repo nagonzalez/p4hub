@@ -27,6 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import BranchesView from './BranchesView';
 import ChangesView from './ChangesView';
 import CommitServerFilter from './CommitServerFilter';
 import DepotsStreamsView from './DepotsStreamsView';
@@ -66,12 +67,13 @@ const STATUS_BADGE: Record<HealthStatus, string> = {
     'bg-rose-500/10 text-rose-700 ring-1 ring-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300',
 };
 
-type Tab = 'topology' | 'depots' | 'changes' | 'users';
+type Tab = 'topology' | 'depots' | 'changes' | 'branches' | 'users';
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'topology', label: 'Topology' },
   { id: 'depots', label: 'Depots & Streams' },
   { id: 'changes', label: 'Changelists' },
+  { id: 'branches', label: 'Branches' },
   { id: 'users', label: 'Users' },
 ];
 
@@ -872,6 +874,7 @@ export default function App() {
         {tab === 'topology' && <TopologyView />}
         {tab === 'depots' && <DepotsStreamsView />}
         {tab === 'changes' && <ChangesView />}
+        {tab === 'branches' && <BranchesView />}
         {tab === 'users' && <UsersView />}
       </main>
     </div>

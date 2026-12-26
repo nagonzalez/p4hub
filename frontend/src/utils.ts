@@ -1,4 +1,4 @@
-import type { Changelist, P4User, ServerRole, Stream } from './types';
+import type { Branch, Changelist, P4User, ServerRole, Stream } from './types';
 
 export function formatUptime(seconds: number): string {
   if (seconds <= 0) return '0m';
@@ -61,6 +61,18 @@ export function userMatchesQuery(user: P4User, query: string): boolean {
     (user.fullName?.toLowerCase().includes(needle) ?? false) ||
     (user.userType?.toLowerCase().includes(needle) ?? false) ||
     (user.authMethod?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/** Case-insensitive branch search across branch name, owner, and description. */
+export function branchMatchesQuery(branch: Branch, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    branch.branch.toLowerCase().includes(needle) ||
+    branch.owner.toLowerCase().includes(needle) ||
+    branch.description.toLowerCase().includes(needle)
   );
 }
 

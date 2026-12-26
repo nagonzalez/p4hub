@@ -31,6 +31,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/streams", get(api::streams))
         .route("/api/v1/changes", get(api::changes))
         .route("/api/v1/users", get(api::users))
+        .route("/api/v1/branches", get(api::branches))
         .route("/mcp", post(mcp::handle_mcp))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -149,6 +150,7 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["streamsSecs"], 30);
         assert_eq!(json["cache"]["ttls"]["changesSecs"], 10);
         assert_eq!(json["cache"]["ttls"]["usersSecs"], 300);
+        assert_eq!(json["cache"]["ttls"]["branchesSecs"], 120);
     }
 
     #[tokio::test]
@@ -203,6 +205,17 @@ mod tests {
         assert_eq!(res.headers()["x-cache"], "BYPASS");
         // Filtered and unfiltered user queries are distinct cache keys.
         let res = get(app.clone(), "/api/v1/users?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+
+        // Branches carry the same cache semantics, including ?refresh=true.
+        let res = get(app.clone(), "/api/v1/branches").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/branches").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/branches?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        // Filtered and unfiltered branch queries are distinct cache keys.
+        let res = get(app.clone(), "/api/v1/branches?commitServer=commit-us-west").await;
         assert_eq!(res.headers()["x-cache"], "MISS");
     }
 
@@ -386,6 +399,14 @@ mod tests {
         assert!(users
             .iter()
             .all(|user| user["commitGroup"] == "commit-us-west"));
+
+        // The branches endpoint filters identically.
+        let branches = get_json("/api/v1/branches?commitGroup=p4-commit-01").await;
+        let branches = branches.as_array().unwrap();
+        assert!(!branches.is_empty());
+        assert!(branches
+            .iter()
+            .all(|branch| branch["commitGroup"] == "commit-us-west"));
     }
 
     #[tokio::test]
@@ -402,7 +423,7 @@ mod tests {
         assert_eq!(list_res.status(), StatusCode::OK);
         let list_body = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
         let list_json: Value = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 8);
 
         let call_req = Request::builder()
             .method("POST")
@@ -1042,6 +1063,9 @@ mod tests {
             ("p4_list_users", json!({ "commitServer": 123 })),
             ("p4_list_users", json!({ "commitGroup": ["commit-a"] })),
             ("p4_list_users", json!({ "commitServer": null })),
+            ("p4_list_branches", json!({ "commitServer": 123 })),
+            ("p4_list_branches", json!({ "commitGroup": ["commit-a"] })),
+            ("p4_list_branches", json!({ "commitServer": null })),
         ] {
             let req = Request::builder()
                 .method("POST")
@@ -1392,6 +1416,139 @@ mod tests {
         assert_eq!(
             names,
             vec!["alice", "bob", "build-service", "dave", "erin", "p4monitor"]
+        );
+
+        let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
+        let text = unknown["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    /// `GET /api/v1/branches` returns the mock branch specs with the complete
+    /// `p4 -ztag branches` field set and commit server attribution.
+    #[tokio::test]
+    async fn branches_endpoint_returns_mock_branches_with_full_field_set() {
+        let res = get(test_app(), "/api/v1/branches").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let branches = json.as_array().unwrap();
+        // 3 branches on `commit-us-west` and 2 on `commit-eu-central`.
+        assert_eq!(branches.len(), 5);
+
+        let release = branches
+            .iter()
+            .find(|branch| branch["branch"] == "game/rel/r2025.2")
+            .expect("release branch");
+        assert_eq!(release["update"], 1_740_000_000);
+        assert_eq!(release["access"], 1_740_086_400);
+        assert_eq!(release["owner"], "alice");
+        assert_eq!(release["description"], "Release branch 2025.2");
+        // Every branch carries the commit server that reported it.
+        assert_eq!(release["commitServer"], "commit-us-west");
+        assert_eq!(release["commitGroup"], "commit-us-west");
+        assert_eq!(release["serverId"], "commit-us-west");
+
+        // Optional fields some servers omit stay null/empty without breaking
+        // the record.
+        let hotfix = branches
+            .iter()
+            .find(|branch| branch["branch"] == "tools/hotfix/auth-fix")
+            .expect("hotfix branch");
+        assert_eq!(hotfix["owner"], "");
+        assert_eq!(hotfix["description"], "");
+    }
+
+    /// `?commitServer=` / `?commitGroup=` narrow the branch list to the
+    /// requested commit servers; unknown identifiers match nothing.
+    #[tokio::test]
+    async fn branches_endpoint_supports_commit_server_filter() {
+        async fn get_json(uri: &str) -> Value {
+            let res = get(test_app(), uri).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        // Either spelling of the commit server identifier is accepted.
+        let by_id = get_json("/api/v1/branches?commitServer=commit-eu-central").await;
+        let by_name = get_json("/api/v1/branches?commitServer=p4-commit-02").await;
+        assert_eq!(by_id, by_name);
+        let names: Vec<&str> = by_id
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|branch| branch["branch"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["spec/hotfix/typo-fixes", "partner/rel/ext-2025.1"]
+        );
+
+        // Comma-separated filters aggregate both commit servers.
+        let combined =
+            get_json("/api/v1/branches?commitServer=commit-us-west,commit-eu-central").await;
+        assert_eq!(combined.as_array().unwrap().len(), 5);
+
+        let unknown = get_json("/api/v1/branches?commitServer=commit-nowhere").await;
+        assert_eq!(unknown.as_array().unwrap().len(), 0);
+    }
+
+    /// The `p4_list_branches` MCP tool returns the full branch field set and
+    /// honors the shared `commitServer` / `commitGroup` filters.
+    #[tokio::test]
+    async fn mcp_p4_list_branches_tool_works() {
+        async fn call(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_list_branches", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let all = call(json!({})).await;
+        assert!(all["error"].is_null(), "{all:?}");
+        let text = all["result"]["content"][0]["text"].as_str().unwrap();
+        let branches: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(branches.as_array().unwrap().len(), 5);
+        assert!(text.contains("game/rel/r2025.2"));
+        assert!(text.contains("spec/hotfix/typo-fixes"));
+
+        let filtered = call(json!({ "commitServer": "commit-us-west" })).await;
+        assert!(filtered["error"].is_null(), "{filtered:?}");
+        let text = filtered["result"]["content"][0]["text"].as_str().unwrap();
+        let branches: Value = serde_json::from_str(text).unwrap();
+        let names: Vec<&str> = branches
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|branch| branch["branch"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "game/rel/r2025.2",
+                "game/rel/r2025.1",
+                "tools/hotfix/auth-fix"
+            ]
         );
 
         let unknown = call(json!({ "commitServer": "commit-nowhere" })).await;
