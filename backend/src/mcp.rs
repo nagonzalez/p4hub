@@ -194,6 +194,29 @@ pub async fn handle_mcp(
                             },
                             "additionalProperties": false
                         }
+                    },
+                    {
+                        "name": "p4_set_commit_group",
+                        "description": "Relabel a commit server's commitGroup display name by persisting the p4hub.commitGroup Perforce property via `p4 property -a` and invalidating cached views.",
+                        "inputSchema": {
+                            "type": "object",
+                            "required": ["serverId", "newCommitGroup"],
+                            "properties": {
+                                "serverId": {
+                                    "type": "string",
+                                    "description": "ServerID of the commit server to relabel."
+                                },
+                                "currentCommitGroup": {
+                                    "type": "string",
+                                    "description": "Optional current commitGroup label for context."
+                                },
+                                "newCommitGroup": {
+                                    "type": "string",
+                                    "description": "New commitGroup display label (1-64 chars, letters/digits/'-'/'_'/'.', no leading '-' or '..')."
+                                }
+                            },
+                            "additionalProperties": false
+                        }
                     }
                 ]
             }),
@@ -401,6 +424,66 @@ pub async fn handle_mcp(
                             ))
                         }
                         Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
+                "p4_set_commit_group" => {
+                    let args = req.params.get("arguments");
+                    let server_id = match string_argument(args, "serverId") {
+                        Ok(Some(value)) if !value.trim().is_empty() => value.trim(),
+                        _ => {
+                            return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'serverId' must be a non-empty string",
+                            ))
+                        }
+                    };
+                    let current_commit_group = match string_argument(args, "currentCommitGroup") {
+                        Ok(value) => value,
+                        Err(()) => {
+                            return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'currentCommitGroup' must be a string",
+                            ))
+                        }
+                    };
+                    let new_commit_group = match string_argument(args, "newCommitGroup") {
+                        Ok(Some(value)) => value,
+                        _ => {
+                            return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'newCommitGroup' must be a string",
+                            ))
+                        }
+                    };
+                    match state
+                        .p4
+                        .set_commit_group_and_invalidate(
+                            server_id,
+                            current_commit_group,
+                            new_commit_group,
+                        )
+                        .await
+                    {
+                        Ok(result) => {
+                            let text = serde_json::to_string_pretty(&result).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => {
+                            let code = match err {
+                                P4Error::InvalidInput(_) => -32602,
+                                P4Error::PermissionDenied(_) => -32003,
+                                _ => -32000,
+                            };
+                            Json(JsonRpcResponse::err(id, code, err.to_string()))
+                        }
                     }
                 }
                 other => Json(JsonRpcResponse::err(

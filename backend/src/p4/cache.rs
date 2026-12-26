@@ -33,7 +33,10 @@ use serde::{de::DeserializeOwned, Serialize};
 use tokio::sync::{watch, Mutex};
 use tracing::warn;
 
-use super::{Changelist, Depot, P4Client, P4Error, P4Group, P4User, Stream, TopologySnapshot};
+use super::{
+    Changelist, Depot, P4Client, P4Error, P4Group, P4User, SetCommitGroupResult, Stream,
+    TopologySnapshot,
+};
 
 /// Whether a cached value was served, recomputed, or bypassed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,6 +259,9 @@ pub trait CacheStore: Send + Sync {
     /// the backend that accepted the write (the one that will serve the next
     /// read).
     async fn set(&self, key: String, value: Vec<u8>, ttl: Duration) -> &'static str;
+
+    /// Invalidates cached entries whose key starts with `prefix`.
+    async fn invalidate_prefix(&self, prefix: &str);
 }
 
 /// One moka cache instance per distinct TTL (moka applies its expiry policy
@@ -352,6 +358,15 @@ impl CacheStore for MokaStore {
     async fn set(&self, key: String, value: Vec<u8>, ttl: Duration) -> &'static str {
         self.cache_for(ttl).await.insert(key, value).await;
         CacheBackend::Moka.as_str()
+    }
+
+    async fn invalidate_prefix(&self, _prefix: &str) {
+        let caches: Vec<Arc<moka::future::Cache<String, Vec<u8>>>> =
+            self.caches.lock().await.values().cloned().collect();
+        for cache in caches {
+            cache.invalidate_all();
+            cache.run_pending_tasks().await;
+        }
     }
 }
 
@@ -847,6 +862,68 @@ impl CacheStore for ValkeyStore {
             }
         }
     }
+
+    async fn invalidate_prefix(&self, prefix: &str) {
+        self.fallback.invalidate_prefix(prefix).await;
+        let _probe_guard = match self.acquire_valkey_gate() {
+            CircuitGate::Open => return,
+            CircuitGate::Proceed(guard) => guard,
+        };
+        let mut conn = self.conn.clone();
+        let pattern = format!("{prefix}*");
+        let mut cursor: u64 = 0;
+        loop {
+            let scan_res = tokio::time::timeout(
+                VALKEY_COMMAND_TIMEOUT,
+                redis::cmd("SCAN")
+                    .arg(cursor)
+                    .arg("MATCH")
+                    .arg(&pattern)
+                    .arg("COUNT")
+                    .arg(100)
+                    .query_async::<(u64, Vec<String>)>(&mut conn),
+            )
+            .await;
+            let (next_cursor, keys) = match scan_res {
+                Ok(Ok(pair)) => {
+                    self.mark_healthy();
+                    pair
+                }
+                Ok(Err(err)) => {
+                    self.mark_degraded(&format!("valkey SCAN {pattern:?} failed: {err}"));
+                    return;
+                }
+                Err(_) => {
+                    self.mark_degraded(&format!(
+                        "valkey SCAN {pattern:?} timed out after {}s",
+                        VALKEY_COMMAND_TIMEOUT.as_secs()
+                    ));
+                    return;
+                }
+            };
+            if !keys.is_empty() {
+                let del_res = tokio::time::timeout(
+                    VALKEY_COMMAND_TIMEOUT,
+                    redis::cmd("DEL").arg(&keys).query_async::<()>(&mut conn),
+                )
+                .await;
+                if let Ok(Err(err)) = del_res {
+                    self.mark_degraded(&format!("valkey DEL failed: {err}"));
+                    return;
+                } else if del_res.is_err() {
+                    self.mark_degraded(&format!(
+                        "valkey DEL timed out after {}s",
+                        VALKEY_COMMAND_TIMEOUT.as_secs()
+                    ));
+                    return;
+                }
+            }
+            if next_cursor == 0 {
+                break;
+            }
+            cursor = next_cursor;
+        }
+    }
 }
 
 /// Builds the cache backend selected by configuration.
@@ -1117,6 +1194,29 @@ impl CachedP4Client {
         })
         .await
     }
+
+    /// Invalidates every cached entry belonging to this provider (topology,
+    /// depots, streams, changes, and users).
+    pub async fn invalidate_all(&self) {
+        let prefix = format!("p4hub:{}:", self.inner.provider_name());
+        self.store.invalidate_prefix(&prefix).await;
+    }
+
+    /// Persists a new `commitGroup` label and immediately invalidates cached
+    /// views so the updated label appears right away.
+    pub async fn set_commit_group_and_invalidate(
+        &self,
+        server_id: &str,
+        current_commit_group: Option<&str>,
+        new_commit_group: &str,
+    ) -> Result<SetCommitGroupResult, P4Error> {
+        let result = self
+            .inner
+            .set_commit_group(server_id, current_commit_group, new_commit_group)
+            .await?;
+        self.invalidate_all().await;
+        Ok(result)
+    }
 }
 
 #[async_trait]
@@ -1171,6 +1271,16 @@ impl P4Client for CachedP4Client {
         self.list_groups_cached(commit_servers, false)
             .await
             .map(|(value, ..)| value)
+    }
+
+    async fn set_commit_group(
+        &self,
+        server_id: &str,
+        current_commit_group: Option<&str>,
+        new_commit_group: &str,
+    ) -> Result<SetCommitGroupResult, P4Error> {
+        self.set_commit_group_and_invalidate(server_id, current_commit_group, new_commit_group)
+            .await
     }
 }
 
@@ -1265,6 +1375,21 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
+        }
+
+        async fn set_commit_group(
+            &self,
+            server_id: &str,
+            current_commit_group: Option<&str>,
+            new_commit_group: &str,
+        ) -> Result<SetCommitGroupResult, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(SetCommitGroupResult {
+                server_id: server_id.to_string(),
+                previous_commit_group: current_commit_group.unwrap_or(server_id).to_string(),
+                commit_group: new_commit_group.to_string(),
+                property: crate::p4::COMMIT_GROUP_PROPERTY.to_string(),
+            })
         }
     }
 

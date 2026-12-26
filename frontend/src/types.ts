@@ -73,6 +73,19 @@ export interface TopologySnapshot {
   groups: CommitServerGroup[];
 }
 
+export interface SetCommitGroupRequest {
+  serverId: string;
+  currentCommitGroup: string;
+  newCommitGroup: string;
+}
+
+export interface SetCommitGroupResult {
+  serverId: string;
+  previousCommitGroup: string;
+  commitGroup: string;
+  property: string;
+}
+
 export interface Depot {
   /** Identifier of the commit server this depot lives on (`ServerID`). */
   commitServer: string;
