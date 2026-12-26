@@ -420,6 +420,124 @@ curl "http://localhost:8080/api/v1/changes?commitServer=commit-eu-central"
 
 ---
 
+## `GET /api/v1/streamlog`
+
+Lists Perforce stream spec histories (backed by `p4 -ztag streamlog`) across
+every configured commit server. Strictly read-only: p4hub never invokes
+interactive or mutating `p4 streamlog` flags.
+
+For each stream on each selected commit server, p4hub runs
+`p4 -ztag streamlog <stream>` concurrently and returns one entry per stream
+with its full revision history (newest-first, as p4 reports it). Streams a
+commit server does not host produce p4's `doesn't exist` error and are skipped
+without failing the request; a commit server that denies `p4 streamlog` with a
+permission error (insufficient permissions, e.g. a `super`/`admin`-only
+installation) is skipped while other commit servers succeed. Only an
+all-denied fan-out fails; genuine failures (unreachable server, auth error)
+propagate as `502 Bad Gateway` instead of being masked as an empty history
+list.
+
+**Query parameters**
+
+| Parameter      | Type   | Required | Description                                                              |
+|----------------|--------|----------|--------------------------------------------------------------------------|
+| `stream`       | string | no       | Stream spec filter, e.g. `//game/main` or the shortened `game/main`. Omit to list every stream on every selected commit server. |
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Matches `commitGroup`, `serverId`, or the commit server name. Omit to query every configured commit server. |
+| `commitGroup`  | string | no       | Commit group filter; combined with `commitServer` (both match the same entity identity fields). |
+| `refresh`      | string | no       | `true`/`1`/`yes` bypasses the cache read and refreshes the entry. |
+
+Invalid input returns `400 Bad Request`: a `stream` filter containing wildcard (`...`, `*`), revision (`#rev`, `@date`, `...#have`), or flag-lookalike specifiers — the filter can never be parsed as a CLI flag or wildcard.
+
+**Example request**
+
+```bash
+curl "http://localhost:8080/api/v1/streamlog"
+curl "http://localhost:8080/api/v1/streamlog?stream=game/main"
+curl "http://localhost:8080/api/v1/streamlog?commitServer=commit-eu-central"
+curl "http://localhost:8080/api/v1/streamlog?stream=//game/main&refresh=true"
+```
+
+**Example response** — `200 OK`
+
+```json
+[
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "p4-commit-01",
+    "serverId": "p4-commit-01",
+    "stream": "//game/dev",
+    "revisions": [
+      {
+        "revision": 0,
+        "change": 48020,
+        "action": "edit",
+        "time": 1739913600,
+        "user": "erin",
+        "client": "erin_game_ws",
+        "associatedChange": 48020,
+        "description": "Relaxed lockdesc for daytime integration work.",
+        "branches": []
+      },
+      {
+        "revision": 1,
+        "change": 45200,
+        "action": "add",
+        "time": 1735000000,
+        "user": "gamedevs",
+        "client": "bob_engine_ws",
+        "associatedChange": 45200,
+        "description": "Stream //game/dev saved.",
+        "branches": [
+          {
+            "how": "branch into",
+            "stream": "//game/main",
+            "field": "Paths",
+            "startFromChange": "default",
+            "endFromChange": "45199"
+          }
+        ]
+      }
+    ]
+  }
+]
+```
+
+`StreamLogEntry` fields:
+
+| Field         | Type   | Description                                                        |
+|---------------|--------|--------------------------------------------------------------------|
+| `commitServer`| string | Identifier of the commit server that reported this history.         |
+| `commitGroup` | string | Commit group (commit root `ServerID`) the stream's commit server belongs to. |
+| `serverId`    | string | `ServerID` of the commit server that reported this history.         |
+| `stream`      | string | Stream spec path (e.g. `//game/main`).                              |
+| `revisions`   | array  | Stream spec revisions, newest-first (p4 order).                     |
+
+`StreamLogRevision` fields:
+
+| Field              | Type            | Description                                                        |
+|--------------------|-----------------|--------------------------------------------------------------------|
+| `revision`         | integer         | Zero-based revision index; `0` is the newest revision.             |
+| `change`           | integer \| null | Change number; `null` for revisions p4 does not attribute to a changelist. |
+| `action`           | string          | Action reported by p4 (`add`, `edit`, `branch`, ...).              |
+| `time`             | integer \| null | Epoch seconds when the revision was saved; `null` when omitted.   |
+| `user`             | string \| null  | User who saved the revision; `null` when the server omits it.     |
+| `client`           | string \| null  | Client workspace the revision was saved from; `null` when omitted. |
+| `associatedChange` | integer \| null | Associated changelist; `null` when p4 does not report one.        |
+| `description`      | string          | Revision description; multiline-safe.                             |
+| `branches`         | array           | Branch/merge provenance entries; empty for revisions without provenance. |
+
+`StreamLogBranch` fields:
+
+| Field             | Type            | Description                                                        |
+|-------------------|-----------------|--------------------------------------------------------------------|
+| `how`             | string \| null  | Direction reported by p4 (`branch into` / `branch from`).          |
+| `stream`          | string \| null  | Peer stream involved in the branch.                               |
+| `field`           | string \| null  | Stream spec field carried over (e.g. `Paths`).                    |
+| `startFromChange` | string \| null  | Starting change (`default` or a change number).                   |
+| `endFromChange`   | string \| null  | Ending change.                                                     |
+
+---
+
 ## `GET /api/v1/triggers`
 
 Lists the read-only Perforce triggers table (backed by `p4 -ztag triggers -o`,
@@ -477,7 +595,6 @@ curl "http://localhost:8080/api/v1/triggers?refresh=true"
 | `path`        | string | Depot/file path the trigger applies to (third token of the entry).  |
 | `command`     | string | Command invoked by the trigger (everything after the path token); empty when the entry carries no command. |
 | `raw`         | string | Raw `TriggersN` spec line the entry was parsed from.                |
-
 ---
 
 ## `GET /api/v1/license`
@@ -746,6 +863,7 @@ curl "http://localhost:8080/api/v1/upgrades?refresh=true"
 | GET    | `/api/v1/topology`   | Server topology snapshot with summary and commit-server groups. |
 | GET    | `/api/v1/depots`     | Depots across all commit servers, with `?commitServer=` filter. |
 | GET    | `/api/v1/streams`    | Streams, with `?depot=` and `?commitServer=` filters. |
+| GET    | `/api/v1/streamlog`  | Stream spec histories, with `?stream=` and `?commitServer=` filters. |
 | GET    | `/api/v1/changes`    | Recent changelists, with `?limit=`, `?depot=`, and `?commitServer=` filters. |
 | GET    | `/api/v1/triggers`   | Read-only triggers table, with `?commitServer=`, `?commitGroup=`, and `?refresh=` filters. |
 | GET    | `/api/v1/license`    | Read-only merged license spec and usage per commit server, with `?commitServer=` filter. |

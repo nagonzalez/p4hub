@@ -272,6 +272,22 @@ pub async fn handle_mcp(
                         }
                     },
                     {
+                        "name": "p4_get_streamlog",
+                        "description": "Return Perforce stream spec histories (`p4 -ztag streamlog`, strictly read-only) across every configured commit server, each stream attributed to the commit server that reported it, with per-revision change number, action, timestamp, user, client, associated change, (multiline-safe) description, and branch/merge provenance (how, stream, field, start/end change). Newest revision first.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "stream": {
+                                    "type": "string",
+                                    "description": "Optional stream spec (e.g. \"//game/main\" or the shortened \"game/main\") to limit the history to that stream. Omit to return every stream on every selected commit server."
+                                },
+                                "commitServer": commit_server_schema(),
+                                "commitGroup": commit_group_schema()
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    {
                         "name": "p4_list_groups",
                         "description": "List Perforce groups across every configured commit server, each attributed to the commit server that reported it, with the group name, per-group limits (max results, max scan rows, max lock time, max open files, and optional max memory), timeouts, the isSubGroup/isOwner/isUser role flags, and the optional user tag some servers report.",
                         "inputSchema": {
@@ -669,6 +685,58 @@ pub async fn handle_mcp(
                             ))
                         }
                         Err(err) => Json(JsonRpcResponse::err(id, -32000, err.to_string())),
+                    }
+                }
+                "p4_get_streamlog" => {
+                    let args = req.params.get("arguments");
+                    // Enforce the advertised schema: a non-string `stream`,
+                    // `commitServer`, or `commitGroup` must be rejected
+                    // instead of silently coerced to `None` (which would
+                    // skip the filter).
+                    let stream = match string_argument(args, "stream") {
+                        Ok(stream) => stream,
+                        Err(()) => {
+                            return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'stream' must be a string",
+                            ))
+                        }
+                    };
+                    let commit_servers =
+                        match commit_server_argument(args) {
+                            Ok(commit_servers) => commit_servers,
+                            Err(()) => return Json(JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "Invalid params: 'commitServer' or 'commitGroup' must be a string",
+                            )),
+                        };
+                    match state
+                        .p4
+                        .list_stream_logs(stream, commit_servers.as_deref())
+                        .await
+                    {
+                        Ok(stream_logs) => {
+                            let text =
+                                serde_json::to_string_pretty(&stream_logs).unwrap_or_default();
+                            Json(JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": text }]
+                                }),
+                            ))
+                        }
+                        Err(err) => Json(JsonRpcResponse::err(
+                            id,
+                            match err {
+                                // Invalid stream spec filters are client
+                                // errors, not p4 faults.
+                                P4Error::InvalidInput(_) => -32602,
+                                _ => -32000,
+                            },
+                            err.to_string(),
+                        )),
                     }
                 }
                 "p4_list_groups" => {

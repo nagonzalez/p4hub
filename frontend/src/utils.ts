@@ -9,6 +9,7 @@ import type {
   ProtectEntry,
   ServerRole,
   Stream,
+  StreamLogRow,
   Trigger,
   UpgradeStep,
 } from './types';
@@ -218,6 +219,36 @@ export function groupMatchesQuery(group: P4Group, query: string): boolean {
   return (
     group.group.toLowerCase().includes(needle) ||
     (group.user?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
+/**
+ * Case-insensitive stream spec history search across the stream path, action,
+ * change numbers, user, client, description, and branch provenance. Every
+ * revision row of a stream is matched against its own fields, so searching
+ * for one stream's user never surfaces another stream's rows.
+ */
+export function streamLogMatchesQuery(row: StreamLogRow, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  const { entry, revision } = row;
+  return (
+    entry.stream.toLowerCase().includes(needle) ||
+    revision.action.toLowerCase().includes(needle) ||
+    (revision.change !== null && String(revision.change).includes(needle)) ||
+    (revision.associatedChange !== null && String(revision.associatedChange).includes(needle)) ||
+    (revision.user?.toLowerCase().includes(needle) ?? false) ||
+    (revision.client?.toLowerCase().includes(needle) ?? false) ||
+    revision.description.toLowerCase().includes(needle) ||
+    revision.branches.some(
+      (branch) =>
+        (branch.how?.toLowerCase().includes(needle) ?? false) ||
+        (branch.stream?.toLowerCase().includes(needle) ?? false) ||
+        (branch.field?.toLowerCase().includes(needle) ?? false) ||
+        (branch.startFromChange?.toLowerCase().includes(needle) ?? false) ||
+        (branch.endFromChange?.toLowerCase().includes(needle) ?? false),
+    )
   );
 }
 

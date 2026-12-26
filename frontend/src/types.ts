@@ -403,6 +403,68 @@ export interface ClientWorkspace {
   access: number | null;
 }
 
+/** One branch/merge provenance entry attached to a stream spec revision. */
+export interface StreamLogBranch {
+  /** Direction reported by p4 (`branch into` / `branch from`); `null` when omitted. */
+  how: string | null;
+  /** Peer stream involved in the branch; `null` when omitted. */
+  stream: string | null;
+  /** Stream spec field carried over (e.g. `Paths`); `null` when omitted. */
+  field: string | null;
+  /** Starting change (`default` or a change number); `null` when omitted. */
+  startFromChange: string | null;
+  /** Ending change; `null` when omitted. */
+  endFromChange: string | null;
+}
+
+/** One revision of a stream spec as reported by `p4 -ztag streamlog <stream>`. */
+export interface StreamLogRevision {
+  /** Zero-based revision index; p4 reports newest-first, so `0` is the newest. */
+  revision: number;
+  /** Change number; `null` for revisions p4 does not attribute to a changelist. */
+  change: number | null;
+  /** Action reported by p4 (`add`, `edit`, `branch`, ...). */
+  action: string;
+  /** Epoch seconds when the revision was saved; `null` when omitted. */
+  time: number | null;
+  /** User who saved the revision; `null` when the server omits it. */
+  user: string | null;
+  /** Client workspace the revision was saved from; `null` when omitted. */
+  client: string | null;
+  /** Associated changelist; `null` when p4 does not report one. */
+  associatedChange: number | null;
+  /** Multiline-safe revision description. */
+  description: string;
+  /** Branch/merge provenance entries; empty for revisions without provenance. */
+  branches: StreamLogBranch[];
+}
+
+/** The stream spec history of one stream on one commit server. */
+export interface StreamLogEntry {
+  /** Identifier of the commit server that reported this history (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this stream's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server that reported this history. */
+  serverId: string;
+  /** Stream spec path (e.g. `//game/main`). */
+  stream: string;
+  /** Stream spec revisions, newest-first (p4 order). */
+  revisions: StreamLogRevision[];
+}
+
+/**
+ * One flattened stream spec history row: a single revision of one stream's
+ * history, used by the compact read-only Stream Log table.
+ */
+export interface StreamLogRow {
+  /** The stream spec history entry this revision belongs to. */
+  entry: StreamLogEntry;
+  /** The specific revision rendered as this row. */
+  revision: StreamLogRevision;
+}
+
+/** A Perforce group as reported by `p4 -ztag groups`, tagged with the commit server that reported it. */
 export interface P4Group {
   /** Identifier of the commit server that reported this group (`ServerID`). */
   commitServer: string;

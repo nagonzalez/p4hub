@@ -35,8 +35,8 @@ use tracing::warn;
 
 use super::{
     Changelist, ClientWorkspace, Depot, License, MonitorProcess, P4Client, P4Error, P4Group,
-    P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep,
+    P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream, StreamLogEntry, TopologySnapshot,
+    Trigger, UpgradeStep,
 };
 
 /// Whether a cached value was served, recomputed, or bypassed.
@@ -74,6 +74,7 @@ pub struct CacheTtls {
     pub triggers: Duration,
     pub users: Duration,
     pub clients: Duration,
+    pub streamlog: Duration,
     pub groups: Duration,
     pub upgrades: Duration,
 }
@@ -91,6 +92,10 @@ impl Default for CacheTtls {
             // and groups are similarly slow-moving data and share the TTL.
             users: Duration::from_secs(300),
             clients: Duration::from_secs(300),
+            // Stream spec histories change only when a stream spec is saved,
+            // which happens as rarely as stream creation itself; the short
+            // TTL keeps dashboards fresh without extra p4 load.
+            streamlog: Duration::from_secs(30),
             groups: Duration::from_secs(300),
             // Server upgrade steps change only around server upgrades, so
             // they are slow-moving data like users/clients/groups.
@@ -111,6 +116,7 @@ impl CacheTtls {
             triggers: env_duration("P4HUB_CACHE_TTL_TRIGGERS_SECS", 30),
             users: env_duration("P4HUB_CACHE_TTL_USERS_SECS", 300),
             clients: env_duration("P4HUB_CACHE_TTL_CLIENTS_SECS", 300),
+            streamlog: env_duration("P4HUB_CACHE_TTL_STREAMLOG_SECS", 30),
             groups: env_duration("P4HUB_CACHE_TTL_GROUPS_SECS", 300),
             upgrades: env_duration("P4HUB_CACHE_TTL_UPGRADES_SECS", 300),
         }
@@ -1227,6 +1233,33 @@ impl CachedP4Client {
         .await
     }
 
+    pub async fn list_stream_logs_cached(
+        &self,
+        stream: Option<&str>,
+        commit_servers: Option<&[String]>,
+        refresh: bool,
+    ) -> Result<(Vec<StreamLogEntry>, CacheOutcome, &'static str), P4Error> {
+        let stream = stream.map(str::to_string);
+        let servers: Option<Vec<String>> = commit_servers.map(<[String]>::to_vec);
+        let params = Self::json_params(&(stream.clone(), servers.clone()));
+        self.cached(
+            "streamlog",
+            &params,
+            self.ttls.streamlog,
+            refresh,
+            move || {
+                let stream = stream.clone();
+                let servers = servers.clone();
+                async move {
+                    self.inner
+                        .list_stream_logs(stream.as_deref(), servers.as_deref())
+                        .await
+                }
+            },
+        )
+        .await
+    }
+
     pub async fn list_groups_cached(
         &self,
         commit_servers: Option<&[String]>,
@@ -1265,7 +1298,7 @@ impl CachedP4Client {
     }
 
     /// Invalidates every cached entry belonging to this provider (topology,
-    /// depots, streams, changes, and users).
+    /// depots, streams, changes, users, clients, and stream logs).
     pub async fn invalidate_all(&self) {
         let prefix = format!("p4hub:{}:", self.inner.provider_name());
         self.store.invalidate_prefix(&prefix).await;
@@ -1371,6 +1404,16 @@ impl P4Client for CachedP4Client {
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<ClientWorkspace>, P4Error> {
         self.list_clients_cached(commit_servers, false)
+            .await
+            .map(|(value, ..)| value)
+    }
+
+    async fn list_stream_logs(
+        &self,
+        stream: Option<&str>,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<StreamLogEntry>, P4Error> {
+        self.list_stream_logs_cached(stream, commit_servers, false)
             .await
             .map(|(value, ..)| value)
     }
@@ -1538,6 +1581,16 @@ mod tests {
             &self,
             _commit_servers: Option<&[String]>,
         ) -> Result<Vec<ClientWorkspace>, P4Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.latency).await;
+            Ok(vec![])
+        }
+
+        async fn list_stream_logs(
+            &self,
+            _stream: Option<&str>,
+            _commit_servers: Option<&[String]>,
+        ) -> Result<Vec<StreamLogEntry>, P4Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.latency).await;
             Ok(vec![])
@@ -2486,31 +2539,59 @@ mod tests {
         assert_eq!(outcome, CacheOutcome::Hit);
         assert_eq!(inner.calls(), 5);
 
+        // Stream logs are keyed by their own endpoint name, and the stream
+        // filter is part of the key: the same stream filter is a hit while a
+        // different stream (or no filter) is a miss.
+        let (_, outcome, _) = client
+            .list_stream_logs_cached(None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 6);
+        let (_, outcome, _) = client
+            .list_stream_logs_cached(None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 6);
+        let (_, outcome, _) = client
+            .list_stream_logs_cached(Some("//game/main"), None, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Miss);
+        assert_eq!(inner.calls(), 7);
+        let (_, outcome, _) = client
+            .list_stream_logs_cached(Some("//game/main"), None, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(inner.calls(), 7);
+
         // Upgrade steps are keyed by their own endpoint name as well: the
         // first load misses, an identical filter set hits, and a different
         // `commitServer` filter is a different cache key.
         let (_, outcome, _) = client.list_upgrades_cached(None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
-        assert_eq!(inner.calls(), 6);
+        assert_eq!(inner.calls(), 8);
         let (_, outcome, _) = client.list_upgrades_cached(None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
-        assert_eq!(inner.calls(), 6);
+        assert_eq!(inner.calls(), 8);
         let filtered = vec!["commit-a".to_string()];
         let (_, outcome, _) = client
             .list_upgrades_cached(Some(&filtered), false)
             .await
             .unwrap();
         assert_eq!(outcome, CacheOutcome::Miss);
-        assert_eq!(inner.calls(), 7);
+        assert_eq!(inner.calls(), 9);
 
         // `?refresh=true` bypasses the cached read (BYPASS) while still
         // refreshing the entry for subsequent normal loads.
         let (_, outcome, _) = client.list_upgrades_cached(None, true).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Bypass);
-        assert_eq!(inner.calls(), 8);
+        assert_eq!(inner.calls(), 10);
         let (_, outcome, _) = client.list_upgrades_cached(None, false).await.unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);
-        assert_eq!(inner.calls(), 8);
+        assert_eq!(inner.calls(), 10);
     }
 
     #[tokio::test]
@@ -2632,6 +2713,7 @@ mod tests {
         assert_eq!(ttls.triggers, Duration::from_secs(30));
         assert_eq!(ttls.users, Duration::from_secs(300));
         assert_eq!(ttls.clients, Duration::from_secs(300));
+        assert_eq!(ttls.streamlog, Duration::from_secs(30));
         assert_eq!(ttls.groups, Duration::from_secs(300));
     }
 }

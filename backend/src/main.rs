@@ -37,6 +37,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/upgrades", get(api::upgrades))
         .route("/api/v1/users", get(api::users))
         .route("/api/v1/clients", get(api::clients))
+        .route("/api/v1/streamlog", get(api::streamlog))
         .route("/api/v1/sizes", get(api::sizes))
         .route("/api/v1/groups", get(api::groups))
         .route("/mcp", post(mcp::handle_mcp))
@@ -159,6 +160,7 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["triggersSecs"], 30);
         assert_eq!(json["cache"]["ttls"]["usersSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["clientsSecs"], 300);
+        assert_eq!(json["cache"]["ttls"]["streamlogSecs"], 30);
         assert_eq!(json["cache"]["ttls"]["groupsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["upgradesSecs"], 300);
     }
@@ -232,6 +234,21 @@ mod tests {
         assert_eq!(res.headers()["x-cache"], "BYPASS");
         // Filtered and unfiltered client queries are distinct cache keys.
         let res = get(app.clone(), "/api/v1/clients?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+
+        // Stream logs carry the same cache semantics, including ?refresh=true.
+        let res = get(app.clone(), "/api/v1/streamlog").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/streamlog").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/streamlog?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        // The stream filter and commit server filters are distinct cache keys.
+        let res = get(app.clone(), "/api/v1/streamlog?stream=//game/main").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/streamlog?stream=//game/main").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/streamlog?commitServer=commit-us-west").await;
         assert_eq!(res.headers()["x-cache"], "MISS");
 
         // Groups carry the same cache semantics, including ?refresh=true.
@@ -455,6 +472,14 @@ mod tests {
                 && client["serverId"] == "commit-eu-central"
         }));
 
+        // The streamlog endpoint filters identically.
+        let stream_logs = get_json("/api/v1/streamlog?commitGroup=p4-commit-02").await;
+        let stream_logs = stream_logs.as_array().unwrap();
+        assert_eq!(stream_logs.len(), 2);
+        assert!(stream_logs.iter().all(|entry| {
+            entry["commitGroup"] == "commit-eu-central" && entry["serverId"] == "commit-eu-central"
+        }));
+
         let groups = get_json("/api/v1/groups?commitGroup=p4-commit-01").await;
         let groups = groups.as_array().unwrap();
         assert!(!groups.is_empty());
@@ -584,10 +609,11 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(tool_names.len(), 15);
+        assert_eq!(tool_names.len(), 16);
         assert!(tool_names.contains(&"p4_get_sizes".to_string()));
         assert!(tool_names.contains(&"p4_get_triggers".to_string()));
         assert!(tool_names.contains(&"p4_list_upgrades".to_string()));
+        assert!(tool_names.contains(&"p4_get_streamlog".to_string()));
 
         let call_req = Request::builder()
             .method("POST")
@@ -1462,6 +1488,7 @@ mod tests {
             "p4_list_upgrades",
             "p4_list_users",
             "p4_list_clients",
+            "p4_get_streamlog",
             "p4_list_groups",
         ] {
             let tool = tools
@@ -2439,6 +2466,239 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    /// `GET /api/v1/streamlog` returns the mock stream spec histories with
+    /// the complete `p4 -ztag streamlog` field set and commit server
+    /// attribution.
+    #[tokio::test]
+    async fn streamlog_endpoint_returns_mock_stream_logs_with_full_field_set() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/streamlog")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let entries = json.as_array().unwrap();
+        // The mock dataset has 7 streams across both commit servers.
+        assert_eq!(entries.len(), 7);
+
+        let main = entries
+            .iter()
+            .find(|entry| entry["stream"] == "//game/main")
+            .expect("//game/main");
+        assert_eq!(main["commitServer"], "commit-us-west");
+        assert_eq!(main["commitGroup"], "commit-us-west");
+        assert_eq!(main["serverId"], "commit-us-west");
+        let revisions = main["revisions"].as_array().unwrap();
+        assert_eq!(revisions.len(), 3);
+
+        // Newest revision first (p4 order), with the full indexed field set.
+        let newest = &revisions[0];
+        assert_eq!(newest["revision"], 0);
+        assert_eq!(newest["change"], 48_100);
+        assert_eq!(newest["action"], "edit");
+        assert_eq!(newest["time"], 1_740_000_000);
+        assert_eq!(newest["user"], "gamedevs");
+        assert_eq!(newest["client"], "alice_game_ws");
+        assert_eq!(newest["associatedChange"], 48_100);
+        // Multiline descriptions survive intact.
+        assert_eq!(
+            newest["description"],
+            "Locked Options after the 2025.2 milestone freeze.\nReviewed-by: release-eng."
+        );
+        assert_eq!(newest["branches"].as_array().unwrap().len(), 0);
+
+        // Service-created revisions omit the optional client field.
+        let oldest = &revisions[2];
+        assert_eq!(oldest["action"], "add");
+        assert!(oldest["client"].is_null());
+
+        // Branched streams report the branch provenance sub-fields.
+        let dev = entries
+            .iter()
+            .find(|entry| entry["stream"] == "//game/dev")
+            .expect("//game/dev");
+        let dev_revisions = dev["revisions"].as_array().unwrap();
+        // Unsubmitted spec edits report no change number.
+        let unsubmitted = &dev_revisions[1];
+        assert!(unsubmitted["change"].is_null());
+        assert!(unsubmitted["associatedChange"].is_null());
+        let added = &dev_revisions[2];
+        let branches = added["branches"].as_array().unwrap();
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0]["how"], "branch into");
+        assert_eq!(branches[0]["stream"], "//game/main");
+        assert_eq!(branches[0]["field"], "Paths");
+        assert_eq!(branches[0]["startFromChange"], "default");
+        assert_eq!(branches[0]["endFromChange"], "45199");
+
+        // Multiple provenance sub-fields of one revision are all reported.
+        let integration = entries
+            .iter()
+            .find(|entry| entry["stream"] == "//tools/integration")
+            .expect("//tools/integration");
+        assert_eq!(integration["commitServer"], "commit-eu-central");
+        let integration_added = &integration["revisions"].as_array().unwrap()[1];
+        assert_eq!(integration_added["branches"].as_array().unwrap().len(), 2);
+    }
+
+    /// `?stream=` narrows the history to one stream spec (short names are
+    /// canonicalized); `?commitServer=` / `?commitGroup=` narrow to commit
+    /// servers; unknown identifiers match nothing; invalid specs are 400s.
+    #[tokio::test]
+    async fn streamlog_endpoint_supports_stream_and_commit_server_filters() {
+        async fn get(uri: &str) -> (StatusCode, Value) {
+            let res = test_app()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = res.status();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            match serde_json::from_slice::<Value>(&body) {
+                Ok(json) => (status, json),
+                Err(_) => (
+                    status,
+                    Value::String(String::from_utf8_lossy(&body).to_string()),
+                ),
+            }
+        }
+
+        // The stream filter accepts the full spec path ... and the shortened
+        // form, both canonicalized to `//game/main`.
+        let (status, by_path) = get("/api/v1/streamlog?stream=//game/main").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, by_short) = get("/api/v1/streamlog?stream=game/main").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(by_path, by_short);
+        assert_eq!(by_path.as_array().unwrap().len(), 1);
+        assert_eq!(by_path[0]["stream"], "//game/main");
+
+        // Either spelling of the commit server identifier is accepted.
+        let (status, by_id) = get("/api/v1/streamlog?commitServer=commit-eu-central").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, by_name) = get("/api/v1/streamlog?commitServer=p4-commit-02").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(by_id, by_name);
+        let streams: Vec<&str> = by_id
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["stream"].as_str().unwrap())
+            .collect();
+        assert_eq!(streams, vec!["//tools/main", "//tools/integration"]);
+        assert!(by_id.as_array().unwrap().iter().all(|entry| {
+            entry["commitGroup"] == "commit-eu-central" && entry["serverId"] == "commit-eu-central"
+        }));
+
+        // Comma-separated filters aggregate both commit servers.
+        let (status, combined) =
+            get("/api/v1/streamlog?commitServer=commit-us-west,commit-eu-central").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(combined.as_array().unwrap().len(), 7);
+
+        // Unknown commit servers and unknown streams match nothing (200, []).
+        let (status, unknown_server) = get("/api/v1/streamlog?commitServer=commit-nowhere").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(unknown_server.as_array().unwrap().len(), 0);
+        let (status, unknown_stream) = get("/api/v1/streamlog?stream=//game/nonexistent").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(unknown_stream.as_array().unwrap().len(), 0);
+
+        // Wildcards, revisions, and flag lookalikes are client errors, never
+        // passed through to the p4 CLI.
+        for invalid in [
+            "/api/v1/streamlog?stream=//game/...",
+            "/api/v1/streamlog?stream=//game/*",
+            "/api/v1/streamlog?stream=//game/main%23have",
+            "/api/v1/streamlog?stream=-l",
+        ] {
+            let (status, body) = get(invalid).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid} -> {body:?}");
+        }
+    }
+
+    /// The `p4_get_streamlog` MCP tool returns the full stream spec history
+    /// field set and honors the `stream` / `commitServer` / `commitGroup`
+    /// arguments.
+    #[tokio::test]
+    async fn mcp_p4_get_streamlog_tool_works() {
+        async fn call(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_get_streamlog", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let all = call(json!({})).await;
+        assert!(all["error"].is_null(), "{all:?}");
+        let text = all["result"]["content"][0]["text"].as_str().unwrap();
+        let entries: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(entries.as_array().unwrap().len(), 7);
+        assert!(text.contains("//game/main"));
+        assert!(text.contains("//tools/integration"));
+
+        // The stream argument narrows to one stream spec history.
+        let filtered = call(json!({ "stream": "//game/dev" })).await;
+        assert!(filtered["error"].is_null(), "{filtered:?}");
+        let text = filtered["result"]["content"][0]["text"].as_str().unwrap();
+        let entries: Value = serde_json::from_str(text).unwrap();
+        let entries = entries.as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["stream"], "//game/dev");
+        assert_eq!(entries[0]["revisions"].as_array().unwrap().len(), 3);
+
+        // The commit server argument narrows to one commit server.
+        let filtered = call(json!({ "commitServer": "commit-us-west" })).await;
+        assert!(filtered["error"].is_null(), "{filtered:?}");
+        let text = filtered["result"]["content"][0]["text"].as_str().unwrap();
+        let entries: Value = serde_json::from_str(text).unwrap();
+        let streams: Vec<&str> = entries
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["stream"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            streams,
+            vec![
+                "//game/main",
+                "//game/dev",
+                "//game/rel/r2025.2",
+                "//engine/main",
+                "//engine/dev"
+            ]
+        );
+
+        // Invalid stream specs are client errors (-32602), not p4 faults.
+        let invalid = call(json!({ "stream": "//game/..." })).await;
+        assert_eq!(invalid["error"]["code"], -32602, "{invalid:?}");
+
+        // Non-string arguments are rejected instead of silently coerced.
+        let wrong_type = call(json!({ "stream": 42 })).await;
+        assert_eq!(wrong_type["error"]["code"], -32602, "{wrong_type:?}");
+        let wrong_server = call(json!({ "commitServer": 42 })).await;
+        assert_eq!(wrong_server["error"]["code"], -32602, "{wrong_server:?}");
     }
 
     /// `GET /api/v1/groups` exposes every mock group with the complete

@@ -11,7 +11,7 @@ use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
     normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, License, MonitorProcess,
     P4Client, P4Error, P4Group, P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream,
-    TopologySnapshot, Trigger, UpgradeStep,
+    StreamLogEntry, TopologySnapshot, Trigger, UpgradeStep,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -73,6 +73,7 @@ pub struct CacheTtlResponse {
     pub triggers_secs: u64,
     pub users_secs: u64,
     pub clients_secs: u64,
+    pub streamlog_secs: u64,
     pub groups_secs: u64,
     pub upgrades_secs: u64,
 }
@@ -99,6 +100,7 @@ fn cache_status(client: &CachedP4Client) -> CacheStatusResponse {
             triggers_secs: ttls.triggers.as_secs(),
             users_secs: ttls.users.as_secs(),
             clients_secs: ttls.clients.as_secs(),
+            streamlog_secs: ttls.streamlog.as_secs(),
             groups_secs: ttls.groups.as_secs(),
             upgrades_secs: ttls.upgrades.as_secs(),
         },
@@ -402,6 +404,59 @@ pub async fn upgrades(
             other => (StatusCode::BAD_GATEWAY, other.to_string()),
         })?;
     Ok((cache_headers(outcome, backend), Json(upgrades)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StreamLogQuery {
+    /// Optional stream spec filter, e.g. `?stream=//game/main` or the
+    /// shortened `?stream=game/main`. An absent filter means every stream on
+    /// every selected commit server.
+    pub stream: Option<String>,
+    /// Optional commit server filter, e.g. `?commitServer=commit-a` or the
+    /// comma-separated `?commitServer=commit-a,commit-b`.
+    #[serde(rename = "commitServer")]
+    pub commit_server: Option<String>,
+    /// Optional commit group filter, e.g. `?commitGroup=p4-commit-01`. Both
+    /// parameters match an entity's `commitGroup`, `serverId`, or
+    /// `commitServer`, and may be combined.
+    #[serde(rename = "commitGroup")]
+    pub commit_group: Option<String>,
+    /// Bypasses the cache read and refreshes the entry (`?refresh=true`).
+    pub refresh: Option<String>,
+}
+
+/// Lists Perforce stream spec histories (`p4 -ztag streamlog`) across every
+/// configured commit server.
+///
+/// Strictly read-only: never invokes interactive or mutating flags. Supports
+/// the shared `?commitServer=` / `?commitGroup=` filters and `?refresh=true`
+/// cache bypass like every other cached GET endpoint, plus an optional
+/// `?stream=` spec filter validated so it can never be parsed as a CLI flag
+/// or wildcard. Each returned entry carries its originating `commitServer`
+/// attribution. A commit server that denies `p4 streamlog` with a permission
+/// error (insufficient permissions, e.g. a `super`/`admin`-only installation)
+/// is skipped by the provider while other commit servers succeed; genuine
+/// failures (unreachable server, auth error) propagate as 502 instead of
+/// being masked as an empty history list.
+pub async fn streamlog(
+    State(state): State<AppState>,
+    Query(query): Query<StreamLogQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<StreamLogEntry>>), (StatusCode, String)> {
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (stream_logs, outcome, backend) = state
+        .p4
+        .list_stream_logs_cached(query.stream.as_deref(), commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| match err {
+            // Invalid stream spec filters are client errors, not p4 faults.
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(stream_logs)))
 }
 
 #[derive(Debug, Deserialize)]
