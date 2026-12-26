@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   changeMatchesQuery,
+  clientMatchesQuery,
   commitServerIdentities,
   commitServerMatches,
   formatEpoch,
@@ -13,7 +14,7 @@ import {
   uniqueCommitServers,
   userMatchesQuery,
 } from './utils';
-import type { Changelist, P4User, ProtectEntry, Stream } from './types';
+import type { Changelist, ClientWorkspace, P4User, ProtectEntry, Stream } from './types';
 
 describe('formatters', () => {
   it('formats uptime across minutes, hours, and days', () => {
@@ -174,6 +175,56 @@ describe('userMatchesQuery', () => {
     const sparse = user({ email: null, fullName: null, userType: null, authMethod: null });
     expect(userMatchesQuery(sparse, 'alice')).toBe(true);
     expect(userMatchesQuery(sparse, 'example.com')).toBe(false);
+  });
+});
+
+describe('clientMatchesQuery', () => {
+  const client = (overrides: Partial<ClientWorkspace> = {}): ClientWorkspace => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    client: 'alice_game_ws',
+    owner: 'alice',
+    host: 'alice-workstation',
+    root: '/Users/alice/depot/game',
+    stream: '//game/main',
+    description: "Alice's main game workspace.",
+    options: 'noallwrite noclobber nocompress unlocked nomodtime normdir',
+    submitOptions: 'submitunchanged',
+    lineEnd: 'local',
+    clientType: 'writeable',
+    streamAtChange: 48_100,
+    backup: 'enable',
+    clientServerId: null,
+    update: 1_738_150_000,
+    access: 1_740_086_400,
+    ...overrides,
+  });
+
+  it('matches every client when the query is empty or blank', () => {
+    expect(clientMatchesQuery(client(), '')).toBe(true);
+    expect(clientMatchesQuery(client(), '   ')).toBe(true);
+  });
+
+  it('matches client name, owner, host, root, stream, and description case-insensitively', () => {
+    const entry = client();
+    expect(clientMatchesQuery(entry, 'ALICE_GAME')).toBe(true);
+    expect(clientMatchesQuery(entry, 'ALICE')).toBe(true);
+    expect(clientMatchesQuery(entry, 'WORKSTATION')).toBe(true);
+    expect(clientMatchesQuery(entry, '/USERS/ALICE')).toBe(true);
+    expect(clientMatchesQuery(entry, '//GAME/MAIN')).toBe(true);
+    expect(clientMatchesQuery(entry, 'game workspace')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(clientMatchesQuery(client(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates clients with missing optional fields', () => {
+    const sparse = client({ host: null, root: null, stream: null, description: '' });
+    expect(clientMatchesQuery(sparse, 'alice_game_ws')).toBe(true);
+    expect(clientMatchesQuery(sparse, 'alice')).toBe(true);
+    expect(clientMatchesQuery(sparse, '//game')).toBe(false);
   });
 });
 
