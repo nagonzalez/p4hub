@@ -1,6 +1,7 @@
 import type {
   Changelist,
   ClientWorkspace,
+  Configurable,
   License,
   MonitorProcess,
   P4Group,
@@ -100,6 +101,18 @@ export function triggerMatchesQuery(trigger: Trigger, query: string): boolean {
     trigger.path.toLowerCase().includes(needle) ||
     trigger.command.toLowerCase().includes(needle) ||
     trigger.raw.toLowerCase().includes(needle)
+  );
+}
+
+/** Case-insensitive configurable search across name, value, and commit server identities. */
+export function configurableMatchesQuery(configurable: Configurable, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    configurable.configurable.toLowerCase().includes(needle) ||
+    (configurable.value?.toLowerCase().includes(needle) ?? false) ||
+    commitServerIdentities(configurable).some((identity) => identity.toLowerCase().includes(needle))
   );
 }
 

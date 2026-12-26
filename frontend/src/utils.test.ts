@@ -4,6 +4,7 @@ import {
   clientMatchesQuery,
   commitServerIdentities,
   commitServerMatches,
+  configurableMatchesQuery,
   formatBytes,
   formatEpoch,
   formatLag,
@@ -24,6 +25,7 @@ import {
 import type {
   Changelist,
   ClientWorkspace,
+  Configurable,
   License,
   MonitorProcess,
   P4Group,
@@ -185,6 +187,40 @@ describe('triggerMatchesQuery', () => {
     const sparse = trigger({ command: '', raw: 'form-in-guard form-in *' });
     expect(triggerMatchesQuery(sparse, 'form-in')).toBe(true);
     expect(triggerMatchesQuery(sparse, 'buildmaster')).toBe(false);
+  });
+});
+
+describe('configurableMatchesQuery', () => {
+  const configurable = (overrides: Partial<Configurable> = {}): Configurable => ({
+    commitServer: 'commit-us-west',
+    commitGroup: 'commit-us-west',
+    serverId: 'commit-us-west',
+    configurable: 'commit-cache',
+    value: '1',
+    ...overrides,
+  });
+
+  it('matches every configurable when the query is empty or blank', () => {
+    expect(configurableMatchesQuery(configurable(), '')).toBe(true);
+    expect(configurableMatchesQuery(configurable(), '   ')).toBe(true);
+  });
+
+  it('matches name, value, and commit server identities case-insensitively', () => {
+    const entry = configurable();
+    expect(configurableMatchesQuery(entry, 'COMMIT-CACHE')).toBe(true);
+    expect(configurableMatchesQuery(entry, 'cache')).toBe(true);
+    expect(configurableMatchesQuery(entry, '1')).toBe(true);
+    expect(configurableMatchesQuery(entry, 'commit-us-west')).toBe(true);
+  });
+
+  it('returns false for non-matching queries', () => {
+    expect(configurableMatchesQuery(configurable(), 'zzz')).toBe(false);
+  });
+
+  it('tolerates configurables with a null value', () => {
+    const sparse = configurable({ configurable: 'journalprefix', value: null });
+    expect(configurableMatchesQuery(sparse, 'journalprefix')).toBe(true);
+    expect(configurableMatchesQuery(sparse, 'buildmaster')).toBe(false);
   });
 });
 

@@ -6,10 +6,10 @@ use async_trait::async_trait;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
-    validate_depot_name, validate_sizes_path, Changelist, ClientWorkspace, Depot, HealthStatus,
-    License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectEntry,
-    ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep, COMMIT_GROUP_PROPERTY,
+    validate_depot_name, validate_sizes_path, Changelist, ClientWorkspace, Configurable, Depot,
+    HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize,
+    ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream,
+    TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -808,6 +808,80 @@ fn mock_triggers() -> Vec<Trigger> {
     ]
 }
 
+/// Realistic `p4 -ztag configure show allservers` configurables for both
+/// mock commit servers: server-tuning settings whose values legitimately
+/// differ per commit server, including one configurable reported without a
+/// value (the optional `Value` field).
+fn mock_configurables() -> Vec<Configurable> {
+    vec![
+        Configurable {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            configurable: "commit-cache".into(),
+            value: Some("1".into()),
+        },
+        Configurable {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            configurable: "commit-check".into(),
+            value: Some("0".into()),
+        },
+        Configurable {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            configurable: "commit-timeout".into(),
+            value: Some("30".into()),
+        },
+        Configurable {
+            commit_server: COMMIT_US_WEST.into(),
+            commit_group: COMMIT_US_WEST.into(),
+            server_id: COMMIT_US_WEST.into(),
+            configurable: "rest.auth.service".into(),
+            value: Some("jwt".into()),
+        },
+        Configurable {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            configurable: "commit-cache".into(),
+            value: Some("0".into()),
+        },
+        Configurable {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            configurable: "commit-check".into(),
+            value: Some("1".into()),
+        },
+        Configurable {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            configurable: "commit-timeout".into(),
+            value: Some("60".into()),
+        },
+        Configurable {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            configurable: "rest.auth.service".into(),
+            value: Some("login".into()),
+        },
+        // A configurable the server reports without a value: the optional
+        // `Value` field must stay `None` rather than breaking the row.
+        Configurable {
+            commit_server: COMMIT_EU_CENTRAL.into(),
+            commit_group: COMMIT_EU_CENTRAL.into(),
+            server_id: COMMIT_EU_CENTRAL.into(),
+            configurable: "journalprefix".into(),
+            value: None,
+        },
+    ]
+}
+
 fn mock_protect_entry(
     index: usize,
     access: &str,
@@ -1472,6 +1546,21 @@ impl P4Client for MockP4Client {
         Ok(mock_triggers()
             .into_iter()
             .filter(|trigger| mock_commit_server_matches(&trigger.commit_server, commit_servers))
+            .collect())
+    }
+
+    async fn list_configurables(
+        &self,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<Configurable>, P4Error> {
+        // Mirror the CLI provider: `configure show allservers` is strictly
+        // read-only across every commit server, and the optional filter
+        // accepts either the ServerID or the p4 server name.
+        Ok(mock_configurables()
+            .into_iter()
+            .filter(|configurable| {
+                mock_commit_server_matches(&configurable.commit_server, commit_servers)
+            })
             .collect())
     }
 
@@ -2387,6 +2476,91 @@ mod tests {
         assert_eq!(client.list_triggers(Some(&[])).await.unwrap().len(), 0);
         assert!(client
             .list_triggers(filters(Some("commit-ap-south")).as_deref())
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// Every mock configurable is attributed to one of the two mock commit
+    /// servers with the composite identity fields, and the optional `Value`
+    /// field stays `None` for configurables reported without one.
+    #[tokio::test]
+    async fn mock_configurables_are_attributed_and_realistic() {
+        let client = MockP4Client::default();
+        let configurables = client
+            .list_configurables(None)
+            .await
+            .expect("configurables");
+        assert_eq!(configurables.len(), 9);
+        for configurable in &configurables {
+            assert!(
+                MOCK_COMMIT_SERVERS
+                    .iter()
+                    .any(|(id, _)| *id == configurable.commit_server),
+                "unattributed configurable {}",
+                configurable.configurable
+            );
+            assert_eq!(configurable.commit_group, configurable.commit_server);
+            assert_eq!(configurable.server_id, configurable.commit_server);
+            assert!(!configurable.configurable.is_empty());
+        }
+        // The same configurable may carry different values per commit server.
+        let cache_values: Vec<(&str, Option<&str>)> = configurables
+            .iter()
+            .filter(|configurable| configurable.configurable == "commit-cache")
+            .map(|configurable| {
+                (
+                    configurable.commit_server.as_str(),
+                    configurable.value.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            cache_values,
+            vec![(COMMIT_US_WEST, Some("1")), (COMMIT_EU_CENTRAL, Some("0")),]
+        );
+        // A configurable reported without a value keeps `value: None`.
+        let valueless = configurables
+            .iter()
+            .find(|configurable| configurable.configurable == "journalprefix")
+            .expect("value-less configurable");
+        assert_eq!(valueless.value, None);
+    }
+
+    /// `commitServer` filters accept either the server `ServerID` or its `p4`
+    /// server name when narrowing the mock configurables table.
+    #[tokio::test]
+    async fn commit_server_filters_narrow_mock_configurables() {
+        let client = MockP4Client::default();
+
+        let configurables = client
+            .list_configurables(filters(Some("p4-commit-02")).as_deref())
+            .await
+            .expect("configurables");
+        let names: Vec<&str> = configurables
+            .iter()
+            .map(|configurable| configurable.configurable.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "commit-cache",
+                "commit-check",
+                "commit-timeout",
+                "rest.auth.service",
+                "journalprefix"
+            ]
+        );
+        assert!(configurables
+            .iter()
+            .all(|configurable| configurable.commit_server == COMMIT_EU_CENTRAL));
+
+        // `None` means "no filter"; an empty filter list matches nothing, and
+        // an unknown server matches nothing either.
+        assert_eq!(client.list_configurables(None).await.unwrap().len(), 9);
+        assert_eq!(client.list_configurables(Some(&[])).await.unwrap().len(), 0);
+        assert!(client
+            .list_configurables(filters(Some("commit-ap-south")).as_deref())
             .await
             .unwrap()
             .is_empty());

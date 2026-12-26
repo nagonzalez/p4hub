@@ -30,6 +30,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import ChangesView from './ChangesView';
 import ClientsView from './ClientsView';
 import CommitServerFilter from './CommitServerFilter';
+import ConfigureView from './ConfigureView';
 import DepotsStreamsView from './DepotsStreamsView';
 import SizesView from './SizesView';
 import GroupsView from './GroupsView';
@@ -80,6 +81,7 @@ type Tab =
   | 'changes'
   | 'triggers'
   | 'protect'
+  | 'configure'
   | 'license'
   | 'monitor'
   | 'upgrades'
@@ -94,6 +96,7 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'changes', label: 'Changelists' },
   { id: 'triggers', label: 'Triggers' },
   { id: 'protect', label: 'Protections' },
+  { id: 'configure', label: 'Configure' },
   { id: 'license', label: 'License' },
   { id: 'monitor', label: 'Monitor' },
   { id: 'upgrades', label: 'Upgrades' },
@@ -902,6 +905,7 @@ export default function App() {
         {tab === 'changes' && <ChangesView />}
         {tab === 'triggers' && <TriggersView />}
         {tab === 'protect' && <ProtectView />}
+        {tab === 'configure' && <ConfigureView />}
         {tab === 'license' && <LicenseView />}
         {tab === 'monitor' && <MonitorView />}
         {tab === 'upgrades' && <UpgradesView />}

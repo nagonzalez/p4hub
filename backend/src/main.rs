@@ -31,6 +31,7 @@ fn build_router(state: AppState, static_dir: Option<String>) -> Router {
         .route("/api/v1/streams", get(api::streams))
         .route("/api/v1/changes", get(api::changes))
         .route("/api/v1/triggers", get(api::triggers))
+        .route("/api/v1/configure", get(api::configure))
         .route("/api/v1/protect", get(api::protect))
         .route("/api/v1/license", get(api::license))
         .route("/api/v1/monitor", get(api::monitor))
@@ -161,6 +162,7 @@ mod tests {
         assert_eq!(json["cache"]["ttls"]["clientsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["groupsSecs"], 300);
         assert_eq!(json["cache"]["ttls"]["upgradesSecs"], 300);
+        assert_eq!(json["cache"]["ttls"]["configureSecs"], 300);
     }
 
     #[tokio::test]
@@ -255,6 +257,18 @@ mod tests {
         assert_eq!(res.headers()["x-cache"], "BYPASS");
         // Filtered and unfiltered upgrade queries are distinct cache keys.
         let res = get(app.clone(), "/api/v1/upgrades?commitServer=commit-us-west").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+
+        // Configurables carry the same cache semantics, including
+        // ?refresh=true.
+        let res = get(app.clone(), "/api/v1/configure").await;
+        assert_eq!(res.headers()["x-cache"], "MISS");
+        let res = get(app.clone(), "/api/v1/configure").await;
+        assert_eq!(res.headers()["x-cache"], "HIT");
+        let res = get(app.clone(), "/api/v1/configure?refresh=true").await;
+        assert_eq!(res.headers()["x-cache"], "BYPASS");
+        // Filtered and unfiltered configurable queries are distinct cache keys.
+        let res = get(app.clone(), "/api/v1/configure?commitServer=commit-us-west").await;
         assert_eq!(res.headers()["x-cache"], "MISS");
     }
 
@@ -461,6 +475,15 @@ mod tests {
         assert!(groups
             .iter()
             .all(|group| group["commitGroup"] == "commit-us-west"));
+
+        // Configurables filter identically by commit group.
+        let configurables = get_json("/api/v1/configure?commitGroup=commit-eu-central").await;
+        let configurables = configurables.as_array().unwrap();
+        assert!(!configurables.is_empty());
+        assert!(configurables.iter().all(|configurable| {
+            configurable["commitGroup"] == "commit-eu-central"
+                && configurable["serverId"] == "commit-eu-central"
+        }));
     }
 
     #[tokio::test]
@@ -584,9 +607,10 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(tool_names.len(), 15);
+        assert_eq!(tool_names.len(), 16);
         assert!(tool_names.contains(&"p4_get_sizes".to_string()));
         assert!(tool_names.contains(&"p4_get_triggers".to_string()));
+        assert!(tool_names.contains(&"p4_list_configurables".to_string()));
         assert!(tool_names.contains(&"p4_list_upgrades".to_string()));
 
         let call_req = Request::builder()
@@ -729,6 +753,126 @@ mod tests {
                 "spec-form-check"
             ]
         );
+    }
+
+    /// `GET /api/v1/configure` returns the mock configurables with camelCase
+    /// fields, commit server attribution, and `?commitServer=` filtering.
+    #[tokio::test]
+    async fn configure_endpoint_returns_mock_configurables() {
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/configure")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let configurables = json.as_array().unwrap();
+        assert_eq!(configurables.len(), 9);
+        let first = &configurables[0];
+        assert_eq!(first["configurable"], "commit-cache");
+        assert_eq!(first["value"], "1");
+        assert_eq!(first["commitServer"], "commit-us-west");
+        assert_eq!(first["commitGroup"], "commit-us-west");
+        assert_eq!(first["serverId"], "commit-us-west");
+        // The optional `Value` field stays null for configurables reported
+        // without one instead of breaking the row.
+        let valueless = configurables
+            .iter()
+            .find(|configurable| configurable["configurable"] == "journalprefix")
+            .expect("value-less configurable");
+        assert!(valueless["value"].is_null());
+
+        // `?commitServer=` narrows the table and accepts server names.
+        let res = test_app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/configure?commitServer=p4-commit-02")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let names: Vec<&str> = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|configurable| configurable["configurable"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "commit-cache",
+                "commit-check",
+                "commit-timeout",
+                "rest.auth.service",
+                "journalprefix"
+            ]
+        );
+    }
+
+    /// `p4_list_configurables` returns the mock configurables table with
+    /// commit server attribution, and its `commitServer` argument narrows the
+    /// result; a non-string argument is rejected with -32602.
+    #[tokio::test]
+    async fn mcp_p4_list_configurables_tool_works() {
+        async fn call_configurables(arguments: Value) -> Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": "p4_list_configurables", "arguments": arguments }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let res = test_app().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+
+        let json = call_configurables(json!({})).await;
+        assert!(json["error"].is_null(), "unexpected error: {json}");
+        let text = json["result"]["content"][0]["text"].as_str().unwrap();
+        let configurables: Value = serde_json::from_str(text).unwrap();
+        let configurables = configurables.as_array().unwrap();
+        assert_eq!(configurables.len(), 9);
+        assert!(configurables.iter().all(|configurable| {
+            configurable["commitServer"]
+                .as_str()
+                .is_some_and(|server| server == "commit-us-west" || server == "commit-eu-central")
+        }));
+        assert!(text.contains("commit-cache"));
+
+        // The commitServer argument narrows the table to one commit server.
+        let json = call_configurables(json!({ "commitServer": "p4-commit-01" })).await;
+        let text = json["result"]["content"][0]["text"].as_str().unwrap();
+        let configurables: Value = serde_json::from_str(text).unwrap();
+        let values: Vec<&str> = configurables
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|configurable| configurable["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(values, vec!["1", "0", "30", "jwt"]);
+
+        // A non-string commitServer argument is rejected with -32602.
+        let json = call_configurables(json!({ "commitServer": 42 })).await;
+        assert_eq!(json["error"]["code"], -32602);
     }
 
     #[tokio::test]
