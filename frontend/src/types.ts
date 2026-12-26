@@ -234,6 +234,37 @@ export interface ProtectTable {
 }
 
 /**
+ * One effective protection match for a commit server via `GET /api/v1/protects`,
+ * mirroring the complete `p4 -ztag protects` field set: the resolved
+ * `<access> <entity> <name> <host> <path>` line a commit server computes for
+ * the queried user/path. A commit server that refuses the command (e.g. the
+ * connected user lacks `super`/`admin` permission) contributes a single
+ * entry whose match fields stay empty and whose `error` explains why.
+ */
+export interface ProtectMatch {
+  /** Identifier of the commit server this match belongs to (`ServerID`). */
+  commitServer: string;
+  /** Commit group (commit root `ServerID`) this match's commit server belongs to. */
+  commitGroup: string;
+  /** `ServerID` of the commit server this match belongs to. */
+  serverId: string;
+  /** Access level / permission token (e.g. `list`, `read`, `write`, `admin`, `super`, `=open`). */
+  access: string;
+  /** Entity kind (`user` or `group`). */
+  entity: string;
+  /** User name, group name, or `*`. */
+  name: string;
+  /** Host / IP / CIDR specification (e.g. `*`, `10.0.0.0/8`). */
+  host: string;
+  /** Depot path pattern (including leading `-` exclusion or quotes). */
+  path: string;
+  /** Verbatim raw match line reported by `p4 -ztag protects`. */
+  raw: string;
+  /** Optional per-server error (e.g. insufficient `super`/`admin` permissions). */
+  error: string | null;
+}
+
+/**
  * One license entry for a commit server via `GET /api/v1/license`, merging
  * the license spec reported by `p4 -ztag license -o` with the server
  * usage/limit detail reported by `p4 -ztag license -u`. An unlicensed server

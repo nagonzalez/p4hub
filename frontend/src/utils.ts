@@ -7,6 +7,7 @@ import type {
   P4User,
   PathSize,
   ProtectEntry,
+  ProtectMatch,
   ServerRole,
   Stream,
   Trigger,
@@ -116,6 +117,51 @@ export function protectEntryMatchesQuery(entry: ProtectEntry, query: string): bo
     entry.host.toLowerCase().includes(needle) ||
     entry.path.toLowerCase().includes(needle) ||
     entry.raw.toLowerCase().includes(needle)
+  );
+}
+
+const PROTECT_ACCESS_BADGE: Record<string, string> = {
+  super:
+    'bg-rose-500/10 text-rose-700 ring-1 ring-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300',
+  admin:
+    'bg-amber-500/10 text-amber-700 ring-1 ring-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300',
+  write:
+    'bg-emerald-500/10 text-emerald-700 ring-1 ring-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300',
+  open:
+    'bg-sky-500/10 text-sky-700 ring-1 ring-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300',
+  read:
+    'bg-indigo-500/10 text-indigo-700 ring-1 ring-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300',
+  list:
+    'bg-slate-500/10 text-slate-600 ring-1 ring-slate-500/30 dark:bg-slate-500/15 dark:text-slate-300',
+};
+
+const PROTECT_ACCESS_BADGE_FALLBACK =
+  'bg-slate-500/10 text-slate-600 ring-1 ring-slate-500/30 dark:bg-slate-500/15 dark:text-slate-300';
+
+/**
+ * Badge classes for a `p4 protects` / `p4 protect -o` access token. A
+ * leading `=` is stripped so `=open` reuses the `open` palette; unknown
+ * tokens fall back to the neutral palette.
+ */
+export function protectAccessBadge(access: string): string {
+  const normalized = access.trim().toLowerCase().replace(/^=/, '');
+  return PROTECT_ACCESS_BADGE[normalized] ?? PROTECT_ACCESS_BADGE_FALLBACK;
+}
+
+/** Case-insensitive search across an effective `p4 -ztag protects` match. */
+export function protectMatchMatchesQuery(entry: ProtectMatch, query: string): boolean {
+  if (!query) return true;
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return (
+    entry.access.toLowerCase().includes(needle) ||
+    entry.entity.toLowerCase().includes(needle) ||
+    entry.name.toLowerCase().includes(needle) ||
+    entry.host.toLowerCase().includes(needle) ||
+    entry.path.toLowerCase().includes(needle) ||
+    entry.commitServer.toLowerCase().includes(needle) ||
+    entry.commitGroup.toLowerCase().includes(needle) ||
+    (entry.error?.toLowerCase().includes(needle) ?? false)
   );
 }
 

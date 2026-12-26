@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
     normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, License, MonitorProcess,
-    P4Client, P4Error, P4Group, P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream,
-    TopologySnapshot, Trigger, UpgradeStep,
+    P4Client, P4Error, P4Group, P4User, PathSize, ProtectMatch, ProtectTable, SetCommitGroupResult,
+    Stream, TopologySnapshot, Trigger, UpgradeStep,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -196,6 +196,51 @@ pub async fn protect(
         .await
         .map(Json)
         .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProtectsQuery {
+    /// Optional Perforce user filter forwarded to `p4 -ztag protects -u`.
+    pub user: Option<String>,
+    /// Optional depot/path spec filter forwarded to `p4 -ztag protects -p`
+    /// (e.g. `//game/...`).
+    pub path: Option<String>,
+    /// Optional commit server filter, e.g. `?commitServer=commit-a` or the
+    /// comma-separated `?commitServer=commit-a,commit-b`.
+    #[serde(rename = "commitServer")]
+    pub commit_server: Option<String>,
+    /// Optional commit group filter, e.g. `?commitGroup=p4-commit-01`. Both
+    /// parameters match an entity's `commitGroup`, `serverId`, or
+    /// `commitServer`, and may be combined.
+    #[serde(rename = "commitGroup")]
+    pub commit_group: Option<String>,
+}
+
+/// `GET /api/v1/protects` — effective protection matches across every
+/// configured commit server via the strictly read-only `p4 -ztag protects`,
+/// with optional `?user=` / `?path=` filters and per-server error isolation
+/// (a commit server that refuses the command never breaks the others).
+pub async fn protects(
+    State(state): State<AppState>,
+    Query(query): Query<ProtectsQuery>,
+) -> Result<Json<Vec<ProtectMatch>>, (StatusCode, String)> {
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    state
+        .p4
+        .list_protects(
+            query.user.as_deref(),
+            query.path.as_deref(),
+            commit_servers.as_deref(),
+        )
+        .await
+        .map(Json)
+        .map_err(|err| match err {
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })
 }
 
 pub async fn streams(
