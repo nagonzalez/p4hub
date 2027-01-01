@@ -26,7 +26,7 @@ RUN pnpm run build
 # ---------------------------------------------------------------------------
 # Stage 2 — backend build (Rust release binary)
 # ---------------------------------------------------------------------------
-FROM rust:1-slim AS backend-build
+FROM rust:1-slim-bookworm AS backend-build
 
 WORKDIR /backend
 
