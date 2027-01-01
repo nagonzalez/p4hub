@@ -6,10 +6,10 @@ use async_trait::async_trait;
 use super::{
     commit_server_matches, normalize_depot_filter, sort_changelists_newest_first,
     sort_monitors_newest_first, summarize_servers, validate_commit_group_label,
-    validate_depot_name, validate_sizes_path, Changelist, ClientWorkspace, Depot, HealthStatus,
-    License, MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectEntry,
-    ProtectTable, ServerNode, ServerRole, SetCommitGroupResult, Stream, TopologySnapshot, Trigger,
-    UpgradeStep, COMMIT_GROUP_PROPERTY,
+    validate_depot_name, validate_sizes_path, ChangeAffectedFile, ChangeDetail, Changelist,
+    ClientWorkspace, Depot, HealthStatus, License, MonitorProcess, P4Client, P4Error, P4Group,
+    P4User, PathSize, ProtectEntry, ProtectTable, ServerNode, ServerRole, SetCommitGroupResult,
+    Stream, TopologySnapshot, Trigger, UpgradeStep, COMMIT_GROUP_PROPERTY,
 };
 
 /// Mock commit server identities as `(topology server ID, p4 server name)`.
@@ -685,6 +685,114 @@ fn mock_changes() -> Vec<Changelist> {
             description: "Regionalized spec forms for the EU content review workflow.".into(),
         },
     ]
+}
+
+/// Realistic `p4 -ztag describe -s <change>` details for the mock changelists,
+/// mirroring the complete describe field set: the changelist header
+/// (`change`, `Time`, `User`, `Client`, `Status`, `ChangeType`, multiline
+/// `Description`, `AffectedFiles` count) plus every affected file (`Action`,
+/// `DepotFile`, `Rev`).
+///
+/// Each detail's header mirrors its changelist list entry and its affected
+/// files hang off the changelist's depot path, deterministically derived from
+/// the changelist number. Changelist numbers are independent per commit
+/// server, so the fixture also reports changelist 48220 on *both* mock commit
+/// servers with different content: the multi-commit-server describe fan-out
+/// must return one attributed detail per server that reports the number.
+fn mock_change_details() -> Vec<ChangeDetail> {
+    let mut details: Vec<ChangeDetail> = mock_changes().iter().map(mock_change_detail).collect();
+
+    // Changelist 48220 exists on both commit servers (independent numbering);
+    // each server reports different content for the same number.
+    details.push(ChangeDetail {
+        commit_server: COMMIT_US_WEST.into(),
+        commit_group: COMMIT_US_WEST.into(),
+        server_id: COMMIT_US_WEST.into(),
+        change: 48_220,
+        time: Some(1_739_400_000),
+        user: "dave".into(),
+        client: "dave_engine_ws".into(),
+        status: Some("submitted".into()),
+        change_type: Some("public".into()),
+        description: "Hotfix: stabilized the asset cooking pipeline for regional builds.".into(),
+        affected_file_count: Some(2),
+        affected_files: vec![
+            ChangeAffectedFile {
+                action: "edit".into(),
+                depot_file: Some("//engine/main/cook/pipeline.sh#4/none".into()),
+                rev: Some("4/none".into()),
+            },
+            ChangeAffectedFile {
+                action: "add".into(),
+                depot_file: Some("//engine/main/cook/rollback.sh#1/none".into()),
+                rev: Some("None".into()),
+            },
+        ],
+    });
+    details.push(ChangeDetail {
+        commit_server: COMMIT_EU_CENTRAL.into(),
+        commit_group: COMMIT_EU_CENTRAL.into(),
+        server_id: COMMIT_EU_CENTRAL.into(),
+        change: 48_220,
+        time: Some(1_739_486_400),
+        user: "lena".into(),
+        client: "lena_spec_ws".into(),
+        status: Some("submitted".into()),
+        change_type: Some("public".into()),
+        description: "Regionalized the spec review dashboard for the EU content team.".into(),
+        affected_file_count: Some(1),
+        affected_files: vec![ChangeAffectedFile {
+            action: "edit".into(),
+            depot_file: Some("//spec/main/dashboard.tsx#7/none".into()),
+            rev: Some("7/none".into()),
+        }],
+    });
+
+    details
+}
+
+/// Derives one realistic [`ChangeDetail`] from a mock changelist: the header
+/// mirrors the changelist list entry and the affected files hang off the
+/// changelist's depot path, deterministically derived from the changelist
+/// number so repeated calls stay stable.
+fn mock_change_detail(change: &Changelist) -> ChangeDetail {
+    let base = change
+        .path
+        .as_deref()
+        .map(|path| path.trim_end_matches("/..."))
+        .filter(|base| !base.is_empty())
+        .unwrap_or("//depot");
+    let serial = change.change % 100;
+    ChangeDetail {
+        commit_server: change.commit_server.clone(),
+        commit_group: change.commit_group.clone(),
+        server_id: change.server_id.clone(),
+        change: change.change,
+        time: change.time,
+        user: change.user.clone(),
+        client: change.client.clone(),
+        status: Some(change.status.clone()),
+        change_type: change.change_type.clone(),
+        description: change.description.clone(),
+        affected_file_count: Some(3),
+        affected_files: vec![
+            ChangeAffectedFile {
+                action: "add".into(),
+                depot_file: Some(format!("{base}/assets/asset_{serial:03}.tif#1/none")),
+                rev: Some("None".into()),
+            },
+            ChangeAffectedFile {
+                action: "edit".into(),
+                depot_file: Some(format!("{base}/config/settings.json#2/none")),
+                rev: Some("2/none".into()),
+            },
+            ChangeAffectedFile {
+                action: "integrate".into(),
+                depot_file: Some(format!("{base}/assets/asset_{serial:03}.tif#1/release")),
+                rev: Some("1/release".into()),
+            },
+        ],
+    }
 }
 
 fn mock_sizes() -> Vec<PathSize> {
@@ -1449,6 +1557,27 @@ impl P4Client for MockP4Client {
         sort_changelists_newest_first(&mut changes);
         changes.truncate(limit);
         Ok(changes)
+    }
+
+    async fn describe_change(
+        &self,
+        change: u64,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ChangeDetail>, P4Error> {
+        if change == 0 {
+            return Err(P4Error::InvalidInput(
+                "changelist number must be at least 1".to_string(),
+            ));
+        }
+        Ok(mock_change_details()
+            .into_iter()
+            .filter(|detail| detail.change == change)
+            .filter(|detail| self.matches_filter(&detail.commit_server, commit_servers))
+            .map(|mut detail| {
+                detail.commit_group = self.commit_group_for(&detail.commit_server);
+                detail
+            })
+            .collect())
     }
 
     async fn list_sizes(
@@ -2296,6 +2425,128 @@ mod tests {
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].change, 48_231);
         assert_eq!(limited[0].commit_server, COMMIT_US_WEST);
+    }
+
+    /// `describe_change` returns the full `p4 -ztag describe -s` field set for
+    /// a known changelist, attributed to its commit server with the composite
+    /// `(commitGroup, serverId)` identity.
+    #[tokio::test]
+    async fn describe_change_returns_full_detail_for_known_changelist() {
+        let client = MockP4Client::default();
+        let details = client
+            .describe_change(48_231, None)
+            .await
+            .expect("describe");
+        assert_eq!(details.len(), 1);
+        let detail = &details[0];
+        assert_eq!(detail.commit_server, COMMIT_US_WEST);
+        assert_eq!(detail.commit_group, COMMIT_US_WEST);
+        assert_eq!(detail.server_id, COMMIT_US_WEST);
+        assert_eq!(detail.change, 48_231);
+        assert_eq!(detail.time, Some(1_740_086_400));
+        assert_eq!(detail.user, "alice");
+        assert_eq!(detail.client, "alice_game_ws");
+        assert_eq!(detail.status.as_deref(), Some("submitted"));
+        assert_eq!(detail.change_type.as_deref(), Some("public"));
+        // Multiline descriptions survive the describe mapping untouched.
+        assert!(detail.description.contains('\n'));
+        assert_eq!(detail.affected_file_count, Some(3));
+        assert_eq!(detail.affected_files.len(), 3);
+        assert_eq!(detail.affected_files[0].action, "add");
+        assert_eq!(
+            detail.affected_files[0].depot_file.as_deref(),
+            Some("//game/main/assets/asset_031.tif#1/none")
+        );
+        assert_eq!(detail.affected_files[0].rev.as_deref(), Some("None"));
+        assert_eq!(detail.affected_files[1].action, "edit");
+        assert_eq!(detail.affected_files[2].action, "integrate");
+    }
+
+    /// Changelist numbers are independent per commit server: the mock reports
+    /// 48220 on both servers, and the describe fan-out must return one
+    /// attributed detail per server that reports the number.
+    #[tokio::test]
+    async fn describe_change_returns_one_detail_per_commit_server_for_shared_change_number() {
+        let client = MockP4Client::default();
+        let details = client
+            .describe_change(48_220, None)
+            .await
+            .expect("describe");
+        let servers: Vec<&str> = details
+            .iter()
+            .map(|detail| detail.commit_server.as_str())
+            .collect();
+        assert_eq!(servers, vec![COMMIT_US_WEST, COMMIT_EU_CENTRAL]);
+        for detail in &details {
+            assert_eq!(detail.commit_group, detail.commit_server);
+            assert_eq!(detail.server_id, detail.commit_server);
+            assert!(!detail.affected_files.is_empty());
+        }
+        // The two servers report different content for the same number.
+        assert_ne!(details[0].user, details[1].user);
+        assert_ne!(details[0].description, details[1].description);
+    }
+
+    /// `?commitServer=` filters narrow the describe fan-out; a commit server
+    /// that does not report the changelist yields an empty list instead of an
+    /// error, and a relabeled commit group still matches its filters.
+    #[tokio::test]
+    async fn describe_change_supports_commit_server_filter() {
+        let client = MockP4Client::default();
+
+        // 48231 lives on commit-us-west only; filtering to the other server
+        // is a normal empty result.
+        let filtered = client
+            .describe_change(48_231, filters(Some("commit-eu-central")).as_deref())
+            .await
+            .expect("filtered");
+        assert!(filtered.is_empty());
+
+        // An unknown server matches nothing.
+        assert!(client
+            .describe_change(48_231, filters(Some("commit-zzz")).as_deref())
+            .await
+            .expect("unknown filter")
+            .is_empty());
+
+        // The shared number 48220 narrows to one attributed detail per
+        // matching server, accepting either the ServerID or p4 server name.
+        let filtered = client
+            .describe_change(48_220, filters(Some("p4-commit-01")).as_deref())
+            .await
+            .expect("filtered");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].commit_server, COMMIT_US_WEST);
+
+        // A commit-group relabel is honored by the filter.
+        client
+            .set_commit_group(COMMIT_US_WEST, None, "studio-us-west")
+            .await
+            .expect("relabel");
+        let filtered = client
+            .describe_change(48_231, filters(Some("studio-us-west")).as_deref())
+            .await
+            .expect("filtered");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].commit_group, "studio-us-west");
+    }
+
+    /// Zero changelist numbers are rejected as invalid input, and unknown
+    /// changelists are a normal empty result rather than an error.
+    #[tokio::test]
+    async fn describe_change_rejects_zero_and_empty_results() {
+        let client = MockP4Client::default();
+        let err = client
+            .describe_change(0, None)
+            .await
+            .expect_err("zero change");
+        assert!(matches!(err, P4Error::InvalidInput(_)));
+
+        let unknown = client
+            .describe_change(999_999, None)
+            .await
+            .expect("unknown");
+        assert!(unknown.is_empty());
     }
 
     /// Every mock trigger is attributed to one of the two mock commit

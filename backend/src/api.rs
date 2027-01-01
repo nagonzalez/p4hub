@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{header::HeaderName, StatusCode},
     Json,
 };
@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::p4::{
     cache::{CacheOutcome, CachedP4Client},
-    normalize_commit_server_filters, Changelist, ClientWorkspace, Depot, License, MonitorProcess,
-    P4Client, P4Error, P4Group, P4User, PathSize, ProtectTable, SetCommitGroupResult, Stream,
-    TopologySnapshot, Trigger, UpgradeStep,
+    normalize_commit_server_filters, ChangeDetail, Changelist, ClientWorkspace, Depot, License,
+    MonitorProcess, P4Client, P4Error, P4Group, P4User, PathSize, ProtectTable,
+    SetCommitGroupResult, Stream, TopologySnapshot, Trigger, UpgradeStep,
 };
 
 /// Default number of changelists returned by `GET /api/v1/changes`.
@@ -70,6 +70,7 @@ pub struct CacheTtlResponse {
     pub depots_secs: u64,
     pub streams_secs: u64,
     pub changes_secs: u64,
+    pub change_detail_secs: u64,
     pub triggers_secs: u64,
     pub users_secs: u64,
     pub clients_secs: u64,
@@ -96,6 +97,7 @@ fn cache_status(client: &CachedP4Client) -> CacheStatusResponse {
             depots_secs: ttls.depots.as_secs(),
             streams_secs: ttls.streams.as_secs(),
             changes_secs: ttls.changes.as_secs(),
+            change_detail_secs: ttls.change_detail.as_secs(),
             triggers_secs: ttls.triggers.as_secs(),
             users_secs: ttls.users.as_secs(),
             clients_secs: ttls.clients.as_secs(),
@@ -272,6 +274,59 @@ pub async fn changes(
     Ok((cache_headers(outcome, backend), Json(changes)))
 }
 
+/// Returns the full `p4 describe -s` detail for one changelist across every
+/// selected commit server.
+///
+/// Strictly read-only: the provider runs `p4 -ztag describe -s <change>` with
+/// no interactive or mutating flags. Changelist numbers are independent per
+/// commit server, so the response is an array with one attributed detail per
+/// commit server that reports the number (empty when none does). Supports the
+/// shared `?commitServer=` / `?commitGroup=` filters and `?refresh=true`
+/// cache bypass like every other cached GET endpoint. A commit server that
+/// denies `p4 describe` (insufficient permissions, e.g. `super`/`admin`-only
+/// restrictions) is skipped by the provider while other commit servers
+/// succeed.
+pub async fn change_detail(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<CommitServerQuery>,
+) -> Result<([(HeaderName, &'static str); 2], Json<Vec<ChangeDetail>>), (StatusCode, String)> {
+    // Changelist numbers are positive integers; reject malformed or zero ids
+    // instead of letting them surface as a 502 from the p4 CLI.
+    let change: u64 = id.trim().parse().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "change id must be a positive integer (>= 1)".to_string(),
+        )
+    })?;
+    if change == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "change id must be a positive integer (>= 1)".to_string(),
+        ));
+    }
+    let refresh = parse_refresh(query.refresh.as_ref());
+    let commit_servers = normalize_commit_server_filters(
+        query.commit_server.as_deref(),
+        query.commit_group.as_deref(),
+    );
+    let (details, outcome, backend) = state
+        .p4
+        .describe_change_cached(change, commit_servers.as_deref(), refresh)
+        .await
+        .map_err(|err| match err {
+            // Invalid change ids are client errors, not p4 faults.
+            P4Error::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+            // A change that every selected commit server refuses to describe
+            // (e.g. restricted `p4 describe` access) is a permission problem.
+            P4Error::PermissionDenied(message) => (StatusCode::FORBIDDEN, message),
+            other => (StatusCode::BAD_GATEWAY, other.to_string()),
+        })?;
+    Ok((cache_headers(outcome, backend), Json(details)))
+}
+
+/// Lists the read-only triggers table (`p4 -ztag triggers -o`) across every
+/// selected commit server.
 pub async fn triggers(
     State(state): State<AppState>,
     Query(query): Query<CommitServerQuery>,

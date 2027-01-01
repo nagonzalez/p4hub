@@ -250,6 +250,73 @@ pub struct Changelist {
     pub description: String,
 }
 
+/// One file affected by a changelist, as reported by `p4 -ztag describe -s`.
+///
+/// Mirrors the per-file field set real `p4 -ztag describe -s` output reports:
+/// the file `Action`, its `DepotFile` (`//depot/path#rev`), and its `Rev`
+/// (`rev/source` or `None`). Real servers omit some of these fields under some
+/// conditions (for example `Rev` for a freshly added file), so they stay
+/// optional.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeAffectedFile {
+    /// File action reported by `p4 -ztag describe -s` (`Action`: `add`,
+    /// `edit`, `delete`, `integrate`, `branch`, `move`, `purge`, ...).
+    pub action: String,
+    /// Depot file path with revision (`DepotFile`, e.g.
+    /// `//game/main/art/tiles/coastal_01.tif#1/none`); `None` when the server
+    /// omits it.
+    pub depot_file: Option<String>,
+    /// Raw revision string (`Rev`, e.g. `2/none` or `None`); `None` when the
+    /// server omits it.
+    pub rev: Option<String>,
+}
+
+/// Full `p4 -ztag describe -s <change>` detail for one changelist on one
+/// commit server, tagged with the commit server that reported it.
+///
+/// Mirrors the complete field set real `p4 -ztag describe -s` output reports:
+/// the changelist header (`change`, `Time`, `User`, `Client`, optional
+/// `Status`/`ChangeType`, multiline `Description`, and the `AffectedFiles`
+/// count) plus every affected file. Changelist numbers are independent per
+/// commit server, so a `describe` fan-out can return one of these per commit
+/// server that reports the same change number.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeDetail {
+    /// Identifier of the commit server that reported this changelist detail
+    /// (`ServerID`).
+    pub commit_server: String,
+    /// Commit group (commit root `ServerID`) this changelist's commit server
+    /// belongs to; `?commitGroup=` / `?commitServer=` filters match it.
+    pub commit_group: String,
+    /// `ServerID` of the commit server that reported this changelist detail.
+    pub server_id: String,
+    /// Changelist number reported by `p4 -ztag describe -s` (`change`).
+    pub change: u64,
+    /// Submit/create time reported by `p4 -ztag describe -s` (`Time`).
+    pub time: Option<i64>,
+    /// Author user reported by `p4 -ztag describe -s` (`User`).
+    pub user: String,
+    /// Client workspace the change was submitted from (`Client`).
+    pub client: String,
+    /// Raw `Status` value when the server reports it (`submitted`, `pending`,
+    /// ...); `None` when omitted.
+    pub status: Option<String>,
+    /// Change type as reported by p4 (`public`, `restricted`, ...); `None`
+    /// when not reported.
+    pub change_type: Option<String>,
+    /// Changelist description, mapped from the multiline `Description` field
+    /// and made multiline-safe by
+    /// [`parse_ztag`](crate::p4::cli::parse_ztag).
+    pub description: String,
+    /// Number of affected files reported by `p4 -ztag describe -s`
+    /// (`AffectedFiles`, e.g. `#3`); `None` when the server omits it.
+    pub affected_file_count: Option<u64>,
+    /// Every file affected by the changelist, in the order `p4` reported them.
+    pub affected_files: Vec<ChangeAffectedFile>,
+}
+
 /// A read-only per-path summary reported by `p4 -ztag sizes -s`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -979,6 +1046,20 @@ pub trait P4Client: Send + Sync {
         depot: Option<&str>,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<Changelist>, P4Error>;
+    /// Describes one changelist (`p4 -ztag describe -s <change>`) across every
+    /// configured commit server, each attributed to the commit server that
+    /// reported it.
+    ///
+    /// Strictly read-only: never invokes interactive or mutating flags.
+    /// Changelist numbers are independent per commit server, so the result is
+    /// one entry per commit server that reports the number (empty when none
+    /// does). `commit_servers` optionally limits the fan-out to the given
+    /// commit server identifiers; `None` queries every configured server.
+    async fn describe_change(
+        &self,
+        change: u64,
+        commit_servers: Option<&[String]>,
+    ) -> Result<Vec<ChangeDetail>, P4Error>;
     /// Queries read-only `p4 -ztag sizes -s <path>` across every configured
     /// commit server, defaulting to `//...` when `path` is `None`.
     async fn list_sizes(
@@ -1021,6 +1102,7 @@ pub trait P4Client: Send + Sync {
         &self,
         commit_servers: Option<&[String]>,
     ) -> Result<Vec<License>, P4Error>;
+
     /// Lists monitored server processes (`p4 -ztag monitor show -a -l`,
     /// strictly read-only) across every configured commit server, merged
     /// newest-first, optionally filtered by commit server.

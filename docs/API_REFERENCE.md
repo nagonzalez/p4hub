@@ -420,6 +420,96 @@ curl "http://localhost:8080/api/v1/changes?commitServer=commit-eu-central"
 
 ---
 
+## `GET /api/v1/changes/:id`
+
+Returns the read-only `p4 describe -s <change>` detail for one changelist,
+fan-out in parallel across every configured commit server (backed by
+`p4 -ztag describe -s`). Changelist numbers are independent per commit server,
+so a change number reported by several servers returns one entry per server,
+each attributed with its `(commitGroup, serverId)` composite identity.
+
+Servers that do not report the change (e.g. `E0000065: Changelist '<n>' not
+found`) are skipped silently; servers that deny the command (restricted
+`p4 describe` access) are skipped as long as at least one server succeeds. The
+endpoint fails with `502 Bad Gateway` only when every selected commit server
+denies or errors, and with `403 Forbidden` when the provider reports an
+explicit permission denial.
+
+**Path parameters**
+
+| Parameter | Type | Required | Description                                              |
+|-----------|------|----------|----------------------------------------------------------|
+| `id`      | int  | yes      | Changelist number (positive integer >= 1).               |
+
+**Query parameters**
+
+| Parameter      | Type   | Required | Description                                                              |
+|----------------|--------|----------|--------------------------------------------------------------------------|
+| `commitServer` | string | no       | Commit server filter. One `ServerID` or several comma-separated (e.g. `commit-us-west,commit-eu-central`). Omit to query every configured commit server. |
+| `commitGroup`  | string | no       | Commit group filter matching an entity's `commitGroup`, `serverId`, or `commitServer`; may be combined with `commitServer`. |
+| `refresh`      | bool   | no       | `true`/`1`/`yes` bypasses the response cache for this request.           |
+
+Invalid input returns `400 Bad Request`: a non-integer or zero `id`.
+
+**Example request**
+
+```bash
+curl "http://localhost:8080/api/v1/changes/48231"
+curl "http://localhost:8080/api/v1/changes/48231?commitServer=commit-eu-central"
+```
+
+**Example response** — `200 OK`
+
+```json
+[
+  {
+    "commitServer": "commit-us-west",
+    "commitGroup": "commit-us-west",
+    "serverId": "commit-us-west",
+    "change": 48231,
+    "time": 1740086400,
+    "user": "alice",
+    "client": "alice_game_ws",
+    "status": "submitted",
+    "changeType": "public",
+    "description": "Added coastal biome terrain tiles and LOD definitions.\n\nReviewed-by: QA.",
+    "affectedFileCount": 3,
+    "affectedFiles": [
+      { "action": "add", "depotFile": "//game/main/assets/asset_031.tif#1/none", "rev": "None" },
+      { "action": "edit", "depotFile": "//game/main/config/settings.json#2/none", "rev": "2/none" },
+      { "action": "integrate", "depotFile": "//game/main/assets/asset_031.tif#1/release", "rev": "1/release" }
+    ]
+  }
+]
+```
+
+`ChangeDetail` fields:
+
+| Field               | Type            | Description                                                        |
+|---------------------|-----------------|--------------------------------------------------------------------|
+| `commitServer`      | string          | Identifier of the commit server that reported this detail.         |
+| `commitGroup`       | string          | Commit group (commit root `ServerID`) the detail belongs to.       |
+| `serverId`          | string          | `ServerID` of the commit server that reported this detail.         |
+| `change`            | integer         | Changelist number.                                                 |
+| `time`              | integer \| null | Submit/create time (unix epoch seconds); `null` when `p4` omits it. |
+| `user`              | string          | Author user.                                                       |
+| `client`            | string          | Client workspace the change was submitted from.                    |
+| `status`            | string \| null  | Raw p4 status (`submitted`, `pending`, ...); `null` when omitted.   |
+| `changeType`        | string \| null  | Change type (`public`, `restricted`, ...); `null` when not reported. |
+| `description`       | string          | Changelist description; multiline-safe (embedded blank lines preserved). |
+| `affectedFileCount` | integer \| null | Number of affected files reported by p4 (`#3`); `null` when omitted. |
+| `affectedFiles`     | array           | Every affected file in the order `p4` reported it.                 |
+
+`ChangeAffectedFile` fields:
+
+| Field       | Type            | Description                                                        |
+|-------------|-----------------|--------------------------------------------------------------------|
+| `action`    | string          | File action (`add`, `edit`, `delete`, `integrate`, `branch`, ...).  |
+| `depotFile` | string \| null  | Depot file path with revision (e.g. `//game/main/a.tif#1/none`); `null` when omitted. |
+| `rev`       | string \| null  | Raw revision string (e.g. `2/none` or `None`); `null` when omitted. |
+
+---
+
 ## `GET /api/v1/triggers`
 
 Lists the read-only Perforce triggers table (backed by `p4 -ztag triggers -o`,
@@ -747,6 +837,7 @@ curl "http://localhost:8080/api/v1/upgrades?refresh=true"
 | GET    | `/api/v1/depots`     | Depots across all commit servers, with `?commitServer=` filter. |
 | GET    | `/api/v1/streams`    | Streams, with `?depot=` and `?commitServer=` filters. |
 | GET    | `/api/v1/changes`    | Recent changelists, with `?limit=`, `?depot=`, and `?commitServer=` filters. |
+| GET    | `/api/v1/changes/:id` | Read-only `p4 describe -s` detail for one changelist, with `?commitServer=` filter. |
 | GET    | `/api/v1/triggers`   | Read-only triggers table, with `?commitServer=`, `?commitGroup=`, and `?refresh=` filters. |
 | GET    | `/api/v1/license`    | Read-only merged license spec and usage per commit server, with `?commitServer=` filter. |
 | GET    | `/api/v1/monitor`    | Monitored server processes (read-only `p4 monitor show`), with `?commitServer=` filter. |
